@@ -115,6 +115,7 @@ public final class SdSurfaceStore {
             }
             SdWindowHost.nativeHardwareZ(layer.hardwareSurface,layer.z);
             SdWindowHost.nativeHardwareLayout(layer.hardwareSurface,frame.left,frame.top,Math.max(1,frame.width()),Math.max(1,frame.height()),visible);
+            syncHardwareDim();
             return;
         }
         if(layer.bitmap==null||layer.bitmap.getWidth()!=frame.width()||layer.bitmap.getHeight()!=frame.height()){
@@ -139,6 +140,14 @@ public final class SdSurfaceStore {
         layer.references++;
         setNativeObject.invoke(surface, id);
         return true;
+    }
+    public static synchronized void detach(Surface surface)throws Exception{
+        if(surface==null)return;
+        long old=nativeObject.getLong(surface);
+        if(old==0)return;
+        setNativeObject.invoke(surface,0L);
+        if(SdWindowHost.hardware())SdWindowHost.nativeHardwareRelease(old);
+        else release(old);
     }
     public static synchronized void attachControl(SurfaceControl control,long id,int width,int height)throws Exception{
         long old=controlObject.getLong(control);if(old!=id){if(old!=0)release(old);retain(id);controlObject.setLong(control,id);}
@@ -170,13 +179,34 @@ public final class SdSurfaceStore {
         throw new IllegalArgumentException("SurfaceControl handle is outside the owned window layers");
     }
     public static synchronized long nextFrame(long id){if(SdWindowHost.hardware())return 1;return layer(id).frameNumber+1;}
-    private static void syncHardware(Layer l){if(l.hardwareSurface!=0){SdWindowHost.nativeHardwareZ(l.hardwareSurface,l.z);SdWindowHost.nativeHardwareLayout(l.hardwareSurface,l.frame.left,l.frame.top,Math.max(1,l.frame.width()),Math.max(1,l.frame.height()),l.visible);}}
+    private static int lastHwDimZ=Integer.MIN_VALUE;
+    private static int lastHwDimPermille=-1;
+    private static void syncHardwareDim(){
+        if(!SdWindowHost.hardware())return;
+        Layer topDim=null;
+        for(Layer cur:layers.values()){
+            if(cur.removed||!cur.visible||cur.dim<=0.005f)continue;
+            if(topDim==null||cur.z>=topDim.z)topDim=cur;
+        }
+        int targetZ=topDim!=null?topDim.z:0;
+        float targetDim=topDim!=null?topDim.dim:0f;
+        int permille=Math.round(targetDim*1000f);
+        if(targetZ==lastHwDimZ&&permille==lastHwDimPermille)return;
+        lastHwDimZ=targetZ;
+        lastHwDimPermille=permille;
+        SdWindowHost.setDimLayer(targetZ,targetDim);
+    }
+    private static void syncHardware(Layer l){if(l.hardwareSurface!=0){SdWindowHost.nativeHardwareZ(l.hardwareSurface,l.z);SdWindowHost.nativeHardwareLayout(l.hardwareSurface,l.frame.left,l.frame.top,Math.max(1,l.frame.width()),Math.max(1,l.frame.height()),l.visible);}syncHardwareDim();}
     public static synchronized void position(long id,float x,float y){Layer l=layer(id);l.frame.offsetTo(Math.round(x),Math.round(y));syncHardware(l);}
     public static synchronized void size(long id,int width,int height){Layer l=layer(id);layout(id,new Rect(l.frame.left,l.frame.top,l.frame.left+width,l.frame.top+height),l.visible);}
-    public static synchronized void z(long id,int value){Layer l=layer(id);l.z=value;if(SdWindowHost.hardware()&&l.hardwareSurface!=0)SdWindowHost.nativeHardwareZ(l.hardwareSurface,value);}
-    public static synchronized void dim(long id,float amount){layer(id).dim=Math.max(0,Math.min(1,amount));}
+    public static synchronized void z(long id,int value){Layer l=layer(id);l.z=value;if(SdWindowHost.hardware()&&l.hardwareSurface!=0)SdWindowHost.nativeHardwareZ(l.hardwareSurface,value);syncHardwareDim();}
+    public static synchronized void dim(long id,float amount){layer(id).dim=Math.max(0,Math.min(1,amount));syncHardwareDim();}
     public static synchronized void alpha(long id,float value){if(value<0||value>1)throw new IllegalArgumentException("Layer alpha out of range");layer(id).alpha=value;}
-    public static synchronized void flags(long id,int value,int mask){if((mask&~1)!=0)throw new UnsupportedOperationException("Protected/secure layers are not supported");if((mask&1)!=0){Layer l=layer(id);l.visible=(value&1)==0;syncHardware(l);}}
+    public static synchronized void flags(long id,int value,int mask){
+        // Allow HIDDEN (0x01), OPAQUE (0x02), and SECURE (0x80); reject hardware-protected DRM (0x40).
+        if((mask&~(1|2|0x80))!=0)throw new UnsupportedOperationException("Protected/secure layers are not supported");
+        if((mask&1)!=0){Layer l=layer(id);l.visible=(value&1)==0;syncHardware(l);}
+    }
     public static synchronized void matrix(long id,float a,float b,float c,float d){layer(id).matrix.setValues(new float[]{a,b,0,c,d,0,0,0,1});}
     public static synchronized void crop(long id,int x,int y,int width,int height){layer(id).crop=width<0||height<0?null:new Rect(x,y,x+width,y+height);}
     public static synchronized void transactionComplete(){if(SdWindowHost.hardware())return;if(perfTrace)draws++;if(!layers.isEmpty())requestCompose();}

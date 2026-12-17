@@ -318,6 +318,36 @@ public final class PulseAudioLiveProbe {
             staticTrack.release();
         }
 
+        // Verify 16 kHz mono USAGE_VOICE_COMMUNICATION path and safe earpiece no-op on portless sink.
+        int voiceBuf = AudioTrack.getMinBufferSize(16000, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT);
+        AudioTrack voiceTrack = new AudioTrack.Builder()
+                .setAudioAttributes(new AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build())
+                .setAudioFormat(new AudioFormat.Builder()
+                        .setSampleRate(16000)
+                        .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .build())
+                .setBufferSizeInBytes(voiceBuf * 2)
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .build();
+        try {
+            require(voiceTrack.getState() == AudioTrack.STATE_INITIALIZED, "Voice AudioTrack failed to init");
+            voiceTrack.play();
+            short[] vdata = new short[1600]; // 100 ms
+            int wv = voiceTrack.write(vdata, 0, vdata.length, AudioTrack.WRITE_BLOCKING);
+            require(wv == vdata.length, "Voice AudioTrack write mismatch: " + wv);
+            Thread.sleep(60L);
+            require(voiceTrack.getPlaybackHeadPosition() > 0, "Voice AudioTrack head did not advance");
+            voiceTrack.stop();
+        } finally {
+            voiceTrack.release();
+        }
+        require(!HostApi.setAudioEarpiece(true), "Portless null-sink must not claim earpiece switch");
+        require(!HostApi.setAudioEarpiece(false), "Portless null-sink must not claim speaker switch");
+
         System.out.println("PULSEAUDIO_LIVE=PASS|cached_avg_us=" + avgUs + "|wake_ms=" + wakeMs + "|gen=" + gen1 + "|audiotrack=ok");
     }
 }

@@ -76,9 +76,10 @@ class BinderSetupTests(unittest.TestCase):
             if self.precreated:
                 self.device(self.module.SOURCE)
         elif command[:2] == ['/bin/mount', '--bind']:
-            self.module.TARGET.unlink()
-            os.link(self.module.SOURCE, self.module.TARGET)
-            self.mounts[self.module.TARGET] = 'binder'
+            src, dst = Path(command[2]), Path(command[3])
+            dst.unlink()
+            os.link(src, dst)
+            self.mounts[dst] = 'binder'
         else:
             self.fail('Unexpected command: ' + str(command))
         return subprocess.CompletedProcess(command, 0)
@@ -122,6 +123,25 @@ class BinderSetupTests(unittest.TestCase):
         self.provision()
         self.assertEqual(self.additions, 1)
         self.assertTrue(stat.S_ISCHR(self.module.TARGET.stat().st_mode))
+
+    def test_extra_hwbinder_and_vndbinder_nodes_provisioned(self):
+        orig_run = self.run_command
+        def run_with_extras(command, check):
+            res = orig_run(command, check)
+            if command[:3] == ['/bin/mount', '-t', 'binder']:
+                self.device(self.module.FILESYSTEM / 'hwbinder')
+                self.device(self.module.FILESYSTEM / 'vndbinder')
+            return res
+        with patch.object(self.module.subprocess, 'run', run_with_extras):
+            self.provision()
+            self.provision()
+        for name in ('binder', 'hwbinder', 'vndbinder'):
+            node = self.module.DIRECTORY / name
+            self.assertTrue(node.exists(), name)
+            info = node.stat()
+            self.assertTrue(stat.S_ISCHR(info.st_mode))
+            self.assertEqual(info.st_uid, self.account.pw_uid)
+            self.assertEqual(stat.S_IMODE(info.st_mode), 0o600)
 
     def test_restrictive_umask_and_repeated_execution(self):
         runtime = self.module.DIRECTORY.parent

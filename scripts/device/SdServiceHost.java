@@ -26,6 +26,7 @@ public final class SdServiceHost {
         for(Hosted current:services.values())if(current.created&&current.foreground&&!current.closing){active=true;break;}
         if(active==foregroundFlagActive)return;
         foregroundFlagActive=active;
+        try{SdLocationManager.setForegroundServiceActive(active);}catch(Throwable ignored){}
         try{org.saildroid.host.HostApi.setProcessFlag("foreground-service",active);}
         catch(LinkageError | RuntimeException ignored){}
     }

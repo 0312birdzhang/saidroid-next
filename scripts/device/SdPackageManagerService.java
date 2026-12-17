@@ -59,6 +59,8 @@ public final class SdPackageManagerService implements InvocationHandler {
         final int baseTargetSdk;
         final Signature[] signatures;
         final String[] requestedPermissions;
+        final String[] splitNames;
+        final String[] splitApks;
         volatile boolean apkMetaParsed;
         volatile Bundle appMetaData;
         volatile String className;
@@ -67,7 +69,7 @@ public final class SdPackageManagerService implements InvocationHandler {
         CrossAppEntry(long recordMtime, String packageName, String label, String versionName,
                       int versionCode, String apkPath, String nativePath, String dataPath,
                       boolean debuggable, int baseTargetSdk, Signature[] signatures,
-                      String[] requestedPermissions) {
+                      String[] requestedPermissions, String[] splitNames, String[] splitApks) {
             this.recordMtime = recordMtime;
             this.packageName = packageName;
             this.label = label;
@@ -80,6 +82,8 @@ public final class SdPackageManagerService implements InvocationHandler {
             this.baseTargetSdk = baseTargetSdk;
             this.signatures = signatures;
             this.requestedPermissions = requestedPermissions;
+            this.splitNames = (splitNames != null && splitNames.length > 0) ? splitNames : null;
+            this.splitApks = (splitApks != null && splitApks.length > 0) ? splitApks : null;
             this.parsedTargetSdk = baseTargetSdk;
         }
     }
@@ -162,7 +166,7 @@ public final class SdPackageManagerService implements InvocationHandler {
                         false,
                         snap.optInt("targetSdk", 28),
                         decodeCertificates(snap.optJSONArray("certificates")),
-                        new String[0]);
+                        new String[0], null, null);
                 crossCache.put(name, fromSnap);
                 return fromSnap;
             }
@@ -178,7 +182,9 @@ public final class SdPackageManagerService implements InvocationHandler {
                     rec.optBoolean("debuggable", false),
                     rec.optInt("targetSdk", 28),
                     decodeCertificates(rec.optJSONArray("certificates")),
-                    decodeStringArray(rec.optJSONArray("requestedPermissions")));
+                    decodeStringArray(rec.optJSONArray("requestedPermissions")),
+                    decodeStringArray(rec.optJSONArray("splitNames")),
+                    decodeStringArray(rec.optJSONArray("splitApks")));
             crossCache.put(name, loaded);
             return loaded;
         } catch (Throwable ignored) {
@@ -230,6 +236,13 @@ public final class SdPackageManagerService implements InvocationHandler {
         if (entry.apkPath != null && !entry.apkPath.isEmpty()) {
             ai.sourceDir = ai.publicSourceDir = entry.apkPath;
         }
+        if (entry.splitApks != null && entry.splitApks.length > 0) {
+            ai.splitSourceDirs = entry.splitApks.clone();
+            ai.splitPublicSourceDirs = entry.splitApks.clone();
+            if (entry.splitNames != null && entry.splitNames.length == entry.splitApks.length) {
+                ai.splitNames = entry.splitNames.clone();
+            }
+        }
         if (entry.nativePath != null && !entry.nativePath.isEmpty()) {
             ai.nativeLibraryDir = entry.nativePath;
         }
@@ -251,6 +264,9 @@ public final class SdPackageManagerService implements InvocationHandler {
         pi.applicationInfo = ai;
         pi.versionName = entry.versionName;
         pi.versionCode = entry.versionCode;
+        if (entry.splitNames != null && entry.splitNames.length > 0) {
+            pi.splitNames = entry.splitNames.clone();
+        }
         if ((flags & PackageManager.GET_PERMISSIONS) != 0 && entry.requestedPermissions != null && entry.requestedPermissions.length > 0) {
             pi.requestedPermissions = entry.requestedPermissions.clone();
             int[] pflags = new int[pi.requestedPermissions.length];
@@ -401,6 +417,9 @@ public final class SdPackageManagerService implements InvocationHandler {
     ));
     private static FeatureInfo featureInfo(String name){
         FeatureInfo fi=new FeatureInfo();fi.name=name;return fi;
+    }
+    private static FeatureInfo featureInfo(String name,int version){
+        FeatureInfo fi=new FeatureInfo();fi.name=name;fi.version=version;return fi;
     }
     private static final Map<String, Integer> MODERN_PERMISSIONS;
     static {
@@ -600,6 +619,12 @@ public final class SdPackageManagerService implements InvocationHandler {
             String feature=(String)a[0];
             int reqVersion=(Integer)a[1];
             if (CORE_FEATURES.contains(feature)) return reqVersion <= 0;
+            if (PackageManager.FEATURE_VULKAN_HARDWARE_VERSION.equals(feature)) {
+                try { int v = SdWindowHost.vulkanApiVersion(); return v > 0 && v >= reqVersion; } catch (Throwable ignored) { return false; }
+            }
+            if (PackageManager.FEATURE_VULKAN_HARDWARE_LEVEL.equals(feature)) {
+                try { int l = SdWindowHost.vulkanHardwareLevel(); return l >= 0 && l >= reqVersion; } catch (Throwable ignored) { return false; }
+            }
             if (PackageManager.FEATURE_SIP.equals(feature)) return reqVersion == 0 && Build.VERSION.SDK_INT == 28 && SdSipService.available();
             if (PackageManager.FEATURE_SIP_VOIP.equals(feature)) return reqVersion == 0 && SdRtp.available();
             if ("android.hardware.microphone".equals(feature)) return reqVersion == 0 && SdAudio.recordingAvailable();
@@ -619,6 +644,12 @@ public final class SdPackageManagerService implements InvocationHandler {
             try{if(SdRtp.available())list.add(featureInfo(PackageManager.FEATURE_SIP_VOIP));}catch(Throwable ignored){}
             try{if(SdAudio.recordingAvailable())list.add(featureInfo("android.hardware.microphone"));}catch(Throwable ignored){}
             try{if(SdCamera.available())list.add(featureInfo("android.hardware.camera.any"));}catch(Throwable ignored){}
+            try{
+                int vkVer=SdWindowHost.vulkanApiVersion();
+                int vkLvl=SdWindowHost.vulkanHardwareLevel();
+                if(vkVer>0)list.add(featureInfo(PackageManager.FEATURE_VULKAN_HARDWARE_VERSION,vkVer));
+                if(vkLvl>=0)list.add(featureInfo(PackageManager.FEATURE_VULKAN_HARDWARE_LEVEL,vkLvl));
+            }catch(Throwable ignored){}
             return new ParceledListSlice<FeatureInfo>(list);
         }
         if(n.equals("checkSignatures")){
@@ -644,6 +675,13 @@ public final class SdPackageManagerService implements InvocationHandler {
             return ai.targetSdkVersion;
         }
         if(n.equals("hasSystemUidErrors"))return false;
+        if(n.equals("getSystemSharedLibraryNames"))return new String[0];
+        if(n.equals("getAllPermissionGroups"))return new ParceledListSlice<android.content.pm.PermissionGroupInfo>(Collections.<android.content.pm.PermissionGroupInfo>emptyList());
+        if(n.equals("queryPermissionsByGroup"))return new ParceledListSlice<PermissionInfo>(Collections.<PermissionInfo>emptyList());
+        if(n.equals("getPermissionGroupInfo"))return null;
+        if(n.equals("getChangedPackages"))return null;
+        if(n.equals("getHarmfulAppWarning"))return null;
+        if(n.equals("getApplicationHiddenSettingAsUser"))return false;
         if(n.equals("getInstallerPackageName"))return app((String)a[0])==null?null:"org.saildroid.manager";
         if(n.equals("getPermissionControllerPackageName"))return SdActivityHost.PERMISSION_CONTROLLER_PACKAGE;
         if(n.equals("isPackageSuspendedForUser")){if(app((String)a[0])==null)throw new IllegalArgumentException("Unknown package");return false;}

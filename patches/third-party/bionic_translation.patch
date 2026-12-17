@@ -586,7 +586,7 @@ index 6ec7242..e3b5d19 100644
 +
  #endif
 diff --git a/libc/libc.c b/libc/libc.c
-index 0f57724..e4648da 100644
+index 0f57724..bd4e8d3 100644
 --- a/libc/libc.c
 +++ b/libc/libc.c
 @@ -1,4 +1,10 @@
@@ -815,7 +815,88 @@ index 0f57724..e4648da 100644
  bionic___errno(void)
  {
  	return __errno_location();
-@@ -468,3 +633,293 @@ void bionic_freeaddrinfo(struct bionic_addrinfo *ai)
+@@ -429,11 +594,64 @@ struct bionic_addrinfo {
+ 	struct bionic_addrinfo *ai_next;    /* next structure in linked list */
+ };
+ 
++/* Bionic <netdb.h> flag values differ from glibc <netdb.h>! */
++#define BIONIC_AI_PASSIVE       0x00000001
++#define BIONIC_AI_CANONNAME     0x00000002
++#define BIONIC_AI_NUMERICHOST   0x00000004
++#define BIONIC_AI_NUMERICSERV   0x00000008
++#define BIONIC_AI_ALL           0x00000100
++#define BIONIC_AI_V4MAPPED_CFG  0x00000200
++#define BIONIC_AI_ADDRCONFIG    0x00000400
++#define BIONIC_AI_V4MAPPED      0x00000800
++
++#define BIONIC_NI_NOFQDN        0x00000001
++#define BIONIC_NI_NUMERICHOST   0x00000002
++#define BIONIC_NI_NAMEREQD      0x00000004
++#define BIONIC_NI_NUMERICSERV   0x00000008
++#define BIONIC_NI_DGRAM         0x00000010
++
++static int sd_bionic_ai_flags_to_glibc(int bf)
++{
++	int gf = 0;
++	if (bf & BIONIC_AI_PASSIVE) gf |= AI_PASSIVE;
++	if (bf & BIONIC_AI_CANONNAME) gf |= AI_CANONNAME;
++	if (bf & BIONIC_AI_NUMERICHOST) gf |= AI_NUMERICHOST;
++#ifdef AI_NUMERICSERV
++	if (bf & BIONIC_AI_NUMERICSERV) gf |= AI_NUMERICSERV;
++#endif
++#ifdef AI_ALL
++	if (bf & BIONIC_AI_ALL) gf |= AI_ALL;
++#endif
++#ifdef AI_V4MAPPED
++	if (bf & (BIONIC_AI_V4MAPPED | BIONIC_AI_V4MAPPED_CFG)) gf |= AI_V4MAPPED;
++#endif
++#ifdef AI_ADDRCONFIG
++	if (bf & BIONIC_AI_ADDRCONFIG) gf |= AI_ADDRCONFIG;
++#endif
++	return gf;
++}
++
++static int sd_bionic_ni_flags_to_glibc(int bf)
++{
++	int gf = 0;
++	if (bf & BIONIC_NI_NOFQDN) gf |= NI_NOFQDN;
++	if (bf & BIONIC_NI_NUMERICHOST) gf |= NI_NUMERICHOST;
++	if (bf & BIONIC_NI_NAMEREQD) gf |= NI_NAMEREQD;
++	if (bf & BIONIC_NI_NUMERICSERV) gf |= NI_NUMERICSERV;
++	if (bf & BIONIC_NI_DGRAM) gf |= NI_DGRAM;
++	return gf;
++}
++
+ int bionic_getaddrinfo(const char *hostname, const char *servname, const struct bionic_addrinfo *bionic_hints, struct bionic_addrinfo **res)
+ {
+ 	struct addrinfo hints;
+ 	if (bionic_hints) {
+-		memcpy(&hints, bionic_hints, sizeof(hints));
++		memset(&hints, 0, sizeof(hints));
++		hints.ai_flags = sd_bionic_ai_flags_to_glibc(bionic_hints->ai_flags);
++		hints.ai_family = bionic_hints->ai_family;
++		hints.ai_socktype = bionic_hints->ai_socktype;
++		hints.ai_protocol = bionic_hints->ai_protocol;
++		hints.ai_addrlen = bionic_hints->ai_addrlen;
+ 		hints.ai_canonname = bionic_hints->ai_canonname;
+ 		hints.ai_addr = bionic_hints->ai_addr;
+ 	}
+@@ -452,6 +670,14 @@ int bionic_getaddrinfo(const char *hostname, const char *servname, const struct
+ 	return result;
+ }
+ 
++int bionic_getnameinfo(const struct sockaddr *sa, socklen_t salen,
++                       char *host, size_t hostlen,
++                       char *serv, size_t servlen, int bionic_flags)
++{
++	int gflags = sd_bionic_ni_flags_to_glibc(bionic_flags);
++	return getnameinfo(sa, salen, host, (socklen_t)hostlen, serv, (socklen_t)servlen, gflags);
++}
++
+ void bionic_freeaddrinfo(struct bionic_addrinfo *ai)
+ {
+ 	struct bionic_addrinfo *it = ai;
+@@ -468,3 +694,293 @@ void bionic_freeaddrinfo(struct bionic_addrinfo *ai)
  #ifdef VERBOSE_FUNCTIONS
  #include "libc-verbose.h"
  #endif
@@ -4152,6 +4233,24 @@ index 375816e..e74a4b5 100644
 +void *__tls_get_module(size_t slot);
  
  #endif
+diff --git a/linker/rt.c b/linker/rt.c
+index 6dd6cc5..39b790b 100644
+--- a/linker/rt.c
++++ b/linker/rt.c
+@@ -33,3 +33,13 @@
+ void __attribute__((noinline)) apkenv_rtld_db_dlactivity(void)
+ {
+ }
++
++/*
++ * Standard Android/POSIX dynamic linker debug-rendezvous symbol.
++ * Weak so Halium libhybris linkers keep their own strong definition if loaded,
++ * while standalone non-Halium runtimes expose a valid no-op (single `ret`)
++ * entry point in libdl_bio.so.0.
++ */
++void __attribute__((noinline, weak, visibility("default"))) rtld_db_dlactivity(void)
++{
++}
 diff --git a/meson.build b/meson.build
 index d741726..ed52357 100644
 --- a/meson.build

@@ -24,6 +24,7 @@ int sd_manager_main(const fs::path &);
 static GDBusConnection *bus;
 static std::string instance;
 static bool registered;
+static bool is_fg_activity_subprocess;
 static constexpr const char *kStableRoot = "/home/art/current";
 // Monotonic startup markers. Java's System.nanoTime() uses the same clock, so
 // SDHOST=phase and SDSTARTUP=phase lines can be merged into one timeline.
@@ -223,8 +224,10 @@ extern "C" int sd_host_prepare_art() {
       sd_host_phase("broker_requested");
       bool acquired = false;
       std::unique_ptr<StateWakeup> wakeup;
+      const bool fg_activity = is_fg_activity_subprocess;
       auto admission_deadline =
-          std::chrono::steady_clock::now() + std::chrono::seconds(30);
+          std::chrono::steady_clock::now() +
+          (fg_activity ? std::chrono::milliseconds(120) : std::chrono::seconds(30));
       while (std::chrono::steady_clock::now() < admission_deadline) {
         uint64_t seen = wakeup ? wakeup->current() : 0;
         auto r = call(bus, "TryAcquireHeavy",
@@ -241,11 +244,11 @@ extern "C" int sd_host_prepare_art() {
           wakeup = std::make_unique<StateWakeup>(bus);
           continue;
         }
-        wakeup->wait_up_to_ms(seen, 50);
+        wakeup->wait_up_to_ms(seen, fg_activity ? 15 : 50);
       }
-      if (!acquired)
+      if (!acquired && !fg_activity)
         throw std::runtime_error("ART startup admission deadline expired");
-      sd_host_phase("admission_acquired");
+      sd_host_phase(acquired ? "admission_acquired" : "admission_fg_bypass");
     }
     state("art-starting");
     sd_label_host_workers();
@@ -382,6 +385,122 @@ static bool runtime_preload_ready(const fs::path &root) {
     return false;
   return true;
 }
+static void collect_host_sandbox_extra_paths(std::vector<std::string> &ro,
+                                             std::vector<std::string> &rw) {
+  auto is_std_lib = [](const std::string &p) {
+    return p.rfind("/usr/lib", 0) == 0 || p.rfind("/lib", 0) == 0 ||
+           p.rfind("/opt/saildroid", 0) == 0 || p.rfind("/home/art", 0) == 0;
+  };
+  auto is_root_dir = [](const fs::path &p) {
+    struct stat st{};
+    return stat(p.c_str(), &st) == 0 && S_ISDIR(st.st_mode) &&
+           st.st_uid == 0 && (st.st_mode & 022) == 0;
+  };
+  auto add_unique = [](std::vector<std::string> &vec, const std::string &p) {
+    if (p.size() <= 1 || p[0] != '/') return;
+    if (std::find(vec.begin(), vec.end(), p) == vec.end()) vec.push_back(p);
+  };
+  auto add_prefix_with_lib_parent = [&](const std::string &dir) {
+    if (dir.size() <= 1 || dir[0] != '/' || is_std_lib(dir)) return;
+    fs::path p(dir);
+    if (!is_root_dir(p)) return;
+    std::string fn = p.filename().string();
+    fs::path root_p = (fn == "lib" || fn == "lib64") ? p.parent_path() : p;
+    if (root_p != "/" && is_root_dir(root_p)) add_unique(ro, root_p.string());
+    else add_unique(ro, p.string());
+  };
+  std::error_code ec;
+  fs::path ld_dir("/etc/ld.so.conf.d");
+  if (fs::is_directory(ld_dir, ec) && !ec) {
+    for (const auto &ent : fs::directory_iterator(ld_dir, ec)) {
+      if (ec) break;
+      if (!ent.is_regular_file(ec) || ent.path().extension() != ".conf") continue;
+      struct stat st{};
+      if (stat(ent.path().c_str(), &st) != 0 || st.st_uid != 0 || (st.st_mode & 022)) continue;
+      std::ifstream in(ent.path());
+      std::string line;
+      while (std::getline(in, line)) {
+        size_t s = line.find_first_not_of(" \t\r\n");
+        if (s == std::string::npos || line[s] != '/') continue;
+        size_t e = line.find_last_not_of(" \t\r\n");
+        std::string dir = line.substr(s, e - s + 1);
+        add_prefix_with_lib_parent(dir);
+        if (!getenv("SAILDROID_HOST_EGL_DIR") && !is_std_lib(dir) &&
+            is_root_dir(dir) && access((fs::path(dir) / "libEGL.so.1").c_str(), F_OK) == 0) {
+          setenv("SAILDROID_HOST_EGL_DIR", dir.c_str(), 0);
+        }
+      }
+    }
+  }
+  if (const char *dri = getenv("LIBGL_DRIVERS_PATH"); dri && dri[0] == '/') {
+    std::string d(dri);
+    auto col = d.find(':');
+    if (col != std::string::npos) d.resize(col);
+    while (d.size() > 1 && d.back() == '/') d.pop_back();
+    if (d.size() > 4 && d.compare(d.size() - 4, 4, "/dri") == 0) d.resize(d.size() - 4);
+    add_prefix_with_lib_parent(d);
+  }
+  if (const char *vk = getenv("VK_ICD_FILENAMES"); vk && vk[0] == '/') {
+    std::string s(vk);
+    size_t pos = 0;
+    while (pos < s.size()) {
+      size_t col = s.find(':', pos);
+      std::string item = s.substr(pos, col == std::string::npos ? std::string::npos : col - pos);
+      if (item.size() > 1 && item[0] == '/') {
+        fs::path p = fs::path(item).parent_path();
+        while (p != "/" && (p.filename() == "icd.d" || p.filename() == "vulkan" || p.filename() == "share")) {
+          p = p.parent_path();
+        }
+        if (p != "/" && p != "/usr" && p != "/etc") add_prefix_with_lib_parent(p.string());
+      }
+      if (col == std::string::npos) break;
+      pos = col + 1;
+    }
+  }
+  fs::path mnt_dir("/mnt");
+  if (fs::is_directory(mnt_dir, ec) && !ec) {
+    for (const auto &ent : fs::directory_iterator(mnt_dir, ec)) {
+      if (ec) break;
+      std::string fn = ent.path().filename().string();
+      if (fn.size() > 4 && fn.compare(fn.size() - 4, 4, "-hal") == 0 && is_root_dir(ent.path())) {
+        add_unique(ro, ent.path().string());
+      }
+    }
+  }
+  fs::path run_dir("/run");
+  if (fs::is_directory(run_dir, ec) && !ec) {
+    for (const auto &ent : fs::directory_iterator(run_dir, ec)) {
+      if (ec) break;
+      std::string fn = ent.path().filename().string();
+      if ((fn == "droidmedia" ||
+           (fn.size() > 11 && fn.compare(fn.size() - 11, 11, "-droidmedia") == 0)) &&
+          ent.is_directory(ec)) {
+        add_unique(rw, ent.path().string());
+      }
+    }
+  }
+  if (const char *bs = getenv("SAILDROID_CODEC_BROKER_SOCKET"); bs && bs[0] == '/') {
+    fs::path bp = fs::path(bs).parent_path();
+    if (bp != "/" && fs::is_directory(bp, ec)) add_unique(rw, bp.string());
+  }
+  fs::path conf("/etc/saildroid/sandbox-paths.conf");
+  struct stat cst{};
+  if (stat(conf.c_str(), &cst) == 0 && S_ISREG(cst.st_mode) && cst.st_uid == 0 && !(cst.st_mode & 022)) {
+    std::ifstream in(conf);
+    std::string line;
+    while (std::getline(in, line)) {
+      size_t s = line.find_first_not_of(" \t\r\n");
+      if (s == std::string::npos || line[s] == '#') continue;
+      size_t e = line.find_last_not_of(" \t\r\n");
+      std::string entry = line.substr(s, e - s + 1);
+      if (entry.rfind("ro:/", 0) == 0 && entry.find("..") == std::string::npos) {
+        add_unique(ro, entry.substr(3));
+      } else if (entry.rfind("rw:/", 0) == 0 && entry.find("..") == std::string::npos) {
+        add_unique(rw, entry.substr(3));
+      }
+    }
+  }
+}
 static void load_missing_host_gpu_env() {
   std::error_code ec;
   fs::path env_dir("/usr/lib/environment.d");
@@ -455,7 +574,13 @@ static void environment(const fs::path &root) {
     trusted(root / "lib/libsdcharacter-icu63.so");
     preload += (root / "lib/libsdcharacter-icu63.so").string() + ":";
   }
-  preload += (root / "lib/libdl_bio.so.0").string() + ":libresolv.so.2";
+  fs::path dl_bio_path = root / "lib/linker/libdl_bio.so.0";
+  if (fs::exists(dl_bio_path) && !fs::is_symlink(dl_bio_path)) {
+    trusted(dl_bio_path);
+  } else {
+    dl_bio_path = root / "lib/libdl_bio.so.0";
+  }
+  preload += dl_bio_path.string() + ":libresolv.so.2";
   env("LD_PRELOAD", preload);
   // glibc >= 2.35 registers rseq per thread on Linux >= 4.18, which Chromium's
   // Android BaselinePolicyAndroid rejects (!BUILDFLAG(IS_ANDROID) guard).
@@ -571,13 +696,42 @@ static Json app_record(const std::string &name) {
   r["_record_sha256"] = sha(raw_record);
   if (r.at("package") != name)
     throw std::runtime_error("Application record differs");
+  fs::path canon_app = fs::canonical(app);
   for (auto key : {"apk", "native", "icon", "data"}) {
     auto p = fs::canonical(r.at(key).get<std::string>());
-    auto relative = p.lexically_relative(fs::canonical(app));
+    auto relative = p.lexically_relative(canon_app);
     if (relative.empty() || *relative.begin() == "..")
       throw std::runtime_error("Application path escaped");
   }
+  if (r.contains("splitApks") && r.at("splitApks").is_array()) {
+    const auto &splits = r.at("splitApks");
+    if (r.contains("splitNames") && (!r.at("splitNames").is_array() ||
+                                     r.at("splitNames").size() != splits.size()))
+      throw std::runtime_error("Application splitNames mismatch");
+    for (const auto &item : splits) {
+      if (!item.is_string())
+        throw std::runtime_error("Invalid split APK path");
+      auto p = fs::canonical(item.get<std::string>());
+      if (!fs::is_regular_file(p))
+        throw std::runtime_error("Split APK is not a regular file");
+      auto relative = p.lexically_relative(canon_app);
+      if (relative.empty() || *relative.begin() == "..")
+        throw std::runtime_error("Split APK path escaped");
+    }
+  }
   return r;
+}
+static std::string join_json_string_array(const Json &arr) {
+  if (!arr.is_array()) return {};
+  std::string out;
+  for (const auto &item : arr) {
+    if (!item.is_string()) continue;
+    std::string s = item.get<std::string>();
+    if (s.empty()) continue;
+    if (!out.empty()) out.push_back(':');
+    out += s;
+  }
+  return out;
 }
 static void connect_manager(const fs::path &root) {
   GError *e = nullptr;
@@ -637,6 +791,39 @@ static void connect_manager(const fs::path &root) {
     throw std::runtime_error("Native manager did not become ready");
   sd_label_host_workers();
 }
+static void preload_hybris_platform_backends() {
+  if (access("/usr/libexec/droid-hybris", F_OK) != 0)
+    return;
+  std::string plat = "wayland";
+  if (const char *env_plat = getenv("EGL_PLATFORM")) {
+    std::string candidate(env_plat);
+    if (!candidate.empty() && candidate.find('/') == std::string::npos &&
+        candidate.find("..") == std::string::npos)
+      plat = std::move(candidate);
+  }
+  // Eagerly resolve libhybris graphics backends before any app thread or app
+  // native library loads so GOT/RELRO pages cannot be flipped to PROT_READ
+  // mid-dlopen (e.g. by in-process scanners issuing raw syscalls). Handles stay
+  // intentionally resident and CoW-shared across zygote-forked children.
+  // Load libwayland-client.so.0 first so its wl_*_interface tables relocate
+  // against itself rather than libwayland-server.so.0 (which appears earlier
+  // in eglplatform_wayland.so's DT_NEEDED list).
+  for (const char *soname : {"libwayland-client.so.0", "libEGL.so.1",
+                             "libGLESv2.so.2", "libwayland-egl.so.1",
+                             "libvulkan.so.1"}) {
+    (void)dlopen(soname, RTLD_NOW | RTLD_LOCAL);
+  }
+  const std::string plugins[] = {"eglplatform_" + plat + ".so",
+                                 "vulkanplatform_" + plat + ".so"};
+  for (const char *dir : {"/usr/lib64/libhybris", "/usr/lib/libhybris"}) {
+    for (const auto &plugin : plugins) {
+      std::string path = std::string(dir) + "/" + plugin;
+      if (access(path.c_str(), R_OK) == 0)
+        (void)dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    }
+  }
+  (void)dlerror();
+}
 static void verify_native_preload_owners(const fs::path &root) {
   if (fs::exists(root / "lib/libsdstrictmath-fdlibm.so")) {
     Dl_info owner{};
@@ -682,13 +869,14 @@ static void apply_app_sandbox(const fs::path &root, const Json &manifest,
     if (executable != root / "bin/touch")
       throw std::runtime_error("Private application commands escaped component");
     trusted(executable);
-    const char *inherited = getenv("PATH");
-    env("PATH", (root / "bin").string() + ":" +
-        (inherited ? inherited : "/usr/bin:/bin"));
+    env("PATH", (root / "bin").string() + ":/usr/bin:/bin");
     std::cerr << "SDHOST=app_commands|backend=android10-toybox|owner=component-private"
                  "|scope=application-process\n";
+  } else {
+    env("PATH", "/usr/bin:/bin");
   }
   SdSandboxPolicyConfig cfg;
+  collect_host_sandbox_extra_paths(cfg.extra_ro_paths, cfg.extra_rw_paths);
   std::string data_str = data_dir.string();
   std::string root_str = root.string();
   cfg.package_name = package.c_str();
@@ -698,13 +886,22 @@ static void apply_app_sandbox(const fs::path &root, const Json &manifest,
   SdSandboxTier tier = sd_install_adaptive_filesystem_sandbox(cfg);
   if (tier == SdSandboxTier::None)
     throw std::runtime_error("Cannot enforce Android app hardlink restriction");
+  auto configure_path_guard =
+      reinterpret_cast<void (*)(const char *, const char *)>(
+          dlsym(RTLD_DEFAULT, "sd_path_sandbox_configure"));
+  if (configure_path_guard) {
+    configure_path_guard(package.c_str(), data_str.c_str());
+  }
   const char *tier_name =
       cfg.exempt ? "exempt"
                  : (tier == SdSandboxTier::Tier1Landlock ? "tier1-landlock"
                                                          : "tier2-seccomp-path");
   std::cerr << "SDHOST=app_filesystem_policy|hardlinks=denied|errno=EACCES"
                "|existing_threads=synchronized|scope=application-process|tier="
-            << tier_name << '\n';
+            << tier_name << "|path_guard="
+            << (configure_path_guard ? (cfg.exempt ? "exempt" : "configured")
+                                     : "skipped")
+            << '\n';
 }
 int sd_host_post_fork_setup(
     const fs::path &root, const std::vector<std::string> &req_args,
@@ -750,6 +947,7 @@ int sd_host_post_fork_setup(
       throw std::runtime_error("Component identity differs");
     if (package.empty())
       throw std::runtime_error("Missing package");
+    is_fg_activity_subprocess = !activity.empty();
 
     instance =
         package +
@@ -882,6 +1080,16 @@ int sd_host_post_fork_setup(
     java_props.emplace_back(
         "saidroid.apk",
         ensure_flat_apk_link(package, app.at("apk").get<std::string>()));
+    if (app.contains("splitApks") && app.at("splitApks").is_array() && !app.at("splitApks").empty()) {
+      std::string joined_apks = join_json_string_array(app.at("splitApks"));
+      if (!joined_apks.empty())
+        java_props.emplace_back("saidroid.split.apks", joined_apks);
+      if (app.contains("splitNames")) {
+        std::string joined_names = join_json_string_array(app.at("splitNames"));
+        if (!joined_names.empty())
+          java_props.emplace_back("saidroid.split.names", joined_names);
+      }
+    }
     java_props.emplace_back("saidroid.native", app.at("native").get<std::string>());
     java_props.emplace_back("saidroid.data", data.string());
     java_props.emplace_back("saidroid.package.debuggable",
@@ -968,7 +1176,12 @@ static std::vector<std::string> build_common_art_args(const fs::path &root,
       "-Dsaidroid.bridge.library=" + (root / "lib/libsdbridge.so").string(),
       "-Dsaidroid.window.library=" + (root / "lib/libsdwindow.so").string(),
       "-Dsaidroid.ime.library=" + (root / "lib/libsdmaliit.so").string(),
-      "-Dsaidroid.native.runtime=" + (root / "android-libs").string()};
+      "-Dsaidroid.native.runtime=" + (root / "android-libs").string(),
+      // Host-built ART defaults kDefaultGenerateDebugInfo=true, which writes
+      // /tmp/jit-<pid>.dump and /tmp/perf-<pid>.map for every JIT-compiled
+      // method. Disable it for both app and helper/manager VMs.
+      "-Xcompiler-option",
+      "--no-generate-debug-info"};
   if (app_heap_policy) {
     SdArtHeapPolicy baseline{};
     if (manifest.contains("art_heap_policy")) {
@@ -1011,12 +1224,6 @@ static std::vector<std::string> build_common_art_args(const fs::path &root,
     args.push_back("-XX:ParallelGCThreads=" + std::to_string(par_gc));
     args.push_back("-XX:ConcGCThreads=" + std::to_string(conc_gc));
     args.push_back("-XX:FastClassNotFoundException=true");
-    // Host-built ART defaults kDefaultGenerateDebugInfo=true, which causes
-    // JitCompiler to open /tmp/jit-<pid>.dump + /tmp/perf-<pid>.map and write
-    // DWARF/ELF debug info to disk on every JIT-compiled method. Disable it
-    // globally (matching AOSP target builds) to eliminate startup JIT I/O.
-    args.push_back("-Xcompiler-option");
-    args.push_back("--no-generate-debug-info");
     args.push_back("-Xjitthreshold:2000");
     args.push_back("-Xjitwarmupthreshold:1000");
     args.push_back(eff.ram_total_mb >= 6144 ? "-Xjitmaxsize:64m" : "-Xjitmaxsize:32m");
@@ -1137,6 +1344,7 @@ int main(int argc, char **argv) {
       } else
         throw std::runtime_error("Unknown host option: " + a);
     }
+    is_fg_activity_subprocess = !activity.empty();
     if (session) {
       unsetenv("LD_PRELOAD");
       int fd =
@@ -1189,6 +1397,7 @@ int main(int argc, char **argv) {
         raw.push_back(s.data());
       raw.push_back(nullptr);
       unsetenv("LD_PRELOAD");
+      preload_hybris_platform_backends();
       return sd_zygote_main(root, static_cast<int>(args.size()), raw.data());
     }
     if (requested_root.empty())
@@ -1231,8 +1440,8 @@ int main(int argc, char **argv) {
       } else if (source.find("://") != source.npos)
         throw std::runtime_error("Select a local APK file");
       fs::path path = fs::canonical(source);
-      if (!fs::is_regular_file(path))
-        throw std::runtime_error("APK source is not a regular file");
+      if (!fs::is_regular_file(path) && !fs::is_directory(path))
+        throw std::runtime_error("APK source is not a regular file or split directory");
       install = path.string();
       if (install.size() > 16000)
         throw std::runtime_error("APK source is too long");
@@ -1512,6 +1721,8 @@ int main(int argc, char **argv) {
               << "|since_launch_ms=0\n";
     sd_host_phase("registered");
     verify_native_preload_owners(root);
+    if (!broker)
+      preload_hybris_platform_backends();
     fs::path data = app.at("data").get<std::string>();
     fs::create_directories(data);
     chmod(data.c_str(), 0700);
@@ -1541,6 +1752,16 @@ int main(int argc, char **argv) {
     args.push_back("-Dsaidroid.package=" + package);
     args.push_back("-Dsaidroid.apk=" +
                    ensure_flat_apk_link(package, app.at("apk").get<std::string>()));
+    if (app.contains("splitApks") && app.at("splitApks").is_array() && !app.at("splitApks").empty()) {
+      std::string joined_apks = join_json_string_array(app.at("splitApks"));
+      if (!joined_apks.empty())
+        args.push_back("-Dsaidroid.split.apks=" + joined_apks);
+      if (app.contains("splitNames")) {
+        std::string joined_names = join_json_string_array(app.at("splitNames"));
+        if (!joined_names.empty())
+          args.push_back("-Dsaidroid.split.names=" + joined_names);
+      }
+    }
     args.push_back("-Dsaidroid.native=" + app.at("native").get<std::string>());
     args.push_back("-Dsaidroid.data=" + data.string());
     if (!broker && !manager) {

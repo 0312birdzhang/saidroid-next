@@ -22,6 +22,7 @@ import android.view.ViewGroup;
 import android.widget.ArrayAdapter;
 import android.widget.BaseAdapter;
 import android.widget.Button;
+import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.GridView;
 import android.widget.ImageView;
@@ -59,6 +60,8 @@ public final class SdDocumentPicker extends Activity {
     private TextView title;
     private Button toggleMode;
     private Button choose;
+    private EditText createNameInput;
+    private boolean createMode;
     private boolean multiple;
     private boolean preferGrid;
     private boolean gridMode;
@@ -75,10 +78,31 @@ public final class SdDocumentPicker extends Activity {
         return intent;
     }
 
+    private static String effectiveMime(Intent selected, String resolvedType) {
+        if (selected == null) return null;
+        String mime = selected.getType() == null ? resolvedType : selected.getType();
+        if (mime != null && mime.indexOf('/') > 0) return mime;
+        if (Intent.ACTION_PICK.equals(selected.getAction())) {
+            Uri data = selected.getData();
+            if (data != null) {
+                String path = data.toString().toLowerCase(Locale.US);
+                if (path.contains("/images") || path.contains("image")) return "image/*";
+                if (path.contains("/video") || path.contains("video")) return "video/*";
+                if (path.contains("/audio") || path.contains("audio")) return "audio/*";
+            }
+            return "image/*";
+        }
+        return null;
+    }
+
     public static ResolveInfo resolve(Intent intent, String type) {
         Intent selected = request(intent);
-        if (selected == null || !(Intent.ACTION_GET_CONTENT.equals(selected.getAction())
-                || Intent.ACTION_OPEN_DOCUMENT.equals(selected.getAction()))) return null;
+        if (selected == null) return null;
+        String action = selected.getAction();
+        boolean isPick = Intent.ACTION_PICK.equals(action);
+        if (!isPick && !Intent.ACTION_GET_CONTENT.equals(action)
+                && !Intent.ACTION_OPEN_DOCUMENT.equals(action)
+                && !Intent.ACTION_CREATE_DOCUMENT.equals(action)) return null;
         ComponentName component = selected.getComponent();
         if (component != null && !new ComponentName(SdApkPackage.NAME, SdDocumentPicker.class.getName()).equals(component)) return null;
         if (selected.getPackage() != null && !SdApkPackage.NAME.equals(selected.getPackage())) return null;
@@ -86,7 +110,7 @@ public final class SdDocumentPicker extends Activity {
         if (categories != null) for (String category : categories) {
             if (!Intent.CATEGORY_DEFAULT.equals(category) && !Intent.CATEGORY_OPENABLE.equals(category)) return null;
         }
-        String mime = selected.getType() == null ? type : selected.getType();
+        String mime = effectiveMime(selected, type);
         if (mime == null || mime.indexOf('/') <= 0) return null;
         ResolveInfo result = new ResolveInfo();
         result.activityInfo = activityInfo();
@@ -112,7 +136,9 @@ public final class SdDocumentPicker extends Activity {
     private boolean isMediaRequest() {
         if (request == null) return false;
         String[] types = request.getStringArrayExtra(Intent.EXTRA_MIME_TYPES);
-        if (types == null || types.length == 0) types = new String[]{request.getType()};
+        if (types == null || types.length == 0) {
+            types = new String[]{effectiveMime(request, request.getType())};
+        }
         for (String t : types) {
             if (t == null) continue;
             String low = t.toLowerCase(Locale.US);
@@ -135,8 +161,9 @@ public final class SdDocumentPicker extends Activity {
         super.onCreate(state);
         if (resolve(getIntent(), getIntent().getType()) == null) { finish(); return; }
         request = request(getIntent());
-        multiple = request.getBooleanExtra(Intent.EXTRA_ALLOW_MULTIPLE, false);
-        preferGrid = isMediaRequest();
+        createMode = Intent.ACTION_CREATE_DOCUMENT.equals(request.getAction());
+        multiple = !createMode && request.getBooleanExtra(Intent.EXTRA_ALLOW_MULTIPLE, false);
+        preferGrid = !createMode && isMediaRequest();
         LinearLayout content = new LinearLayout(this);
         content.setOrientation(LinearLayout.VERTICAL);
         int padding = dp(12);
@@ -183,12 +210,20 @@ public final class SdDocumentPicker extends Activity {
 
         content.addView(body, new LinearLayout.LayoutParams(-1, 0, 1));
 
+        createNameInput = new EditText(this);
+        createNameInput.setSingleLine(true);
+        createNameInput.setHint("输入文件名");
+        String suggestedName = request.getStringExtra(Intent.EXTRA_TITLE);
+        createNameInput.setText((suggestedName != null && !suggestedName.trim().isEmpty()) ? suggestedName.trim() : "untitled");
+        createNameInput.setVisibility(createMode ? View.VISIBLE : View.GONE);
+        content.addView(createNameInput, new LinearLayout.LayoutParams(-1, -2));
+
         LinearLayout bottomBar = new LinearLayout(this);
         bottomBar.setOrientation(LinearLayout.HORIZONTAL);
         choose = new Button(this);
-        choose.setText("选择文件");
-        choose.setEnabled(false);
-        choose.setVisibility(multiple ? View.VISIBLE : View.GONE);
+        choose.setText(createMode ? "保存到此处" : "选择文件");
+        choose.setEnabled(createMode);
+        choose.setVisibility((multiple || createMode) ? View.VISIBLE : View.GONE);
         choose.setOnClickListener(view -> complete());
         bottomBar.addView(choose, new LinearLayout.LayoutParams(0, -2, 1f));
         Button cancel = new Button(this);
@@ -211,18 +246,45 @@ public final class SdDocumentPicker extends Activity {
 
     private File initialFolder() {
         Uri uri = request.getParcelableExtra(DocumentsContract.EXTRA_INITIAL_URI);
-        if (uri == null || !"com.android.externalstorage.documents".equals(uri.getAuthority())) return null;
-        try {
-            String id = DocumentsContract.getDocumentId(uri);
-            if (!id.startsWith("primary:")) return null;
-            File directory = SdDocumentsProvider.checked(new File(System.getenv("EXTERNAL_STORAGE"), id.substring(8)));
-            return directory.isDirectory() ? directory : null;
-        } catch (IOException | IllegalArgumentException failure) { return null; }
+        if (uri != null && "com.android.externalstorage.documents".equals(uri.getAuthority())) {
+            try {
+                String id = DocumentsContract.getDocumentId(uri);
+                if (id.startsWith("primary:")) {
+                    File directory = SdDocumentsProvider.checked(new File(System.getenv("EXTERNAL_STORAGE"), id.substring(8)));
+                    if (directory.isDirectory()) return directory;
+                }
+            } catch (IOException | IllegalArgumentException ignored) {
+            }
+        }
+        if (Intent.ACTION_PICK.equals(request.getAction()) && preferGrid) {
+            for (File root : roots) {
+                String name = root.getName();
+                if ("Pictures".equalsIgnoreCase(name) || "DCIM".equalsIgnoreCase(name)) {
+                    return root;
+                }
+            }
+            for (File root : roots) {
+                for (String sub : new String[]{"DCIM", "Pictures"}) {
+                    File candidate = new File(root, sub);
+                    if (candidate.isDirectory()) {
+                        try {
+                            File checked = SdDocumentsProvider.checked(candidate);
+                            File[] items = checked.listFiles();
+                            if (items != null && items.length > 0) return checked;
+                        } catch (IOException ignored) {
+                        }
+                    }
+                }
+            }
+        }
+        return null;
     }
 
     private boolean matches(File file) {
         String[] types = request.getStringArrayExtra(Intent.EXTRA_MIME_TYPES);
-        if (types == null || types.length == 0) types = new String[]{request.getType()};
+        if (types == null || types.length == 0) {
+            types = new String[]{effectiveMime(request, request.getType())};
+        }
         String actual = SdDocumentsProvider.mime(file);
         for (String type : types) if (type != null && ("*/*".equals(type) || actual.equals(type)
                 || type.endsWith("/*") && actual.startsWith(type.substring(0, type.length() - 1)))) return true;
@@ -418,6 +480,10 @@ public final class SdDocumentPicker extends Activity {
         if (position < 0 || position >= entries.size()) return;
         File file = entries.get(position);
         if (file.isDirectory()) { show(file); return; }
+        if (createMode) {
+            if (createNameInput != null) createNameInput.setText(file.getName());
+            return;
+        }
         if (!multiple) { selected.add(file); complete(); return; }
         if (selected.contains(file)) selected.remove(file);
         else if (selected.size() < 256) selected.add(file);
@@ -428,6 +494,31 @@ public final class SdDocumentPicker extends Activity {
     }
 
     private void complete() {
+        if (createMode) {
+            File targetDir = folder;
+            if (targetDir == null && roots != null && !roots.isEmpty()) targetDir = roots.get(0);
+            String fname = createNameInput != null ? String.valueOf(createNameInput.getText()).trim() : "";
+            if (targetDir == null || fname.isEmpty()) {
+                title.setText("请先选择目录并输入有效文件名");
+                return;
+            }
+            try {
+                Uri created = SdDocumentsProvider.grantCreate(targetDir, fname);
+                String outMime = effectiveMime(request, request.getType());
+                if (outMime == null || outMime.contains("*")) outMime = SdDocumentsProvider.mime(new File(targetDir, fname));
+                Intent result = new Intent().setDataAndType(created, outMime)
+                        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                                | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                                | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+                setResult(RESULT_OK, result);
+                System.err.println("SDDOCUMENT=create_completed|name=" + fname);
+                finish();
+            } catch (IOException | RuntimeException failure) {
+                title.setText("无法创建文件：" + failure.getMessage());
+                System.err.println("SDDOCUMENT=create_failed|type=" + failure.getClass().getName());
+            }
+            return;
+        }
         if (selected.isEmpty()) return;
         try {
             boolean persistable = Intent.ACTION_OPEN_DOCUMENT.equals(request.getAction());

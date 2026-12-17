@@ -23,6 +23,8 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <cstring>
+#include <cstdint>
+#include <cstddef>
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/stat.h>
@@ -57,6 +59,7 @@ class WebHost : public QObject {
     QOpenGLContext context;
     QOffscreenSurface surface;
     std::unique_ptr<QOpenGLFramebufferObject> fbo;
+    std::unique_ptr<QOpenGLFramebufferObject> flipFbo;
     QQmlEngine engine;
     std::unique_ptr<WebBoundary> boundary;
     std::unique_ptr<WebIme> ime;
@@ -79,15 +82,158 @@ class WebHost : public QObject {
     size_t shmSize = 0;
     bool dmaBufCapable = false;
 
+    // GPU vertical flip + unpremultiply into an offscreen FBO followed by a
+    // direct glReadPixels() straight into the 3-slot SHM buffer (or pipe
+    // scratch). Avoids the ~9.3 MB readbackScratch buffer and CPU
+    // flipAndUnpremultiplyRows(), and avoids GL_PIXEL_PACK_BUFFER because
+    // glMapBufferRange() on uncached/WC mobile GPU memory was measured 2.6x
+    // slower (78.3 ms/f vs 30.1 ms/f, 2.9x CPU) than direct cached readback.
+    GLuint flipProg = 0, flipVbo = 0;
+    GLint flipPosLoc = -1, flipTexLoc = -1;
+    bool gpuFlipEnabled = false;
+
+    void destroyGpuFlipResources() {
+        if (QOpenGLFunctions *gl = context.functions()) {
+            if (flipVbo) { gl->glDeleteBuffers(1, &flipVbo); flipVbo = 0; }
+            if (flipProg) { gl->glDeleteProgram(flipProg); flipProg = 0; }
+        }
+        flipFbo.reset();
+        flipPosLoc = -1;
+        flipTexLoc = -1;
+        gpuFlipEnabled = false;
+    }
+
+    void disableGpuFlipFallback() {
+        if (!gpuFlipEnabled) return;
+        qWarning("SDWEBHOST=gpu_flip_fallback|reason=runtime_gl_error");
+        destroyGpuFlipResources();
+        window.resetOpenGLState();
+    }
+
+    void initGpuFlipPipeline() {
+        const char *noFlip = ::getenv("SAILDROID_WEBVIEW_NO_GPU_FLIP");
+        if (noFlip && std::strcmp(noFlip, "1") == 0) return;
+        QOpenGLFunctions *gl = context.functions();
+        if (!gl) return;
+        auto compile = [gl](GLenum type, const char *src) -> GLuint {
+            GLuint sh = gl->glCreateShader(type);
+            if (!sh) return 0;
+            gl->glShaderSource(sh, 1, &src, nullptr);
+            gl->glCompileShader(sh);
+            GLint ok = 0;
+            gl->glGetShaderiv(sh, GL_COMPILE_STATUS, &ok);
+            if (!ok) { gl->glDeleteShader(sh); return 0; }
+            return sh;
+        };
+        static const char *kVs =
+            "attribute vec2 aPos;\n"
+            "varying vec2 vUv;\n"
+            "void main() {\n"
+            "  vUv = vec2(aPos.x * 0.5 + 0.5, 0.5 - aPos.y * 0.5);\n"
+            "  gl_Position = vec4(aPos, 0.0, 1.0);\n"
+            "}\n";
+        static const char *kFs =
+            "precision highp float;\n"
+            "varying vec2 vUv;\n"
+            "uniform sampler2D uTex;\n"
+            "void main() {\n"
+            "  vec4 c = texture2D(uTex, vUv);\n"
+            "  if (c.a > 0.0 && c.a < 1.0) {\n"
+            "    c.rgb = clamp(c.rgb / c.a, 0.0, 1.0);\n"
+            "  }\n"
+            "  gl_FragColor = c;\n"
+            "}\n";
+        GLuint vs = compile(GL_VERTEX_SHADER, kVs);
+        GLuint fs = compile(GL_FRAGMENT_SHADER, kFs);
+        if (!vs || !fs) {
+            if (vs) gl->glDeleteShader(vs);
+            if (fs) gl->glDeleteShader(fs);
+            return;
+        }
+        flipProg = gl->glCreateProgram();
+        gl->glAttachShader(flipProg, vs);
+        gl->glAttachShader(flipProg, fs);
+        gl->glLinkProgram(flipProg);
+        gl->glDeleteShader(vs);
+        gl->glDeleteShader(fs);
+        GLint linked = 0;
+        gl->glGetProgramiv(flipProg, GL_LINK_STATUS, &linked);
+        if (!linked) { destroyGpuFlipResources(); return; }
+        flipPosLoc = gl->glGetAttribLocation(flipProg, "aPos");
+        flipTexLoc = gl->glGetUniformLocation(flipProg, "uTex");
+        if (flipPosLoc < 0) { destroyGpuFlipResources(); return; }
+        static const float kQuad[8] = {-1.0f, -1.0f, 1.0f, -1.0f, -1.0f, 1.0f, 1.0f, 1.0f};
+        gl->glGenBuffers(1, &flipVbo);
+        gl->glBindBuffer(GL_ARRAY_BUFFER, flipVbo);
+        gl->glBufferData(GL_ARRAY_BUFFER, sizeof(kQuad), kQuad, GL_STATIC_DRAW);
+        gl->glBindBuffer(GL_ARRAY_BUFFER, 0);
+        flipFbo.reset(new QOpenGLFramebufferObject(QSize(width, height), QOpenGLFramebufferObject::NoAttachment));
+        if (!flipFbo->isValid()) { destroyGpuFlipResources(); return; }
+        gpuFlipEnabled = true;
+        window.resetOpenGLState();
+    }
+
+    bool readbackGpuFlipped(unsigned char *dst) {
+        if (!gpuFlipEnabled || !dst || !fbo || !fbo->isValid()) return false;
+        if (!flipFbo || flipFbo->width() != width || flipFbo->height() != height || !flipFbo->isValid()) {
+            flipFbo.reset(new QOpenGLFramebufferObject(QSize(width, height), QOpenGLFramebufferObject::NoAttachment));
+            if (!flipFbo || !flipFbo->isValid()) {
+                disableGpuFlipFallback();
+                return false;
+            }
+        }
+        QOpenGLFunctions *gl = context.functions();
+        while (gl->glGetError() != GL_NO_ERROR) {}
+        if (!flipFbo->bind()) {
+            disableGpuFlipFallback();
+            return false;
+        }
+        gl->glViewport(0, 0, width, height);
+        gl->glDisable(GL_BLEND);
+        gl->glDisable(GL_DEPTH_TEST);
+        gl->glDisable(GL_SCISSOR_TEST);
+        gl->glDisable(GL_CULL_FACE);
+        gl->glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        gl->glActiveTexture(GL_TEXTURE0);
+        gl->glBindTexture(GL_TEXTURE_2D, fbo->texture());
+        gl->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        gl->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        gl->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        gl->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        gl->glUseProgram(flipProg);
+        if (flipTexLoc >= 0) gl->glUniform1i(flipTexLoc, 0);
+        gl->glBindBuffer(GL_ARRAY_BUFFER, flipVbo);
+        gl->glEnableVertexAttribArray(GLuint(flipPosLoc));
+        gl->glVertexAttribPointer(GLuint(flipPosLoc), 2, GL_FLOAT, GL_FALSE, 0, nullptr);
+        gl->glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        gl->glDisableVertexAttribArray(GLuint(flipPosLoc));
+        gl->glBindBuffer(GL_ARRAY_BUFFER, 0);
+        gl->glBindTexture(GL_TEXTURE_2D, 0);
+        gl->glUseProgram(0);
+        gl->glPixelStorei(GL_PACK_ALIGNMENT, 4);
+        gl->glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, dst);
+        flipFbo->release();
+        const GLenum err = gl->glGetError();
+        window.resetOpenGLState();
+        if (err != GL_NO_ERROR) {
+            disableGpuFlipFallback();
+            return false;
+        }
+        return true;
+    }
+
     void probeDmaBufSupport() {
         const char *want = ::getenv("SAILDROID_WEBVIEW_DMABUF");
         const bool optIn = (want && want[0] == '1');
-        auto *queryFn = context.getProcAddress("eglExportDMABUFImageQueryMESA");
-        auto *exportFn = context.getProcAddress("eglExportDMABUFImageMESA");
-        auto *createImgFn = context.getProcAddress("eglCreateImageKHR");
+        auto *queryFn = context.getProcAddress(QByteArrayLiteral("eglExportDMABUFImageQueryMESA"));
+        auto *exportFn = context.getProcAddress(QByteArrayLiteral("eglExportDMABUFImageMESA"));
+        auto *createImgFn = context.getProcAddress(QByteArrayLiteral("eglCreateImageKHR"));
         dmaBufCapable = (queryFn != nullptr && exportFn != nullptr && createImgFn != nullptr);
         const char *mode = (optIn && dmaBufCapable) ? "dmabuf-ready-shm3" : (shmBase ? "shm3" : "pipe");
-        qWarning("SDWEBHOST=transport|mode=%s|dmabuf_ext=%d|opt_in=%d", mode, dmaBufCapable ? 1 : 0, optIn ? 1 : 0);
+        const QSurfaceFormat fmt = context.format();
+        qWarning("SDWEBHOST=transport|mode=%s|dmabuf_ext=%d|opt_in=%d|gles=%d.%d|gpu_flip=%d",
+                 mode, dmaBufCapable ? 1 : 0, optIn ? 1 : 0,
+                 fmt.majorVersion(), fmt.minorVersion(), gpuFlipEnabled ? 1 : 0);
     }
 
     QObject *webObject() {
@@ -215,6 +361,7 @@ class WebHost : public QObject {
                 const int oldBytes = width * height * 4;
                 width = w; height = h;
                 context.makeCurrent(&surface);
+                flipFbo.reset();
                 window.setGeometry(0,0,w,h); window.contentItem()->setSize(QSizeF(w,h));
                 root->setSize(QSizeF(w,h));
                 fbo.reset(new QOpenGLFramebufferObject(QSize(w,h),QOpenGLFramebufferObject::CombinedDepthStencil));
@@ -376,10 +523,11 @@ class WebHost : public QObject {
         if (renderPending) {
             renderPending = false;
             lastRenderTime.restart();
-            context.makeCurrent(&surface);
+            if (!context.makeCurrent(&surface)) return;
             control.polishItems(); control.sync();
             // WPE texture import can temporarily switch the current surface.
-            context.makeCurrent(&surface); fbo->bind(); control.render();
+            if (!context.makeCurrent(&surface)) return;
+            fbo->bind(); control.render();
             context.functions()->glFlush();
             // RenderControl never swaps a visible window. Complete the embedder
             // handshake explicitly so WPE releases and acknowledges its images.
@@ -387,30 +535,37 @@ class WebHost : public QObject {
             ++renders; frameDirty = true;
         }
         if (frameDirty && !awaitingAck) {
-            context.makeCurrent(&surface);
+            if (!context.makeCurrent(&surface)) return;
             if (!fbo || !fbo->isValid()) { QCoreApplication::exit(17); return; }
             const int frameBytes = width * height * 4;
-            if (readbackScratch.size() < size_t(frameBytes)) {
-                readbackScratch.resize(size_t(frameBytes));
+            const bool useShm = (shmBase && size_t(frameBytes) <= size_t(maxFrameBytes));
+            const int slot = writeSlot;
+            unsigned char *directDst = nullptr;
+            if (useShm) {
+                directDst = shmBase + size_t(slot) * size_t(maxFrameBytes);
+            } else {
+                if (pipeScratch.size() < size_t(frameBytes)) pipeScratch.resize(size_t(frameBytes));
+                directDst = pipeScratch.data();
             }
-            fbo->bind();
-            QOpenGLFunctions *gl = context.functions();
-            gl->glPixelStorei(GL_PACK_ALIGNMENT, 4);
-            gl->glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, readbackScratch.data());
-            if (gl->glGetError() != GL_NO_ERROR) { QCoreApplication::exit(17); return; }
+            if (!readbackGpuFlipped(directDst)) {
+                if (readbackScratch.size() < size_t(frameBytes)) {
+                    readbackScratch.resize(size_t(frameBytes));
+                }
+                fbo->bind();
+                QOpenGLFunctions *gl = context.functions();
+                gl->glPixelStorei(GL_PACK_ALIGNMENT, 4);
+                gl->glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, readbackScratch.data());
+                if (gl->glGetError() != GL_NO_ERROR) { QCoreApplication::exit(17); return; }
+                flipAndUnpremultiplyRows(directDst, readbackScratch.data(), width, height);
+            }
             ++serial; ++sentFrames; awaitingAck = true; frameDirty = false;
-            if (shmBase && size_t(frameBytes) <= size_t(maxFrameBytes)) {
-                const int slot = writeSlot;
-                unsigned char *dst = shmBase + size_t(slot) * size_t(maxFrameBytes);
-                flipAndUnpremultiplyRows(dst, readbackScratch.data(), width, height);
+            if (useShm) {
                 packet(QJsonObject{{"event","frame"},{"seq",double(serial)},{"width",width},{"height",height},
                        {"bytes",frameBytes},{"format","shm_rgba8888"},{"slot",slot}});
             } else {
-                if (pipeScratch.size() < size_t(frameBytes)) pipeScratch.resize(size_t(frameBytes));
-                flipAndUnpremultiplyRows(pipeScratch.data(), readbackScratch.data(), width, height);
                 packet(QJsonObject{{"event","frame"},{"seq",double(serial)},{"width",width},{"height",height},
                        {"bytes",frameBytes},{"format","rgba8888"}},
-                       QByteArray(reinterpret_cast<const char *>(pipeScratch.data()), frameBytes));
+                       QByteArray(reinterpret_cast<const char *>(directDst), frameBytes));
             }
             watchdog.start(15000); // A stalled/dead consumer cannot pin a renderer forever.
         }
@@ -468,13 +623,20 @@ public:
         if (!root) {qCritical()<<component.errors();return false;}
         root->setParentItem(window.contentItem());root->setSize(QSizeF(width,height));
         control.initialize(&context);window.setRenderTarget(fbo.get());initialized=true;
+        initGpuFlipPipeline();
         probeDmaBufSupport();
         packet(QJsonObject{{"event","ready"},{"protocol",1},{"visible_windows",0},{"dmabuf_capable",dmaBufCapable}});
         schedule(); return true;
     }
     ~WebHost() override {
         renderTimer.stop();watchdog.stop();
-        ime.reset();boundary.reset();context.makeCurrent(&surface);delete root;root=nullptr;cachedWebObject=nullptr;cachedWpeBackend=nullptr;control.invalidate();fbo.reset();
+        ime.reset();boundary.reset();
+        if (context.makeCurrent(&surface)) {
+            destroyGpuFlipResources();
+            delete root;root=nullptr;cachedWebObject=nullptr;cachedWpeBackend=nullptr;control.invalidate();fbo.reset();
+        } else {
+            flipFbo.reset();delete root;root=nullptr;cachedWebObject=nullptr;cachedWpeBackend=nullptr;fbo.reset();
+        }
         if (shmBase) { ::munmap(shmBase, shmSize); shmBase = nullptr; shmSize = 0; }
         qWarning("SDWEBHOST=closed|frames=%llu|renders=%llu|elapsed_ms=%lld",(unsigned long long)sentFrames,(unsigned long long)renders,(long long)lifetime.elapsed());
     }
@@ -483,7 +645,11 @@ public slots:
         const auto doc=QJsonDocument::fromJson(json.toUtf8());
         if (doc.isObject()) {
             if(boundary&&doc.object().value("event").toString()=="history"){boundary->history();return;}
-            if(boundary&&doc.object().value("event").toString()=="load"&&doc.object().value("status").toInt()==2){boundary->loaded(doc.object());return;}
+            if(boundary&&doc.object().value("event").toString()=="load"){
+                const int status=doc.object().value("status").toInt();
+                if(status==2){boundary->loaded(doc.object());return;}
+                if(status==0)boundary->flushFinishedLoads();
+            }
             if(boundary&&(doc.object().value("event").toString()=="title"||doc.object().value("event").toString()=="url"))boundary->history();
             packet(doc.object());
         }

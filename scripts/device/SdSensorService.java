@@ -149,9 +149,13 @@ public final class SdSensorService extends Binder {
         putIntLE(buf, 0); // mFifoMaxEventCount
         flattenString8(buf, s.stringType);
         flattenString8(buf, ""); // mRequiredPermission
+        // API 28 Sensor::unflatten expects a 29-byte unaligned tail after mRequiredPermission:
+        // u8 runtimeOp (0), i32 appOp (-1), i32 maxDelayUs, u32 flags, u8 uuid[16].
+        buf.write(0);
+        putIntLE(buf, -1);
         putIntLE(buf, s.maxDelayUs);
         putIntLE(buf, s.flags);
-        putIntLE(buf, 0); // mId
+        for (int i = 0; i < 16; i++) buf.write(0);
         byte[] raw = buf.toByteArray();
         // Parcel::write(LightFlattenable) writes byte size followed by 4-byte-aligned payload.
         reply.writeByteArray(raw);
@@ -241,6 +245,11 @@ public final class SdSensorService extends Binder {
             if(code==2){
                 int handle=data.readInt();
                 int enabled=data.readInt();
+                if(data.dataAvail()>=20){
+                    data.readLong(); // samplingPeriodNs
+                    data.readLong(); // maxBatchReportLatencyNs
+                    data.readInt();  // reservedFlags
+                }
                 if(!hasAdvertisedHandle(handle)){reply.writeInt(-22);return true;}
                 if(enabled!=0)enabledHandles.add(Integer.valueOf(handle));
                 else enabledHandles.remove(Integer.valueOf(handle));
@@ -248,6 +257,7 @@ public final class SdSensorService extends Binder {
             }
             if(code==3){
                 int handle=data.readInt();
+                if(data.dataAvail()>=8)data.readLong(); // samplingPeriodNs
                 reply.writeInt(hasAdvertisedHandle(handle)?0:-22);return true;
             }
             if(code==4){

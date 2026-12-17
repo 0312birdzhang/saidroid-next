@@ -16,4 +16,5 @@ NATIVE_DIRECTORIES = (
     'native/ime',
     'native/media/gstreamer-player',
     'native/media/droid-camera',
+    'native/keystore/prod',
 )

@@ -168,6 +168,10 @@ public class TrackBJavaProbe {
             Files.write(new File(bat, "technology").toPath(), "Li-poly\n".getBytes(StandardCharsets.UTF_8));
             Files.write(new File(usb, "type").toPath(), "USB_PD\n".getBytes(StandardCharsets.UTF_8));
             Files.write(new File(usb, "online").toPath(), "1\n".getBytes(StandardCharsets.UTF_8));
+            File ucsi = new File(sysfs, "ucsi-source-psy-usbc0");
+            ucsi.mkdirs();
+            Files.write(new File(ucsi, "type").toPath(), "USB\n".getBytes(StandardCharsets.UTF_8));
+            Files.write(new File(ucsi, "online").toPath(), "1\n".getBytes(StandardCharsets.UTF_8));
 
             SdBattery.setPowerSupplyRootForTest(sysfs.toPath());
             Intent sticky = SdBattery.stickyIntent();
@@ -175,7 +179,7 @@ public class TrackBJavaProbe {
             require(sticky.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) == 83, "Battery level mismatch");
             require(sticky.getIntExtra(BatteryManager.EXTRA_SCALE, -1) == 100, "Battery scale mismatch");
             require(sticky.getIntExtra(BatteryManager.EXTRA_STATUS, -1) == BatteryManager.BATTERY_STATUS_CHARGING, "Battery status mismatch");
-            require(sticky.getIntExtra(BatteryManager.EXTRA_PLUGGED, -1) == BatteryManager.BATTERY_PLUGGED_AC, "USB_PD plugged mismatch");
+            require(sticky.getIntExtra(BatteryManager.EXTRA_PLUGGED, -1) == BatteryManager.BATTERY_PLUGGED_AC, "USB_PD+UCSI plugged mismatch");
             require(sticky.getIntExtra(BatteryManager.EXTRA_VOLTAGE, -1) == 4128, "Microvolt -> mV conversion mismatch");
             require(sticky.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, -1) == 295, "Battery temperature mismatch");
             require("Li-poly".equals(sticky.getStringExtra(BatteryManager.EXTRA_TECHNOLOGY)), "Battery technology mismatch");

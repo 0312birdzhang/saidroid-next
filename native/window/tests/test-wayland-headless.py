@@ -1166,6 +1166,9 @@ def build_window_so(out_dir: Path, jni_include: Path) -> Path:
     xdg_xml = '/usr/share/wayland-protocols/stable/xdg-shell/xdg-shell.xml'
     subprocess.run(['wayland-scanner', 'client-header', xdg_xml, str(out_dir / 'xdg-shell-client-protocol.h')], check=True)
     subprocess.run(['wayland-scanner', 'private-code', xdg_xml, str(out_dir / 'xdg-shell-protocol.c')], check=True)
+    vp_xml = '/usr/share/wayland-protocols/stable/viewporter/viewporter.xml'
+    subprocess.run(['wayland-scanner', 'client-header', vp_xml, str(out_dir / 'viewporter-client-protocol.h')], check=True)
+    subprocess.run(['wayland-scanner', 'private-code', vp_xml, str(out_dir / 'viewporter-protocol.c')], check=True)
     surf_xml = str(REPO / 'native/window/surface-extension.xml')
     subprocess.run(['wayland-scanner', 'client-header', surf_xml, str(out_dir / 'surface-extension-client-protocol.h')], check=True)
     subprocess.run(['wayland-scanner', 'private-code', surf_xml, str(out_dir / 'surface-extension-protocol.c')], check=True)
@@ -1181,7 +1184,9 @@ def build_window_so(out_dir: Path, jni_include: Path) -> Path:
         str(REPO / 'native/hwui/sd-hwui-background.c'),
         str(REPO / 'native/window/sdcontrol.c'),
         str(REPO / 'native/window/sdactivate.c'),
+        str(REPO / 'native/window/sdwlproxy.c'),
         str(out_dir / 'xdg-shell-protocol.c'),
+        str(out_dir / 'viewporter-protocol.c'),
         str(out_dir / 'surface-extension-protocol.c'),
         f'-I{out_dir}', f'-I{jni_include}', f'-I{jni_include / "linux"}',
         *wayland_flags, '-pthread', '-ldl',

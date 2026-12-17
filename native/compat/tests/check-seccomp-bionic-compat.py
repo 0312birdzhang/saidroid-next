@@ -13,6 +13,7 @@ HARNESS_C = r'''
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <linux/audit.h>
 #include <linux/filter.h>
 #include <linux/seccomp.h>
@@ -23,10 +24,24 @@ HARNESS_C = r'''
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+
+#ifndef MFD_CLOEXEC
+#define MFD_CLOEXEC 0x0001U
+#endif
+#ifndef MFD_ALLOW_SEALING
+#define MFD_ALLOW_SEALING 0x0002U
+#endif
+#define TEST_ASHMEM_SET_NAME      0x41007701U
+#define TEST_ASHMEM_SET_SIZE      0x40087703U
+#define TEST_ASHMEM_GET_SIZE      0x00007704U
+#define TEST_ASHMEM_SET_PROT_MASK 0x40087705U
+#define TEST_ASHMEM_GET_PROT_MASK 0x00007706U
 
 static volatile sig_atomic_t g_sigsys_nr = 0;
 
@@ -68,6 +83,8 @@ static int install_chromium_android_seccomp(void) {
         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL),
         BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (uint32_t)offsetof(struct seccomp_data, nr)),
         BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)SYS_sched_getaffinity, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)SYS_readlinkat, 0, 1),
         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),
         BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)SYS_prlimit64, 0, 1),
         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP),
@@ -173,6 +190,96 @@ int main(int argc, char **argv) {
             fprintf(stderr, "FAIL bionic rlimit calls failed errno=%d\n", errno);
             return 7;
         }
+
+        /* Verify ashmem memfd fallback under Chromium BaselinePolicyAndroid seccomp
+         * where SYS_readlinkat returns EPERM: same-process create, dup, cross-process
+         * sealable memfd recognition, non-ashmem memfd exclusion, and read-only prot. */
+        typedef int (*ashmem_open_fn)(int);
+        typedef int (*bionic_fstat_fn)(int, struct stat *);
+        typedef int (*bionic_ioctl_fn)(int, int, ...);
+        ashmem_open_fn ash_open = (ashmem_open_fn)dlsym(RTLD_DEFAULT, "sd_ashmem_open_fallback");
+        bionic_fstat_fn bfstat = (bionic_fstat_fn)dlsym(RTLD_DEFAULT, "bionic_fstat");
+        bionic_ioctl_fn bioctl = (bionic_ioctl_fn)dlsym(RTLD_DEFAULT, "bionic_ioctl");
+        if (!ash_open || !bfstat || !bioctl) {
+            fprintf(stderr, "FAIL missing ashmem exports\n");
+            return 11;
+        }
+        int afd = ash_open(O_RDWR | O_CLOEXEC);
+        if (afd < 0) {
+            fprintf(stderr, "FAIL sd_ashmem_open_fallback errno=%d\n", errno);
+            return 12;
+        }
+        struct stat st;
+        if (bfstat(afd, &st) != 0 || !S_ISCHR(st.st_mode) || st.st_rdev == 0 || st.st_size != 0) {
+            fprintf(stderr, "FAIL bionic_fstat on sd_ashmem under seccomp mode=%o rdev=%lx sz=%lld\n",
+                    (unsigned)st.st_mode, (unsigned long)st.st_rdev, (long long)st.st_size);
+            close(afd);
+            return 13;
+        }
+        struct stat dev_st;
+        if (stat("/dev/ashmem", &dev_st) == 0 && S_ISCHR(dev_st.st_mode)) {
+            if (st.st_dev != dev_st.st_dev || st.st_rdev != dev_st.st_rdev) {
+                fprintf(stderr, "FAIL ashmem st_dev/st_rdev mismatch: got %lx/%lx want %lx/%lx\n",
+                        (unsigned long)st.st_dev, (unsigned long)st.st_rdev,
+                        (unsigned long)dev_st.st_dev, (unsigned long)dev_st.st_rdev);
+                close(afd);
+                return 14;
+            }
+        }
+        int dfd = dup(afd);
+        struct stat dst;
+        if (dfd < 0 || bfstat(dfd, &dst) != 0 || !S_ISCHR(dst.st_mode) || dst.st_rdev != st.st_rdev) {
+            fprintf(stderr, "FAIL dup ashmem fstat under seccomp\n");
+            if (dfd >= 0) close(dfd);
+            close(afd);
+            return 15;
+        }
+        close(dfd);
+        if (bioctl(afd, (int)TEST_ASHMEM_SET_NAME, "xweb_ring") != 0 ||
+            bioctl(afd, (int)TEST_ASHMEM_SET_SIZE, (void *)(uintptr_t)4096) != 0 ||
+            bioctl(afd, (int)TEST_ASHMEM_GET_SIZE, (void *)0) != 4096) {
+            fprintf(stderr, "FAIL ashmem set/get size under seccomp errno=%d\n", errno);
+            close(afd);
+            return 16;
+        }
+        int prot_rw = bioctl(afd, (int)TEST_ASHMEM_GET_PROT_MASK, (void *)0);
+        if ((prot_rw & (PROT_READ | PROT_WRITE)) != (PROT_READ | PROT_WRITE)) {
+            fprintf(stderr, "FAIL expected RW prot_mask, got 0x%x\n", prot_rw);
+            close(afd);
+            return 17;
+        }
+        if (bioctl(afd, (int)TEST_ASHMEM_SET_PROT_MASK, (void *)(uintptr_t)PROT_READ) != 0) {
+            fprintf(stderr, "FAIL ashmem set prot PROT_READ errno=%d\n", errno);
+            close(afd);
+            return 18;
+        }
+        int prot_ro = bioctl(afd, (int)TEST_ASHMEM_GET_PROT_MASK, (void *)0);
+        if ((prot_ro & PROT_WRITE) != 0 || (prot_ro & PROT_READ) == 0) {
+            fprintf(stderr, "FAIL expected RO prot_mask without PROT_WRITE, got 0x%x\n", prot_ro);
+            close(afd);
+            return 19;
+        }
+        close(afd);
+
+        /* Cross-process-like sealable memfd (not in local inode table) under readlinkat=EPERM. */
+        int xfd = (int)syscall(SYS_memfd_create, "sd_ashmem", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+        struct stat xst;
+        if (xfd < 0 || bfstat(xfd, &xst) != 0 || !S_ISCHR(xst.st_mode)) {
+            fprintf(stderr, "FAIL cross-process sealable sd_ashmem fstat under readlinkat=EPERM\n");
+            if (xfd >= 0) close(xfd);
+            return 20;
+        }
+        close(xfd);
+
+        /* Non-ashmem memfd without MFD_ALLOW_SEALING must stay S_IFREG (not misclassified). */
+        int plain_fd = (int)syscall(SYS_memfd_create, "sd_maps", MFD_CLOEXEC);
+        struct stat pst;
+        if (plain_fd < 0 || bfstat(plain_fd, &pst) != 0 || !S_ISREG(pst.st_mode)) {
+            fprintf(stderr, "FAIL non-ashmem memfd misclassified mode=%o\n", (unsigned)pst.st_mode);
+            if (plain_fd >= 0) close(plain_fd);
+            return 21;
+        }
+        close(plain_fd);
     }
 
     if (verify_stack_bounds("main", 0) != 0) {
@@ -213,7 +320,9 @@ def build_sdcompat(build_dir: Path) -> Path:
     cmd = [
         'gcc', '-shared', '-fPIC', '-O2', '-Wall', '-Werror',
         f'-I{jni_inc}', f'-I{jni_inc / "linux"}',
-        '-o', str(so_path), str(REPO / 'native/compat/runtime-thread.c'),
+        '-o', str(so_path),
+        str(REPO / 'native/compat/runtime-thread.c'),
+        str(REPO / 'native/compat/runtime-host.c'),
         '-ldl', '-lpthread',
     ]
     subprocess.run(cmd, check=True)

@@ -19,6 +19,7 @@ public final class SdBattery implements InvocationHandler {
     private static volatile Path cachedRoot;
     private static volatile Path cachedBatteryDir;
     private static volatile Path[] cachedOtherSupplies;
+    private static volatile int loggedPropertyMask;
     private static final ThreadLocal<byte[]> SMALL_BUF = new ThreadLocal<byte[]>() {
         @Override protected byte[] initialValue() { return new byte[128]; }
     };
@@ -154,6 +155,23 @@ public final class SdBattery implements InvocationHandler {
         return 0;
     }
 
+    private static int normalizePlugged(int plugged) {
+        /* Linux Type-C kernels (e.g. Qualcomm UCSI + USB_PD) can expose two online
+         * power_supply nodes for a single physical USB-C port (USB + USB_PD). Android
+         * BatteryService reports one active wired/wireless plugged constant rather than
+         * combining AC|USB (3). */
+        if ((plugged & BatteryManager.BATTERY_PLUGGED_AC) != 0) {
+            return BatteryManager.BATTERY_PLUGGED_AC;
+        }
+        if ((plugged & BatteryManager.BATTERY_PLUGGED_USB) != 0) {
+            return BatteryManager.BATTERY_PLUGGED_USB;
+        }
+        if ((plugged & BatteryManager.BATTERY_PLUGGED_WIRELESS) != 0) {
+            return BatteryManager.BATTERY_PLUGGED_WIRELESS;
+        }
+        return 0;
+    }
+
     private static int pluggedState(Path batteryDir) {
         int plugged = 0;
         Path root = powerSupplyRoot;
@@ -162,7 +180,7 @@ public final class SdBattery implements InvocationHandler {
             for (Path supply : cached) {
                 plugged |= classifyPluggedSupply(supply);
             }
-            return plugged;
+            return normalizePlugged(plugged);
         }
         try (DirectoryStream<Path> supplies = Files.newDirectoryStream(root)) {
             for (Path supply : supplies) {
@@ -170,7 +188,7 @@ public final class SdBattery implements InvocationHandler {
                 plugged |= classifyPluggedSupply(supply);
             }
         } catch (IOException ignored) {}
-        return plugged;
+        return normalizePlugged(plugged);
     }
 
     public static Intent stickyIntent() {
@@ -263,7 +281,13 @@ public final class SdBattery implements InvocationHandler {
                     }
                 } catch (IOException unavailable) { return -1; }
                 result.setLong(value);
-                System.err.println("SDBATTERY=property|id=" + id + "|source=power_supply");
+                if (id >= 0 && id < 32) {
+                    int bit = 1 << id;
+                    if ((loggedPropertyMask & bit) == 0) {
+                        loggedPropertyMask |= bit;
+                        System.err.println("SDBATTERY=property|id=" + id + "|source=power_supply");
+                    }
+                }
                 return 0;
             }
             case "isCharging": {

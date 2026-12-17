@@ -54,15 +54,14 @@ subprocess.run(['python3', str(repo / 'scripts/api28/build-sip-service.py'), '--
                 '--framework', str(fw), '--output', str(voip_references)], check=True)
 subprocess.run(['python3',str(repo/'native/webview/tools/check-clinit-safety.py'),str(repo/'scripts/device/SdWebViewProvider.java')],check=True)
 classes=args.output/'classes';classes.mkdir()
-names='SdBridge SdStartup SdClassLoaderNamespaces SdGraphicsEnvironment SdRuntime SdRuntimeDiagnostics SdViewDump SdViewRepair SdRuntimeControl SdKernelServices SdBinderRegistry SdSensorService SdServiceEndpoint SdRemoteServices SdApkPackage SdAppPermissions SdActivityManagerService SdActivityTaskManager SdActivityHost SdServiceHost SdServiceManagerStub SdServices SdPackageManagerService SdStorageManager SdUsers SdDisplayShim SdWindowHost SdCoverSnapshot SdWindowManager SdWindowSession SdDisplayFrames SdSurfaceStore SdSurfaceControls SdMaliit SdInputManager SdInputMethods SdConnectivity SdHostState SdPower SdKeyguard SdNotificationPolicy SdContentService SdContentProviders SdSettingsProvider SdWebEngine SdWebInterfaces SdWebCookies SdWebViewProvider SdCryptoProvider'.split()
+names='SdBridge SdStartup SdClassLoaderNamespaces SdGraphicsEnvironment SdRuntime SdRuntimeDiagnostics SdViewDump SdViewRepair SdRuntimeControl SdKernelServices SdBinderRegistry SdSensorService SdServiceEndpoint SdRemoteServices SdApkPackage SdAppPermissions SdActivityManagerService SdActivityTaskManager SdTaskPolicy SdActivityHost SdServiceHost SdServiceManagerStub SdServices SdPackageManagerService SdStorageManager SdUsers SdDisplayShim SdWindowHost SdCoverSnapshot SdStatusBar SdWindowManager SdWindowSession SdDisplayFrames SdSurfaceStore SdSurfaceControls SdMaliit SdInputManager SdInputMethods SdConnectivity SdHostState SdPower SdKeyguard SdNotificationPolicy SdContentService SdContentProviders SdSettingsProvider SdWebEngine SdWebInterfaces SdWebCookies SdWebViewProvider SdCryptoProvider'.split()
 names.extend(['SdRemoteActivities','SdProcessStartup','SdBattery','SdAudio','SdInstrumentation','SdNetworkStats','SdThermal','SdDeviceIdle'])
-names.extend(['SdDocumentPicker','SdDocumentsProvider','SdExternalIntents','SdPackageInstaller','SdIntentRegistry','SdTimeZone','SdPendingIntents','SdManifestReceivers'])
-names.extend(['SdComponentState','SdAlarmManager','SdJobScheduler','SdLocationManager','SdVibratorService','SdBluetoothService','SdAccounts','SdTelephonyRegistry','SdShortcuts','SdClipboard','SdDeviceIdentifiers'])
+names.extend(['SdDocumentPicker','SdCameraCapture','SdDocumentsProvider','SdExternalIntents','SdPackageInstaller','SdIntentRegistry','SdTimeZone','SdPendingIntents','SdManifestReceivers'])
+names.extend(['SdComponentState','SdAlarmManager','SdJobScheduler','SdLocationManager','SdVibratorService','SdBluetoothService','SdAccounts','SdTelephonyRegistry','SdTelephonyService','SdUiModeManager','SdCameraService','SdShortcuts','SdClipboard','SdDeviceIdentifiers','SdKeystoreService'])
 sources=[repo/'scripts/device'/(name+'.java')for name in names]+sorted((repo/'scripts/device/org/saildroid/manager').glob('*.java'))+sorted((repo/'scripts/device/org/saildroid/host').glob('*.java'))
 sources.append(repo/'scripts/device/SdSharedLibraries.java')
 sources.append(repo/'scripts/device/SdInstrumentationFiles.java')
 sources.append(repo/'scripts/device/SdWifi.java')
-sources.append(repo/'scripts/device/SdQqListPrefetch.java')
 sources.append(repo/'scripts/device/SdTls.java')
 sources.append(repo/'scripts/device/SdDownloadsProvider.java')
 sources.append(repo/'native/media/gstreamer-player/SdMediaDataSource.java')
@@ -120,7 +119,7 @@ if (args.output / 'sdwebviewd').is_file() and (args.output / 'sdwebview-host').i
     shutil.copyfile(repo / 'native/webview/qt-helper/runtime-env.sailfish52.json', webview_host_dir / 'webview-host-env.json')
 else:
     subprocess.run(['bash', str(repo / 'native/webview/qt-helper/build-host-vm.sh'), str(webview_host_dir)], check=True)
-record=dict(api=api,native_nice_limit=40,native_bootstrap=dict(schema='saildroid-native-bootstrap-v1',capabilities='cap_dac_override,cap_sys_resource=ep'),sources={str(f.relative_to(repo)):hashlib.sha256(f.read_bytes()).hexdigest()for f in sources},files={n:hashlib.sha256((args.output/n).read_bytes()).hexdigest()for n in ['runtime.jar','libsdbridge.so','libsdwindow.so','libsdcompat.so','libsdmediaresources.so','libsdmaliit.so','saildroid-app','saildroid-host','saildroid-binder-broker','libsdhostapi.so','libsdvoip.so']})
+record=dict(api=api,native_nice_limit=40,native_bootstrap=dict(schema='saildroid-native-bootstrap-v1',capabilities='cap_chown,cap_dac_override,cap_sys_admin,cap_sys_resource=ep'),sources={str(f.relative_to(repo)):hashlib.sha256(f.read_bytes()).hexdigest()for f in sources},files={n:hashlib.sha256((args.output/n).read_bytes()).hexdigest()for n in ['runtime.jar','libsdbridge.so','libsdwindow.so','libsdcompat.so','libsdmediaresources.so','libsdmaliit.so','saildroid-app','saildroid-host','saildroid-binder-broker','libsdhostapi.so','libsdvoip.so','libsdkeystore.so']})
 record['compatibility_preflight'] = dict(result='compatibility/result.json',
     sha256=hashlib.sha256((args.output / 'compatibility/result.json').read_bytes()).hexdigest())
 record['webview_host']=dict(files={name:hashlib.sha256((webview_host_dir/name).read_bytes()).hexdigest() for name in ['sdwebviewd','sdwebview-host','webview-engine.qml','webview-host-env.json']},sources={str(f.relative_to(repo)):hashlib.sha256(f.read_bytes()).hexdigest() for f in sorted((repo/'native/webview/qt-helper').rglob('*')) if f.is_file() and f.suffix in ['.cpp','.h','.qml','.sh','.md','.json']})
@@ -129,6 +128,7 @@ native_sources+=sorted((repo/'native/binder').glob('*.[ch]'))
 native_sources+=sorted((repo/'native/compat').glob('*.[ch]'))+sorted((repo/'native/window').glob('*.c'))+sorted((repo/'native/hwui').glob('*.c'))+sorted((repo/'native/hwui').glob('*.cpp'))
 native_sources+=sorted((repo/'native/host').glob('*.cpp'))+sorted((repo/'native/host').glob('*.hpp'))+sorted((repo/'native/host').glob('*.c'))+sorted((repo/'native/host').glob('*.sh'))+sorted((repo/'native/host/third_party').glob('*'))
 native_sources+=sorted((repo/'native/rtp').glob('*'))
+native_sources+=sorted((repo/'native/keystore/prod').glob('*.cpp'))+[repo/'native/keystore/private-blob-store.hpp']
 record['native_sources']={str(f.relative_to(repo)):hashlib.sha256(f.read_bytes()).hexdigest() for f in native_sources}
 record['application_filesystem_policy']=dict(schema='saildroid-app-filesystem-v1',backend='kernel-seccomp-tsync',hardlinks_errno='EACCES',scope='application-and-declared-processes',excluded_roles=['manager','broker','session'],source_sha256=record['native_sources']['native/host/app-filesystem-policy.hpp'])
 if args.hwui_helper:

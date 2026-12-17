@@ -41,6 +41,14 @@
 #define SD_HOST_ZONEINFO_DIRECTORY "/usr/share/zoneinfo"
 #endif
 
+#ifndef SD_HOST_SOC_MACHINE_FILE
+#define SD_HOST_SOC_MACHINE_FILE "/sys/devices/soc0/machine"
+#endif
+
+#ifndef SD_HOST_DT_COMPATIBLE_FILE
+#define SD_HOST_DT_COMPATIBLE_FILE "/proc/device-tree/compatible"
+#endif
+
 static pthread_mutex_t timezone_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t tz_watch_lock = PTHREAD_MUTEX_INITIALIZER;
 static int tz_inotify_fd = -1;
@@ -805,5 +813,198 @@ int sd_import_host_memory_properties(void *private_libc) {
     set_private("ro.config.low_ram", low_ram ? "true" : "false");
     fprintf(stderr, "SDMEMORY_PROPERTIES=imported|heapsize=%ldm|growth=%ldm|start=%ldm|low_ram=%s\n",
             max_mb, growth_mb, start_mb, low_ram ? "true" : "false");
+    return 1;
+}
+
+static int read_soc_platform_sysfs(char out[92]) {
+    out[0] = '\0';
+    FILE *fp = fopen(SD_HOST_SOC_MACHINE_FILE, "r");
+    if (fp) {
+        char buf[128] = {0};
+        if (fgets(buf, sizeof(buf), fp)) {
+            buf[strcspn(buf, "\r\n")] = '\0';
+            size_t len = strlen(buf);
+            while (len > 0 && (buf[len - 1] == ' ' || buf[len - 1] == '\t')) {
+                buf[--len] = '\0';
+            }
+            for (size_t i = 0; i < len; ++i) {
+                if (buf[i] >= 'A' && buf[i] <= 'Z') {
+                    buf[i] = (char)(buf[i] - 'A' + 'a');
+                }
+            }
+            if (len > 0 && len < 92 && valid_product_value(buf, 1)) {
+                memcpy(out, buf, len + 1);
+                fclose(fp);
+                return 1;
+            }
+        }
+        fclose(fp);
+    }
+    fp = fopen(SD_HOST_DT_COMPATIBLE_FILE, "rb");
+    if (fp) {
+        char buf[512];
+        size_t n = fread(buf, 1, sizeof(buf) - 1, fp);
+        fclose(fp);
+        buf[n] = '\0';
+        char best[92] = {0};
+        size_t pos = 0;
+        while (pos < n) {
+            const char *entry = buf + pos;
+            size_t elen = strnlen(entry, n - pos);
+            const char *comma = strchr(entry, ',');
+            if (comma && comma[1]) {
+                const char *tok = comma + 1;
+                size_t tlen = strlen(tok);
+                if (tlen > 0 && tlen < sizeof(best) && valid_product_value(tok, 1) &&
+                    strcmp(tok, "mtp") != 0 && strcmp(tok, "cdp") != 0 &&
+                    strcmp(tok, "qrd") != 0 && strcmp(tok, "idp") != 0) {
+                    /* Prefer pure SoC token (no board suffix hyphen) over <soc>-mtp. */
+                    if (!best[0] || (strchr(best, '-') != NULL && strchr(tok, '-') == NULL)) {
+                        memcpy(best, tok, tlen + 1);
+                    }
+                }
+            }
+            pos += elen + 1;
+        }
+        if (best[0]) {
+            for (size_t i = 0; best[i]; ++i) {
+                if (best[i] >= 'A' && best[i] <= 'Z') {
+                    best[i] = (char)(best[i] - 'A' + 'a');
+                }
+            }
+            memcpy(out, best, strlen(best) + 1);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Synchronize board, platform, flavor, and vendor product mirrors with the
+ * running device's imported ro.product.* identity so non-bonito devices never
+ * expose stale default bionic_translation properties (e.g. bonito/sdm670). */
+int sd_import_host_board_properties(void *private_libc) {
+    int (*get_private)(const char *, char *) =
+        private_libc ? dlsym(private_libc, "bionic___system_property_get") : NULL;
+    int (*set_private)(const char *, const char *) =
+        private_libc ? dlsym(private_libc, "bionic___system_property_set") : NULL;
+    if (!get_private || !set_private) return 0;
+
+    char manufacturer[92] = {0}, brand[92] = {0}, model[92] = {0};
+    char name[92] = {0}, device[92] = {0};
+    (void)get_private("ro.product.manufacturer", manufacturer);
+    (void)get_private("ro.product.brand", brand);
+    (void)get_private("ro.product.model", model);
+    (void)get_private("ro.product.name", name);
+    (void)get_private("ro.product.device", device);
+    if (!valid_product_value(device, 1)) return 0;
+
+    char platform[92] = {0};
+    if (!read_soc_platform_sysfs(platform)) {
+        snprintf(platform, sizeof(platform), "%s", device);
+    }
+
+    const char *flavor_base = valid_product_value(name, 1) ? name : device;
+    char flavor[92] = {0};
+    int fn = snprintf(flavor, sizeof(flavor), "%s-user", flavor_base);
+    if (fn <= 0 || (size_t)fn >= sizeof(flavor)) {
+        snprintf(flavor, sizeof(flavor), "%s", device);
+    }
+
+    (void)set_private("ro.build.product", device);
+    (void)set_private("ro.product.board", device);
+    (void)set_private("ro.board.platform", platform);
+    (void)set_private("ro.build.flavor", flavor);
+    (void)set_private("ro.boot.hardware", platform);
+
+    if (valid_product_value(manufacturer, 0)) {
+        (void)set_private("ro.product.vendor.manufacturer", manufacturer);
+    }
+    if (valid_product_value(brand, 0)) {
+        (void)set_private("ro.product.vendor.brand", brand);
+    }
+    if (valid_product_value(model, 0)) {
+        (void)set_private("ro.product.vendor.model", model);
+    }
+    if (valid_product_value(name, 1)) {
+        (void)set_private("ro.product.vendor.name", name);
+    }
+    (void)set_private("ro.product.vendor.device", device);
+
+    /* Ensure standard Android 9 metadata properties are populated and coherent
+     * across both libhybris and pure-Mesa hosts without inventing false claims. */
+    char cur[92] = {0};
+    if (get_private("ro.build.characteristics", cur) <= 0) {
+        (void)set_private("ro.build.characteristics", "default");
+    }
+    cur[0] = '\0';
+    if (get_private("ro.adb.secure", cur) <= 0) {
+        (void)set_private("ro.adb.secure", "1");
+    }
+    cur[0] = '\0';
+    if (get_private("init.svc.adbd", cur) <= 0) {
+        (void)set_private("init.svc.adbd", "stopped");
+    }
+    cur[0] = '\0';
+    if (get_private("ro.opengles.version", cur) <= 0 || strcmp(cur, "196608") == 0) {
+        (void)set_private("ro.opengles.version", "196610");
+    }
+    cur[0] = '\0';
+    if (get_private("ro.build.date.utc", cur) <= 0 || strcmp(cur, "1450000000") == 0) {
+        (void)set_private("ro.build.date.utc", "1567641600");
+    }
+    cur[0] = '\0';
+    if (get_private("ro.product.locale", cur) <= 0) {
+        char lang[32] = {0}, country[32] = {0};
+        if (get_private("persist.sys.language", lang) > 0 &&
+            get_private("persist.sys.country", country) > 0) {
+            char loc[72];
+            if (snprintf(loc, sizeof(loc), "%s-%s", lang, country) < (int)sizeof(loc)) {
+                (void)set_private("ro.product.locale", loc);
+            }
+        } else {
+            (void)set_private("ro.product.locale", "en-US");
+        }
+    }
+
+    char rel[32] = {0}, bid[64] = {0}, inc[64] = {0}, btype[32] = {0}, btags[32] = {0};
+    (void)get_private("ro.build.version.release", rel);
+    (void)get_private("ro.build.id", bid);
+    (void)get_private("ro.build.version.incremental", inc);
+    (void)get_private("ro.build.type", btype);
+    (void)get_private("ro.build.tags", btags);
+    if (bid[0]) {
+        cur[0] = '\0';
+        if (get_private("ro.build.display.id", cur) <= 0) {
+            (void)set_private("ro.build.display.id", bid);
+        }
+    }
+    if (rel[0] && bid[0] && inc[0] && btags[0]) {
+        cur[0] = '\0';
+        if (get_private("ro.build.description", cur) <= 0) {
+            char desc[92];
+            int dn = snprintf(desc, sizeof(desc), "%s-%s %s %s %s %s",
+                              flavor_base, btype[0] ? btype : "user",
+                              rel, bid, inc, btags);
+            if (dn > 0 && (size_t)dn < sizeof(desc)) {
+                (void)set_private("ro.build.description", desc);
+            }
+        }
+        cur[0] = '\0';
+        if (get_private("ro.build.fingerprint", cur) > 0 &&
+            (strncmp(cur, "SailDroid/saidroid/", 19) == 0 ||
+             strncmp(cur, "saidroid/saidroid/", 18) == 0) &&
+            valid_product_value(brand, 1) && valid_product_value(flavor_base, 1)) {
+            char fp[92];
+            int fpn = snprintf(fp, sizeof(fp), "%s/%s/%s:%s/%s/%s:%s/%s",
+                               brand, flavor_base, device, rel, bid, inc,
+                               btype[0] ? btype : "user", btags);
+            if (fpn > 0 && (size_t)fpn < sizeof(fp)) {
+                (void)set_private("ro.build.fingerprint", fp);
+            }
+        }
+    }
+
+    fprintf(stderr, "SDBOARD_PROPERTIES=imported|board=%s|platform=%s|flavor=%s\n",
+            device, platform, flavor);
     return 1;
 }

@@ -54,6 +54,14 @@ public class ActivityTaskIdProbe {
         if (service.getTaskForActivity(childToken, true) != -1)
             throw new AssertionError("Non-root child Activity must return -1 for onlyRoot=true (isTaskRoot)");
         service.activityDestroyed(childToken);
+        // Late/duplicate async lifecycle reports for an already-destroyed token must be ignored (AOSP AMS).
+        service.activityStopped(childToken);
+        service.activityPaused(childToken);
+        service.activityDestroyed(childToken);
+        service.activityIdle(childToken, null, false);
+        service.activityRelaunched(childToken);
+        service.activityResumed(childToken);
+        service.reportActivityFullyDrawn(childToken, false);
         try { service.getActivityDisplayId(new Binder()); throw new AssertionError("Unknown display owner accepted"); }
         catch (IllegalArgumentException expected) {}
         try { backend.registerActivity(token, info, new Intent("fixture.launch"), 0); throw new AssertionError("Duplicate token accepted"); }
@@ -86,7 +94,7 @@ def main():
         root = Path(temporary)
         definitions = [
             ('android/os/SystemProperties.java', 'package android.os; public class SystemProperties { public static boolean getBoolean(String key, boolean fallback) { return fallback; } public static int getInt(String key, int fallback) { return fallback; } public static String get(String key) { return ""; } }'),
-            ('android/app/IActivityManager.java', 'package android.app; import android.os.*; public interface IActivityManager extends IInterface { int getTaskForActivity(IBinder token, boolean root) throws RemoteException; int getActivityDisplayId(IBinder token) throws RemoteException; void activityDestroyed(IBinder token) throws RemoteException; abstract class Stub { public static IActivityManager asInterface(IBinder binder) { return (IActivityManager) binder.queryLocalInterface("android.app.IActivityManager"); } } }'),
+            ('android/app/IActivityManager.java', 'package android.app; import android.os.*; public interface IActivityManager extends IInterface { int getTaskForActivity(IBinder token, boolean root) throws RemoteException; int getActivityDisplayId(IBinder token) throws RemoteException; void activityDestroyed(IBinder token) throws RemoteException; void activityStopped(IBinder token) throws RemoteException; void activityPaused(IBinder token) throws RemoteException; void activityIdle(IBinder token, Object config, boolean stopProfiling) throws RemoteException; void activityRelaunched(IBinder token) throws RemoteException; void activityResumed(IBinder token) throws RemoteException; void reportActivityFullyDrawn(IBinder token, boolean restoredFromBundle) throws RemoteException; abstract class Stub { public static IActivityManager asInterface(IBinder binder) { return (IActivityManager) binder.queryLocalInterface("android.app.IActivityManager"); } } }'),
             ('android/os/Binder.java', fixture.BINDER),
             ('android/os/Process.java', 'package android.os; public class Process { public static final int SYSTEM_UID = 1000; public static int myUid() { return 100000; } public static int myPid() { return 123; } }'),
             ('SdRuntimeDiagnostics.java', 'public class SdRuntimeDiagnostics { public static UnsupportedOperationException unsupported(String owner, java.lang.reflect.Method method) { return new UnsupportedOperationException(owner + " " + method); } }'),

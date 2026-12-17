@@ -19,6 +19,32 @@ public final class SdStorageManager implements InvocationHandler {
         if(n.equals("getVolumeList"))return new StorageVolume[]{volume()};
         if(n.equals("getVolumes")){VolumeInfo info=new VolumeInfo("saildroid:private",VolumeInfo.TYPE_EMULATED,null,null);info.path=storage().getPath();info.internalPath=info.path;info.state=VolumeInfo.STATE_MOUNTED;info.mountFlags=VolumeInfo.MOUNT_FLAG_PRIMARY|VolumeInfo.MOUNT_FLAG_VISIBLE;info.mountUserId=Process.myUserHandle().getIdentifier();return new VolumeInfo[]{info};}
         if(n.equals("getDisks"))return new DiskInfo[0];
+        if(n.equals("getVolumeState")){
+            String mount=(a!=null&&a.length>0&&a[0] instanceof String)?(String)a[0]:null;
+            File st=storage();
+            if(mount!=null&&(mount.equals(st.getPath())||mount.equals("/sdcard")||mount.equals("/storage/emulated/0"))){
+                return st.canWrite()?Environment.MEDIA_MOUNTED:Environment.MEDIA_MOUNTED_READ_ONLY;
+            }
+            return Environment.MEDIA_REMOVED;
+        }
+        if(n.equals("findVolumeById")){
+            String id=(a!=null&&a.length>0&&a[0] instanceof String)?(String)a[0]:null;
+            if("saildroid:private".equals(id)||"emulated".equals(id)){
+                VolumeInfo info=new VolumeInfo("saildroid:private",VolumeInfo.TYPE_EMULATED,null,null);
+                info.path=storage().getPath();info.internalPath=info.path;
+                info.state=VolumeInfo.STATE_MOUNTED;
+                info.mountFlags=VolumeInfo.MOUNT_FLAG_PRIMARY|VolumeInfo.MOUNT_FLAG_VISIBLE;
+                info.mountUserId=Process.myUserHandle().getIdentifier();
+                return info;
+            }
+            return null;
+        }
+        if(n.equals("findVolumeByUuid")||n.equals("getPrimaryPhysicalVolume"))return null;
+        if(n.equals("isFileEncryptedNativeOnly")||n.equals("isFileEncryptedEmulatedOnly"))return false;
+        if(n.equals("getStorageBytesUntilLow")||n.equals("getStorageFullBytes")){
+            try{return Math.max(0L,new android.os.StatFs(storage().getPath()).getAvailableBytes()/20L);}
+            catch(Throwable ignored){return 0L;}
+        }
         if(n.equals("registerListener")){listeners.add(((IStorageEventListener)a[0]).asBinder());return null;}
         if(n.equals("unregisterListener")){listeners.remove(((IStorageEventListener)a[0]).asBinder());return null;}
         if(n.equals("mkdirs")){

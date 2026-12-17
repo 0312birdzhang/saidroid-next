@@ -49,7 +49,7 @@ def prepare_directories(account):
     root_directory(Path('/home/art'), 0o755)
     # Validate both directories before migrating existing ownership.
     for path, allowed in ((DIRECTORY.parent, {'binder'}),
-                          (DIRECTORY, {'binder', 'provision.json'})):
+                          (DIRECTORY, {'binder', 'hwbinder', 'vndbinder', 'provision.json'})):
         if path.resolve() != path:
             raise RuntimeError('Linked runtime directory: ' + str(path))
         if not path.exists():
@@ -302,6 +302,40 @@ def main():
         source_info, target_info = SOURCE.stat(), TARGET.lstat()
         if not stat.S_ISCHR(target_info.st_mode) or (source_info.st_dev, source_info.st_ino) != (target_info.st_dev, target_info.st_ino):
             raise RuntimeError('Binder target is not the private source device')
+        extra_nodes = []
+        for extra_name in ('hwbinder', 'vndbinder'):
+            extra_src = FILESYSTEM / extra_name
+            if not extra_src.exists() or extra_src.is_symlink():
+                continue
+            extra_src_info = extra_src.lstat()
+            if not stat.S_ISCHR(extra_src_info.st_mode):
+                continue
+            os.chown(extra_src, account.pw_uid, account.pw_gid)
+            os.chmod(extra_src, 0o600)
+            extra_fd = os.open(extra_src, os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW)
+            try:
+                extra_ver = bytearray(struct.pack('i', 0))
+                fcntl.ioctl(extra_fd, BINDER_VERSION, extra_ver, True)
+                if struct.unpack('i', extra_ver)[0] != 8:
+                    continue
+            finally:
+                os.close(extra_fd)
+            extra_dst = DIRECTORY / extra_name
+            extra_type = mount_type(extra_dst)
+            if extra_type is None:
+                if extra_dst.exists() or extra_dst.is_symlink():
+                    einfo = extra_dst.lstat()
+                    if not stat.S_ISREG(einfo.st_mode) or einfo.st_uid != 0 or einfo.st_gid != 0 or einfo.st_size != 0 or stat.S_IMODE(einfo.st_mode) != 0o600:
+                        continue
+                else:
+                    efd = os.open(extra_dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+                    os.close(efd)
+                subprocess.run(['/bin/mount', '--bind', str(extra_src), str(extra_dst)], check=True)
+            elif extra_type != 'binder':
+                continue
+            es_info, ed_info = extra_src.stat(), extra_dst.lstat()
+            if stat.S_ISCHR(ed_info.st_mode) and (es_info.st_dev, es_info.st_ino) == (ed_info.st_dev, ed_info.st_ino):
+                extra_nodes.append(extra_name)
         if METADATA.exists() or METADATA.is_symlink():
             info = METADATA.lstat()
             if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or stat.S_IMODE(info.st_mode) != 0o644:

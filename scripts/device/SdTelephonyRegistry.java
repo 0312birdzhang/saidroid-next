@@ -59,6 +59,13 @@ public final class SdTelephonyRegistry implements InvocationHandler {
         };
         token.linkToDeath(death, 0);
         phoneListeners.put(token, new PhoneEntry(death, events));
+        // Deliver initial snapshot from oFono if requested (e.g. CALL_STATE / SERVICE_STATE).
+        if ((events & PhoneStateListener.LISTEN_CALL_STATE) != 0) {
+            try { listener.onCallStateChanged(SdTelephonyService.currentCallState(), ""); } catch (Throwable ignored) {}
+        }
+        if ((events & PhoneStateListener.LISTEN_SERVICE_STATE) != 0) {
+            try { listener.onServiceStateChanged(SdTelephonyService.currentServiceState()); } catch (Throwable ignored) {}
+        }
     }
 
     private synchronized void addSubscriptionListener(IOnSubscriptionsChangedListener listener) throws RemoteException {

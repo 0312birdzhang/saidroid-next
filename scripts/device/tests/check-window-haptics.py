@@ -18,6 +18,8 @@ public final class WindowHapticsProbe {
             IWindow.class.getClassLoader(), new Class<?>[]{IWindow.class},
             (proxy, method, arguments) -> null);
     private static int validated;
+    private static volatile Method cachedHapticMethod;
+    private static volatile boolean hapticMethodResolved;
 
     private static Object window(Object candidate) {
         if (candidate != owner) throw new IllegalArgumentException("Unregistered window");

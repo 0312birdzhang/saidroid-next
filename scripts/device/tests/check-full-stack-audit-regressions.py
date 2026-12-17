@@ -44,7 +44,8 @@ int main(int argc, char **argv) {
     int (*isnan_d)(double) = dlsym(lib, "bionic___isnan");
     int *(*get_herr)(void) = dlsym(lib, "bionic___get_h_errno");
     char *(*gnu_strerr)(int, char *, size_t) = dlsym(lib, "bionic___gnu_strerror_r");
-    assert(isfin && isfinf && isnan_d && get_herr && gnu_strerr);
+    int (*xsi_strerr)(int, char *, size_t) = dlsym(lib, "bionic_strerror_r");
+    assert(isfin && isfinf && isnan_d && get_herr && gnu_strerr && xsi_strerr);
 
     union { uint64_t u; double d; } tricky = { 0x3ff000007ff80000ULL };
     assert(isfin(tricky.d) != 0);
@@ -61,6 +62,12 @@ int main(int argc, char **argv) {
     char ebuf[64] = {0};
     char *emsg = gnu_strerr(ENOENT, ebuf, sizeof(ebuf));
     assert(emsg != NULL && strlen(emsg) > 0);
+    memset(ebuf, 0, sizeof(ebuf));
+    errno = 1234;
+    assert(xsi_strerr(ENOENT, ebuf, sizeof(ebuf)) == 0);
+    assert(strlen(ebuf) > 0 && errno == 1234);
+    assert(xsi_strerr(ENOENT, ebuf, 0) == ERANGE);
+    assert(xsi_strerr(ENOENT, ebuf, 2) == ERANGE);
 
     /* 3. 8-byte Bionic sigset64 wrappers (sigpending / ppoll) must not smash 128-byte Glibc sigset_t */
     int (*sigpend64)(uint64_t *) = dlsym(lib, "bionic_sigpending64");
@@ -237,11 +244,47 @@ public final class AuditJavaRegressionProbe {
                 "Expected default speaker AudioRoutesInfo");
         require(!audioSvc.isBluetoothA2dpOn(), "Expected A2DP off on speaker sink");
         audioSvc.setBluetoothA2dpOn(false);
+        audioSvc.setBluetoothScoOn(false);
+        audioSvc.setSpeakerphoneOn(true);
+        require(audioSvc.isSpeakerphoneOn(), "Expected speakerphone override on");
+        audioSvc.setSpeakerphoneOn(false);
+        require(!audioSvc.isSpeakerphoneOn(), "Expected speakerphone override off");
+        audioSvc.forceVolumeControlStream(android.media.AudioManager.STREAM_VOICE_CALL, new Binder());
+        audioSvc.setMicrophoneMute(false, "org.example.audit", 0);
+        audioSvc.unregisterAudioFocusClient("missing-client");
+        require(audioSvc.isAudioServerRunning(), "Expected isAudioServerRunning=true");
+        require(audioSvc.getCurrentAudioFocus() == 0, "Expected AUDIOFOCUS_NONE");
         require(SdAudio.bluetoothA2dpRoute(new JSONObject(
                 "{\"device_api\":\"bluez5\",\"bluez5_profile\":\"a2dp_sink\",\"bluetooth_protocol\":\"\"}")),
                 "Expected bluez5 a2dp_sink to match bluetoothA2dpRoute");
 
-        System.out.println("AUDIT_JAVA_REGRESSIONS=PASS|device_id=true|split_net=true|rfc6265_cookies=true|features=true|media_router=true");
+        // 6. SdSettingsProvider derives deterministic per-app Android 8+ SSAIDs from device seed
+        SdSettingsProvider settingsProvider = new SdSettingsProvider();
+        System.setProperty("saidroid.package", "com.phoenix.read");
+        String ssaidA1 = settingsProvider.call("GET_secure", "android_id", null).getString("value");
+        String ssaidA2 = settingsProvider.call("GET_secure", "android_id", null).getString("value");
+        System.setProperty("saidroid.package", "com.ss.android.ugc.aweme");
+        String ssaidB = settingsProvider.call("GET_secure", "android_id", null).getString("value");
+        System.clearProperty("saidroid.package");
+        String rawSeed = settingsProvider.call("GET_secure", "android_id", null).getString("value");
+        require(ssaidA1 != null && ssaidA1.matches("[0-9a-f]{16}"), "Invalid SSAID format: " + ssaidA1);
+        require(ssaidA1.equals(ssaidA2), "Per-app SSAID must be deterministic");
+        require(ssaidB != null && ssaidB.matches("[0-9a-f]{16}") && !ssaidA1.equals(ssaidB),
+                "Distinct packages must get distinct SSAIDs: " + ssaidA1 + " vs " + ssaidB);
+        require(rawSeed != null && rawSeed.matches("[0-9a-f]{16}") && !rawSeed.equals(ssaidA1),
+                "Scoped SSAID must differ from raw device seed");
+        require("0".equals(settingsProvider.call("GET_global", "adb_enabled", null).getString("value")),
+                "Expected default global/adb_enabled=0");
+        require("0".equals(settingsProvider.call("GET_global", "development_settings_enabled", null).getString("value")),
+                "Expected default global/development_settings_enabled=0");
+        require("1".equals(settingsProvider.call("GET_global", "device_provisioned", null).getString("value")),
+                "Expected default global/device_provisioned=1");
+        require("1".equals(settingsProvider.call("GET_secure", "user_setup_complete", null).getString("value")),
+                "Expected default secure/user_setup_complete=1");
+        require("60000".equals(settingsProvider.call("GET_system", "screen_off_timeout", null).getString("value")),
+                "Expected default system/screen_off_timeout=60000");
+
+        System.out.println("AUDIT_JAVA_REGRESSIONS=PASS|device_id=true|split_net=true|rfc6265_cookies=true|features=true|media_router=true|per_app_ssaid=true|default_settings=true");
     }
 }
 '''
@@ -376,6 +419,146 @@ def main() -> None:
             '-cp', str(out_classes) + os.pathsep + cp,
             'AuditJavaRegressionProbe', str(work),
         ], check=True, timeout=30)
+
+        # Part C: Sailfish libresource-glib audio group wildcard (prevents othermedia self-mute/cork)
+        host_audio_src = (REPO / 'native/host/host-audio.cpp').read_text(encoding='utf-8')
+        assert 'self->fn_audio(self->rset, cls.c_str(), static_cast<uint32_t>(getpid()), "*")' in host_audio_src, (
+            'host-audio.cpp must configure resource_set_configure_audio with "*" so streams join the granted group'
+        )
+        assert 'fn_audio(self->rset, cls.c_str(), static_cast<uint32_t>(getpid()), nullptr)' not in host_audio_src, (
+            'host-audio.cpp must not pass nullptr to resource_set_configure_audio (matches only empty media.name)'
+        )
+
+        # Part D: Hardware decode parser caps & viewporter source-size shm invariants
+        codec_src = (REPO / 'native/media/codec-host/codec-host.cpp').read_text(encoding='utf-8')
+        assert 'video/x-h265,stream-format=hvc1,alignment=au' in codec_src, (
+            'codec-host.cpp must negotiate hvc1+au after h265parse for droidvdec'
+        )
+        assert 'video/x-h264,stream-format=avc,alignment=au' in codec_src, (
+            'codec-host.cpp must negotiate avc+au after h264parse for droidvdec'
+        )
+        assert 'video/x-raw(memory:DroidMediaQueueBuffer)' in codec_src, (
+            'codec-host.cpp must request DroidMediaQueueBuffer zero-copy caps on libhybris droidvdec'
+        )
+        assert 'struct NdkAsyncDispatcher' in codec_src and 'enqueue_ndk_async' in codec_src, (
+            'codec-host.cpp must dispatch NDK AMediaCodec async callbacks on a dedicated JVM-detached thread'
+        )
+        assert 'discover_vendor_hw_codecs(true)' in codec_src and 'droid_media_codec_create_encoder' in codec_src, (
+            'codec-host.cpp must discover vendor hardware encoders dynamically and wire libdroidmedia encoder path'
+        )
+        assert 'struct SdDroidEglBlitter' in codec_src and 'sd_droid_egl_render_buffer' in codec_src, (
+            'codec-host.cpp must export internal SdDroidEglBlitter helpers for MediaPlayer zero-copy'
+        )
+        player_src = (REPO / 'native/media/gstreamer-player/player-host.cpp').read_text(encoding='utf-8')
+        assert 'video/x-raw(memory:DroidMediaQueueBuffer)' in player_src and 'want_zc?0x63:0x23' in player_src, (
+            'player-host.cpp must request DroidMediaQueueBuffer with GST_PLAY_FLAG_NATIVE_VIDEO (0x63) when available'
+        )
+        assert 'sd_convert_yuv420_to_rgba_direct' in player_src, (
+            'player-host.cpp must reuse direct NEON 4:2:0->RGBA fallback when zero-copy is inactive'
+        )
+        window_src = (REPO / 'native/window/sdwindow.c').read_text(encoding='utf-8')
+        assert 'cpu_dmb_egl' in window_src and 'cpu_tex_egl' in window_src, (
+            'sdwindow.c must provide both DroidMediaBuffer EGLImage and universal GLES2 SurfaceView paths'
+        )
+        assert 'sd_egl_host_create_native_image' in window_src and 'sd_egl_host_swap' in window_src, (
+            'sdwindow.c CPU-SurfaceView GPU path must route through sd_egl_host_* serialization hooks'
+        )
+        assert 'sd_window_gpu_wl_surface_acquire' in window_src and 'sd_window_gpu_wl_surface_release' in window_src, (
+            'sdwindow.c must provide wl_surface acquire/release hooks for Vulkan WSI'
+        )
+        assert 'class DroidEncBlitter' in codec_src and 'GL_EXT_YUV_target' in codec_src, (
+            'codec-host.cpp must implement zero-copy GL_EXT_YUV_target input-surface encoding'
+        )
+        assert 'sd_AMediaCodec_createInputSurface' in codec_src and 'sd_AMediaCodec_signalEndOfInputStream' in codec_src, (
+            'codec-host.cpp must export NDK AMediaCodec input-surface and EOS hooks'
+        )
+        assert 'reset_droid_media_codec_if_valid' in codec_src, (
+            'codec-host.cpp must validate and reset MediaCodec before metadata-mode stop'
+        )
+        cam_sink_src = (REPO / 'native/media/droid-camera/hwui-sink.h').read_text(encoding='utf-8')
+        assert 'bionic_eglMakeCurrent' in cam_sink_src and 'bionic_eglQuerySurface' in cam_sink_src, (
+            'hwui-sink.h must route EGL calls through runtime-egl-host bionic_egl* for TextureView/rotation'
+        )
+        cam_host_src = (REPO / 'native/media/droid-camera/camera-host.cpp').read_text(encoding='utf-8')
+        assert 'SAILDROID_CAMERA_TEXTUREVIEW_CPU' in cam_host_src and 'gpu_nv21_tex' in cam_host_src, (
+            'camera-host.cpp must enable TextureView GPU NV21 path with CPU fallback and kill switch'
+        )
+        vk_src = (REPO / 'native/compat/runtime-vulkan-host.c').read_text(encoding='utf-8')
+        vk_inc = (REPO / 'native/compat/runtime-vulkan-dispatch.inc').read_text(encoding='utf-8')
+        assert 'bionic_vkGetDeviceProcAddr' in vk_src and 'bionic_vkCreateSwapchainKHR' in vk_src, (
+            'runtime-vulkan-host.c must intercept device proc lookup and swapchain creation'
+        )
+        assert 'SD_VK_AHB_EXT' in vk_src and vk_inc.count('bionic_vk') >= 160, (
+            'runtime-vulkan-host.c must strip AHB extension and forward all remaining libvulkan exports'
+        )
+        webview_src = (REPO / 'native/webview/qt-helper/sdwebviewd.cpp').read_text(encoding='utf-8')
+        assert 'readbackGpuFlipped' in webview_src and 'SAILDROID_WEBVIEW_NO_GPU_FLIP' in webview_src, (
+            'sdwebviewd.cpp must provide GPU flip/unpremultiply direct-SHM readback with kill switch'
+        )
+        assert 's->out_color_format = 21' in codec_src and 'frame.stride = frame.width;' in codec_src, (
+            'codec-host.cpp must report YUV420SemiPlanar (21) and luma stride in Surface mode output format'
+        )
+        assert 's->out_color_format = s->window ? 0x7F000789' not in codec_src, (
+            'codec-host.cpp must not report COLOR_FormatSurface as decoder output color-format'
+        )
+        gralloc_src = (
+            REPO / 'native/graphics/surface-texture-owned-release/gralloc-host.c'
+        ).read_text(encoding='utf-8')
+        assert 'hybris_gralloc_lock_ycbcr' in gralloc_src and '0x32315659' in gralloc_src, (
+            'gralloc-host.c must probe hybris_gralloc_lock_ycbcr and support YV12 lockYCbCr fallback'
+        )
+        assert 'SDTEXTURE=gralloc_allocate_rejected' in gralloc_src, (
+            'gralloc-host.c must log rejected gralloc allocations (e.g. upper 32-bit usage)'
+        )
+        sv_src = (REPO / 'native/media/droid-camera/SdSurfaceViews.java').read_text(encoding='utf-8')
+        assert 'SdRuntimeDiagnostics.write(' in sv_src and 'System.err.println(' not in sv_src, (
+            'SdSurfaceViews.java must emit diagnostics via SdRuntimeDiagnostics.write (raw fd 2)'
+        )
+        egl_src = (REPO / 'native/compat/runtime-egl-host.c').read_text(encoding='utf-8')
+        assert 'SDEGL=create_image_failed' in egl_src and 'SDANW=lock_failed' in egl_src, (
+            'runtime-egl-host.c must log native EGLImage and ANativeWindow_lock failures'
+        )
+        assert 'if (err != 0x3000) unsupported(err);' in egl_src, (
+            'runtime-egl-host.c must preserve vendor eglGetError state after logging create_image_failed'
+        )
+        ext_src = (REPO / 'scripts/device/SdExternalIntents.java').read_text(encoding='utf-8')
+        assert 'serializeBundle(' in ext_src and 'consumeEarlyCrossAppIntents()' in ext_src and '"expectResult"' in ext_src, (
+            'SdExternalIntents.java must preserve byte[]/Bundle extras, gate expectResult, and buffer cold-start cross intents'
+        )
+        hm_src = (REPO / 'native/host/host-manager.cpp').read_text(encoding='utf-8')
+        assert 'is_activity_only_host_event' in hm_src and 'SDHOST_MANAGER=exited|' in hm_src, (
+            'host-manager.cpp must keep cross_intent/cross_result/notif_click off service processes and log process exits'
+        )
+        rt_src = (REPO / 'scripts/device/SdRuntime.java').read_text(encoding='utf-8')
+        assert 'SdExternalIntents.consumeEarlyCrossAppIntents()' in rt_src, (
+            'SdRuntime.java must launch buffered cold-start cross-app intents instead of double-launching MAIN'
+        )
+        diag_c = (REPO / 'native/compat/runtime-diagnostics.c').read_text(encoding='utf-8')
+        assert 'SDNATIVE_TERMINATION=signal|' in diag_c and 'self&&(signal==SIGKILL||signal==SIGABRT)' in diag_c, (
+            'runtime-diagnostics.c must always log self-directed SIGKILL/SIGABRT'
+        )
+        ams_src = (REPO / 'scripts/device/SdActivityManagerService.java').read_text(encoding='utf-8')
+        assert 'if (current == null) return null;' in ams_src and 'activities.remove(token) == null' in ams_src, (
+            'SdActivityManagerService.java must ignore stale/destroyed tokens on async lifecycle callbacks'
+        )
+        host_src = (REPO / 'scripts/device/SdActivityHost.java').read_text(encoding='utf-8')
+        assert 'prepareHostForegroundForLaunch();' in host_src and 'if(entry==null)return;' in host_src, (
+            'SdActivityHost.java must foreground-prep cross-app launches and guard relaunch lookup'
+        )
+        assert 'SdIntentRegistry.refreshIfStaleAsync();' in rt_src, (
+            'SdRuntime.java must trigger async stale intent registry refresh for the manager'
+        )
+        assert 'display_status_ind' in hm_src and 'tklock_mode_ind' in hm_src and 'dispatch_family_resume_event' in hm_src, (
+            'host-manager.cpp must subscribe to MCE display/lock signals and fan out host_resume on foreground thaw'
+        )
+        diag_j = (REPO / 'scripts/device/SdRuntimeDiagnostics.java').read_text(encoding='utf-8')
+        assert '"host_power:"' in diag_j and '"host_resume:"' in diag_j, (
+            'SdRuntimeDiagnostics.java must dispatch host_power and host_resume events to SdServices'
+        )
+        alarm_j = (REPO / 'scripts/device/SdAlarmManager.java').read_text(encoding='utf-8')
+        assert 'public static void resync()' in alarm_j and 'SystemClock.elapsedRealtime()' in alarm_j, (
+            'SdAlarmManager.java must resync pending alarms against elapsedRealtime on resume/thaw'
+        )
 
 
 if __name__ == '__main__':

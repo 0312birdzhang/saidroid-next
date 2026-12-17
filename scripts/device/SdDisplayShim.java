@@ -72,13 +72,14 @@ public final class SdDisplayShim {
         HEIGHT = land ? PHYS_WIDTH : PHYS_HEIGHT;
         SdWindowHost.setOrientation(normalized);
         local.displayChanged();
+        SdWindowManager.notifyRotationChanged(normalized);
         System.err.println("SDDISPLAY=rotation|rot=" + normalized
                 + "|logical=" + WIDTH + "x" + HEIGHT
                 + "|physical=" + PHYS_WIDTH + "x" + PHYS_HEIGHT);
         return true;
     }
     public static DisplayInfo makeDisplayInfo(){
-        DisplayInfo d=new DisplayInfo();d.name="SailDroid";d.uniqueId="saildroid:wayland";
+        DisplayInfo d=new DisplayInfo();d.name="Built-in Screen";d.uniqueId="local:0";
         int rot=ROTATION;
         int w=WIDTH,h=HEIGHT;
         int minDim=Math.min(PHYS_WIDTH,PHYS_HEIGHT),maxDim=Math.max(PHYS_WIDTH,PHYS_HEIGHT);
@@ -126,7 +127,7 @@ public final class SdDisplayShim {
             }
             if(n.equals("getStableDisplaySize"))return new android.graphics.Point(PHYS_WIDTH,PHYS_HEIGHT);
             if(n.equals("isUidPresentOnDisplay"))return (Integer)a[0]==android.os.Process.myUid()&&(Integer)a[1]==DISPLAY_ID;
-            if(n.equals("getPreferredWideGamutColorSpaceId"))return android.graphics.ColorSpace.Named.SRGB.ordinal();
+            if(n.equals("getPreferredWideGamutColorSpaceId"))return -1;
             if(n.equals("getWifiDisplayStatus"))return new android.hardware.display.WifiDisplayStatus();
             if(n.equals("startWifiDisplayScan")||n.equals("stopWifiDisplayScan")
                     ||n.equals("connectWifiDisplay")||n.equals("disconnectWifiDisplay"))return null;

@@ -16,6 +16,8 @@
 #include <cstring>
 #include <cstdio>
 #include <algorithm>
+#include "../codec-host/codec-backend.h"
+#include "../../saidroid-host-stack.h"
 
 // NDK's stable C ABI; the actual Surface/BufferQueue remains Android-owned.
 struct WindowBuffer { int32_t width,height,stride,format; void*bits; uint32_t reserved[6]; };
@@ -47,7 +49,7 @@ struct Player {
  std::thread worker;std::atomic<bool>quit{false},prepared{false},playing{false},loop{false};
  std::atomic<int64_t>notify_us{-1};
  std::atomic<int>width{0},height{0};std::atomic<uint64_t>frames{0};
- std::mutex surface_mutex,source_mutex;void*window=nullptr;int last_geom_w=0,last_geom_h=0;int fd=-1;int64_t offset=0,length=0,cursor=0;
+ std::mutex surface_mutex,source_mutex;void*window=nullptr;SdDroidEglBlitter*egl_blitter=nullptr;int last_geom_w=0,last_geom_h=0;int fd=-1;int64_t offset=0,length=0,cursor=0;
  int stream=3,session=0;float left=1,right=1;bool async_prepare=false;bool configured=false;std::atomic<bool>pending_seek{false},completed{false},prepare_queued{false},error_sent{false};
  Player(long n):id(n){}
  void event(int what,int a=0,int b=0){
@@ -61,7 +63,7 @@ struct Player {
   quit=true;
   if(pipe)gst_element_set_state(pipe,GST_STATE_NULL);
   if(worker.joinable())worker.join();
-  {std::lock_guard<std::mutex>g(surface_mutex);if(window){window_release(window);window=nullptr;last_geom_w=0;last_geom_h=0;}}
+  {std::lock_guard<std::mutex>g(surface_mutex);if(egl_blitter){sd_droid_egl_destroy(egl_blitter);egl_blitter=nullptr;}if(window){window_release(window);window=nullptr;last_geom_w=0;last_geom_h=0;}}
   if(bus){gst_object_unref(bus);bus=nullptr;}
   if(pipe){gst_object_unref(pipe);pipe=nullptr;sink=nullptr;}
   if(fd>=0){close(fd);fd=-1;}
@@ -131,15 +133,41 @@ static void read_data(GstAppSrc*src,guint requested,gpointer data){
 
 static gboolean seek_data(GstAppSrc*,guint64 pos,gpointer data){Player*p=(Player*)data;std::lock_guard<std::mutex>g(p->source_mutex);if(p->length>=0&&pos>(guint64)p->length)return FALSE;p->cursor=pos;return TRUE;}
 static void source_setup(GstElement*,GstElement*src,gpointer data){Player*p=(Player*)data;if(p->fd<0&&!p->java_source)return;if(!GST_IS_APP_SRC(src)){fprintf(stderr,"SDMEDIA=error|source=expected-appsrc\n");return;}if(p->java_source){Env env;if(!env.e)return;p->length=env.e->CallLongMethod(p->java_source,p->source_size);if(env.e->ExceptionCheck()){env.e->ExceptionDescribe();env.e->ExceptionClear();p->error();GST_ELEMENT_ERROR(src,RESOURCE,OPEN_READ,("MediaPlayer data source could not open"),("Java getSize failed"));return;}}GstAppSrcCallbacks cb{};cb.need_data=read_data;cb.seek_data=seek_data;gst_app_src_set_callbacks(GST_APP_SRC(src),&cb,p,nullptr);gst_app_src_set_size(GST_APP_SRC(src),p->length);gst_app_src_set_stream_type(GST_APP_SRC(src),GST_APP_STREAM_TYPE_SEEKABLE);g_object_set(src,"format",GST_FORMAT_BYTES,nullptr);}
+static bool media_zero_copy_enabled(){
+ const char*env=getenv("SAILDROID_MEDIA_ZERO_COPY");
+ if(env&&!strcmp(env,"0"))return false;
+ return sd_droid_egl_available();
+}
 static GstFlowReturn render(GstAppSink*sink,void*data,bool preroll){
  Player*p=(Player*)data;GstSample*sample=preroll?gst_app_sink_pull_preroll(sink):gst_app_sink_pull_sample(sink);if(!sample)return GST_FLOW_EOS;
- GstVideoInfo info;GstCaps*caps=gst_sample_get_caps(sample);GstBuffer*buffer=gst_sample_get_buffer(sample);GstVideoFrame frame;
- if(!gst_video_info_from_caps(&info,caps)||!gst_video_frame_map(&frame,&info,buffer,GST_MAP_READ)){gst_sample_unref(sample);return GST_FLOW_ERROR;}
- int w=GST_VIDEO_INFO_WIDTH(&info),h=GST_VIDEO_INFO_HEIGHT(&info);bool changed=p->width.exchange(w)!=w;changed=(p->height.exchange(h)!=h)||changed;if(changed)p->event(5,w,h);
- bool posted=false;uint64_t hash=1469598103934665603ULL;
+ GstCaps*caps=gst_sample_get_caps(sample);GstBuffer*buffer=gst_sample_get_buffer(sample);
+ if(!caps||!buffer){gst_sample_unref(sample);return GST_FLOW_ERROR;}
  const uint64_t next_n=p->frames.load(std::memory_order_relaxed)+1;
  static const bool media_diag=(getenv("SAILDROID_MEDIA_DIAG")!=nullptr);
  const bool want_hash=(next_n==1||(media_diag&&next_n%30==0));
+ if(sd_droid_egl_has_buffer(buffer)){
+  int w=0,h=0;
+  if(!sd_droid_egl_get_size(buffer,&w,&h)||w<1||h<1){
+   const GstStructure*st=gst_caps_get_structure(caps,0);
+   if(st){gint cw=0,ch=0;if(gst_structure_get_int(st,"width",&cw))w=cw;if(gst_structure_get_int(st,"height",&ch))h=ch;}
+  }
+  if(w<1||h<1){gst_sample_unref(sample);return GST_FLOW_ERROR;}
+  bool changed=p->width.exchange(w)!=w;changed=(p->height.exchange(h)!=h)||changed;if(changed)p->event(5,w,h);
+  bool posted=false;
+  const int64_t pts_us=GST_BUFFER_PTS_IS_VALID(buffer)?(int64_t)(GST_BUFFER_PTS(buffer)/GST_USECOND):-1;
+  {std::lock_guard<std::mutex>g(p->surface_mutex);if(p->window&&!p->quit){
+   if(!p->egl_blitter)p->egl_blitter=sd_droid_egl_create();
+   if(p->egl_blitter)posted=sd_droid_egl_render_buffer(p->egl_blitter,p->window,buffer,w,h,pts_us);
+  }}
+  if(posted){uint64_t n=++p->frames;if(n==1){p->event(200,3);fprintf(stderr,"SDMEDIA=first_frame|id=%ld|size=%dx%d|queue=android-native-window|mode=zerocopy-egl\n",p->id,w,h);}if(want_hash)fprintf(stderr,"SDMEDIA=frame|id=%ld|n=%llu|pts_ns=%llu|mode=zerocopy-egl|preroll=%d\n",p->id,(unsigned long long)n,(unsigned long long)GST_BUFFER_PTS(buffer),preroll);}
+  gst_sample_unref(sample);return GST_FLOW_OK;
+ }
+ GstVideoInfo info;GstVideoFrame frame;
+ if(!gst_video_info_from_caps(&info,caps)||!gst_video_frame_map(&frame,&info,buffer,GST_MAP_READ)){gst_sample_unref(sample);return GST_FLOW_ERROR;}
+ int w=GST_VIDEO_INFO_WIDTH(&info),h=GST_VIDEO_INFO_HEIGHT(&info);bool changed=p->width.exchange(w)!=w;changed=(p->height.exchange(h)!=h)||changed;if(changed)p->event(5,w,h);
+ bool posted=false;uint64_t hash=1469598103934665603ULL;
+ const GstVideoFormat vfmt=GST_VIDEO_FRAME_FORMAT(&frame);
+ const bool is_yuv420=(vfmt==GST_VIDEO_FORMAT_I420||vfmt==GST_VIDEO_FORMAT_YV12||vfmt==GST_VIDEO_FORMAT_NV12||vfmt==GST_VIDEO_FORMAT_NV21);
  {std::lock_guard<std::mutex>g(p->surface_mutex);if(p->window&&!p->quit){
   // Native-window producers may call Java while dequeuing or posting buffers.
   // Attach once per streaming thread and detach before ART's TLS cleanup.
@@ -151,21 +179,32 @@ static GstFlowReturn render(GstAppSink*sink,void*data,bool preroll){
    WindowBuffer out{};int rc=window_lock(p->window,&out,nullptr);
    if(rc==0){
     const int rows=std::min(h,out.height),cols=std::min(w,out.width);
-    const unsigned char*src_base=(const unsigned char*)GST_VIDEO_FRAME_PLANE_DATA(&frame,0);
-    const int src_stride=GST_VIDEO_FRAME_PLANE_STRIDE(&frame,0);
     const int dst_stride=out.stride*4;
     if(rows>0&&cols>0){
-     if(src_stride==dst_stride&&cols==out.stride){
-      memcpy(out.bits,src_base,size_t(rows)*size_t(src_stride));
-     }else{
-      for(int y=0;y<rows;y++){
-       memcpy((char*)out.bits+size_t(y)*size_t(dst_stride),src_base+size_t(y)*size_t(src_stride),size_t(cols)*4);
+     if(is_yuv420){
+      const bool bt709=(info.colorimetry.matrix==GST_VIDEO_COLOR_MATRIX_BT709);
+      sd_convert_yuv420_to_rgba_direct(&frame,(int)vfmt,bt709,(uint8_t*)out.bits,dst_stride,cols,rows);
+      if(want_hash){
+       for(int y=0;y<rows;y++){
+        const unsigned char*drow=(const unsigned char*)out.bits+size_t(y)*size_t(dst_stride);
+        for(int x=0;x<cols*4;x+=127)hash=(hash^drow[x])*1099511628211ULL;
+       }
       }
-     }
-     if(want_hash){
-      for(int y=0;y<rows;y++){
-       const unsigned char*srow=src_base+size_t(y)*size_t(src_stride);
-       for(int x=0;x<cols*4;x+=127)hash=(hash^srow[x])*1099511628211ULL;
+     }else{
+      const unsigned char*src_base=(const unsigned char*)GST_VIDEO_FRAME_PLANE_DATA(&frame,0);
+      const int src_stride=GST_VIDEO_FRAME_PLANE_STRIDE(&frame,0);
+      if(src_stride==dst_stride&&cols==out.stride){
+       memcpy(out.bits,src_base,size_t(rows)*size_t(src_stride));
+      }else{
+       for(int y=0;y<rows;y++){
+        memcpy((char*)out.bits+size_t(y)*size_t(dst_stride),src_base+size_t(y)*size_t(src_stride),size_t(cols)*4);
+       }
+      }
+      if(want_hash){
+       for(int y=0;y<rows;y++){
+        const unsigned char*srow=src_base+size_t(y)*size_t(src_stride);
+        for(int x=0;x<cols*4;x+=127)hash=(hash^srow[x])*1099511628211ULL;
+       }
       }
      }
     }
@@ -173,7 +212,7 @@ static GstFlowReturn render(GstAppSink*sink,void*data,bool preroll){
    }else fprintf(stderr,"SDMEDIA=surface_lock_error|id=%ld|code=%d\n",p->id,rc);
   }
  }}
- if(posted){uint64_t n=++p->frames;if(n==1){p->event(200,3);fprintf(stderr,"SDMEDIA=first_frame|id=%ld|size=%dx%d|queue=android-native-window\n",p->id,w,h);}if(want_hash)fprintf(stderr,"SDMEDIA=frame|id=%ld|n=%llu|pts_ns=%llu|hash=%016llx|preroll=%d\n",p->id,(unsigned long long)n,(unsigned long long)GST_BUFFER_PTS(buffer),(unsigned long long)hash,preroll);}
+ if(posted){uint64_t n=++p->frames;if(n==1){p->event(200,3);fprintf(stderr,"SDMEDIA=first_frame|id=%ld|size=%dx%d|queue=android-native-window|fmt=%s\n",p->id,w,h,gst_video_format_to_string(vfmt));}if(want_hash)fprintf(stderr,"SDMEDIA=frame|id=%ld|n=%llu|pts_ns=%llu|hash=%016llx|preroll=%d\n",p->id,(unsigned long long)n,(unsigned long long)GST_BUFFER_PTS(buffer),(unsigned long long)hash,preroll);}
  gst_video_frame_unmap(&frame);gst_sample_unref(sample);return GST_FLOW_OK;
 }
 static GstFlowReturn sample_cb(GstAppSink*s,gpointer p){return render(s,p,false);}static GstFlowReturn preroll_cb(GstAppSink*s,gpointer p){return render(s,p,true);}
@@ -199,37 +238,21 @@ static bool ensure_gstreamer(JNIEnv*e){
   const char *enable_droid = getenv("SAILDROID_CODEC_ENABLE_DROID");
   bool allow_hw = !(force_sw && !strcmp(force_sw, "1")) &&
                   !(enable_droid && !strcmp(enable_droid, "0"));
-  auto detect_hybris_host = []() -> bool {
-    if (dlsym(RTLD_DEFAULT, "hybris_egl_interface") != nullptr) return true;
-    void *egl = dlopen("libEGL.so.1", RTLD_LAZY | RTLD_NOLOAD);
-    if (egl) {
-      bool found = dlsym(egl, "hybris_egl_interface") != nullptr;
-      dlclose(egl);
-      if (found) return true;
-    }
-    bool is_marble_mesa = access("/marble-gpu/lib/libEGL.so.1", F_OK) == 0 ||
-                          access("/run/marble-droidmedia/codec", F_OK) == 0;
-    return !is_marble_mesa &&
-           (access("/usr/lib64/libhybris-eglplatformcommon.so.1", F_OK) == 0 ||
-            access("/usr/lib/libhybris-eglplatformcommon.so.1", F_OK) == 0 ||
-            access("/usr/lib64/libhybris-common.so.1", F_OK) == 0 ||
-            access("/usr/lib/libhybris-common.so.1", F_OK) == 0);
-  };
-  bool has_hybris = detect_hybris_host();
-  bool marble_hw_vidc = allow_hw && !has_hybris &&
-                        access("/run/marble-droidmedia/codec", F_OK) == 0 &&
-                        access("/dev/video32", R_OK | W_OK) == 0;
+  bool has_hybris = sd_host_has_hybris_egl() != 0;
+  bool broker_hw_vdec = allow_hw && !has_hybris &&
+                        sd_host_has_codec_broker() != 0 &&
+                        sd_host_has_v4l2_m2m_codec(0, 1) != 0;
   bool hybris_hw_vdec = allow_hw && has_hybris &&
-                        access("/dev/video32", F_OK) == 0 &&
+                        sd_host_has_v4l2_m2m_codec(0, 0) != 0 &&
                         (access("/system/bin/minimediaservice", F_OK) == 0 ||
                          access("/usr/libexec/droid-hybris/system/bin/minimediaservice", F_OK) == 0);
-  bool hw_droid_vdec = marble_hw_vidc || hybris_hw_vdec ||
+  bool hw_droid_vdec = broker_hw_vdec || hybris_hw_vdec ||
                        (allow_hw && enable_droid && !strcmp(enable_droid, "1"));
   rank_decoder("droidvdec", hw_droid_vdec ? (GST_RANK_PRIMARY + 200) : GST_RANK_NONE);
   const char *decoders[]={"avdec_h264","avdec_h265","de265dec","avdec_mpeg4","avdec_aac",
                           "avdec_vp8","avdec_vp9","vp8dec","vp9dec"};
   for(const auto *name:decoders)rank_decoder(name,GST_RANK_PRIMARY+100);
-  gstreamer_ready=true;fprintf(stderr,"SDMEDIA=gstreamer_ready|initialization=first-use|marble_hw_vidc=%d|hybris_hw_vdec=%d\n",marble_hw_vidc?1:0,hybris_hw_vdec?1:0);
+  gstreamer_ready=true;fprintf(stderr,"SDMEDIA=gstreamer_ready|initialization=first-use|broker_hw_vdec=%d|hybris_hw_vdec=%d\n",broker_hw_vdec?1:0,hybris_hw_vdec?1:0);
  });
  if(!gstreamer_ready)fail(e,"java/io/IOException","GStreamer media backend is unavailable");
  return gstreamer_ready;
@@ -253,11 +276,17 @@ static bool configure(JNIEnv*e,std::shared_ptr<Player>p,const char*uri,bool retr
  if(!ensure_gstreamer(e))return false;
  p->pipe=gst_element_factory_make("playbin",nullptr);p->sink=gst_element_factory_make("appsink",nullptr);p->audio=gst_element_factory_make(retrieve?"fakesink":"pulsesink",nullptr);GstElement*audio=p->audio;
  if(!p->pipe||!p->sink||!audio){fail(e,"java/io/IOException","GStreamer playbin/appsink/pulsesink unavailable");return false;}
- GstCaps*caps=gst_caps_new_simple("video/x-raw","format",G_TYPE_STRING,"RGBA",nullptr);gst_app_sink_set_caps(GST_APP_SINK(p->sink),caps);gst_caps_unref(caps);
+ const bool want_zc=(!retrieve&&media_zero_copy_enabled());
+ GstCaps*caps=retrieve?gst_caps_new_simple("video/x-raw","format",G_TYPE_STRING,"RGBA",nullptr)
+                      :gst_caps_from_string(want_zc
+                          ?"video/x-raw(memory:DroidMediaQueueBuffer); video/x-raw,format={I420,NV12,YV12,NV21,RGBA}"
+                          :"video/x-raw,format={I420,NV12,YV12,NV21,RGBA}");
+ gst_app_sink_set_caps(GST_APP_SINK(p->sink),caps);gst_caps_unref(caps);
  g_object_set(p->sink,"sync",!retrieve,"max-buffers",2,"drop",TRUE,"enable-last-sample",FALSE,nullptr);GstAppSinkCallbacks cb{};if(!retrieve){cb.new_sample=sample_cb;cb.new_preroll=preroll_cb;}gst_app_sink_set_callbacks(GST_APP_SINK(p->sink),&cb,p.get(),nullptr);
- // GST_PLAY_FLAG_VIDEO (0x1) | GST_PLAY_FLAG_AUDIO (0x2) | GST_PLAY_FLAG_NATIVE_AUDIO (0x20):
- // omit soft-colorbalance and deinterlace elements so video frames avoid redundant CPU passes.
- g_object_set(p->pipe,"flags",0x23,"video-sink",p->sink,"audio-sink",audio,"uri",uri,"volume",(double)((p->left+p->right)/2),nullptr);
+ // GST_PLAY_FLAG_VIDEO (0x1) | GST_PLAY_FLAG_AUDIO (0x2) | GST_PLAY_FLAG_NATIVE_AUDIO (0x20)
+ // plus GST_PLAY_FLAG_NATIVE_VIDEO (0x40) when zero-copy DroidMediaQueueBuffer -> EGLImage is enabled
+ // so playsink delivers hardware buffers directly to appsink without inserting videoconvert.
+ g_object_set(p->pipe,"flags",want_zc?0x63:0x23,"video-sink",p->sink,"audio-sink",audio,"uri",uri,"volume",(double)((p->left+p->right)/2),nullptr);
  g_signal_connect(p->pipe,"element-setup",G_CALLBACK(element_setup),nullptr);
  g_signal_connect(p->pipe,"deep-element-added",G_CALLBACK(deep_element_added),nullptr);
  g_signal_connect(p->pipe,"source-setup",G_CALLBACK(source_setup),p.get());p->bus=gst_element_get_bus(p->pipe);p->configured=true;p->worker=std::thread([raw=p.get()]{raw->bus_loop();});
@@ -266,7 +295,7 @@ static bool configure(JNIEnv*e,std::shared_ptr<Player>p,const char*uri,bool retr
 static void setup(JNIEnv*e,jobject self,jobject weak){long id=next_id++;auto p=std::make_shared<Player>(id);p->weak=e->NewGlobalRef(weak);{std::lock_guard<std::mutex>g(registry_lock);registry[id]=p;}e->SetLongField(self,context_field,id);fprintf(stderr,"SDMEDIA=setup|id=%ld|backend=gstreamer|android_media_server=unused\n",id);}
 static void release(JNIEnv*e,jobject self){long id=e->GetLongField(self,context_field);std::shared_ptr<Player>p;{std::lock_guard<std::mutex>g(registry_lock);auto it=registry.find(id);if(it!=registry.end()){p=it->second;registry.erase(it);}}e->SetLongField(self,context_field,0);if(p){p->shutdown();fprintf(stderr,"SDMEDIA=released|id=%ld|frames=%llu\n",id,(unsigned long long)p->frames.load());}}
 static void reset(JNIEnv*e,jobject self){auto p=get(e,self);if(!p)return;jobject weak=e->NewLocalRef(p->weak);release(e,self);setup(e,self,weak);e->DeleteLocalRef(weak);}
-static void set_surface(JNIEnv*e,jobject self,jobject surface){auto p=get(e,self);if(!p)return;void*w=surface?from_surface(e,surface):nullptr;if(surface&&!w){fail(e,"java/lang/IllegalArgumentException","Invalid Surface");return;}std::lock_guard<std::mutex>g(p->surface_mutex);if(p->window)window_release(p->window);p->window=w;p->last_geom_w=0;p->last_geom_h=0;fprintf(stderr,"SDMEDIA=surface|id=%ld|attached=%d\n",p->id,w!=nullptr);}
+static void set_surface(JNIEnv*e,jobject self,jobject surface){auto p=get(e,self);if(!p)return;void*w=surface?from_surface(e,surface):nullptr;if(surface&&!w){fail(e,"java/lang/IllegalArgumentException","Invalid Surface");return;}std::lock_guard<std::mutex>g(p->surface_mutex);if(p->egl_blitter&&p->window!=w)sd_droid_egl_detach(p->egl_blitter);if(p->window)window_release(p->window);p->window=w;p->last_geom_w=0;p->last_geom_h=0;fprintf(stderr,"SDMEDIA=surface|id=%ld|attached=%d\n",p->id,w!=nullptr);}
 static void source_fd(JNIEnv*e,jobject self,jobject fd,jlong offset,jlong length){auto p=get(e,self);if(!p)return;if(p->configured){fail(e,"java/lang/IllegalStateException","Data source already set");return;}if(!fd){fail(e,"java/lang/IllegalArgumentException","Null FileDescriptor");return;}int n=e->GetIntField(fd,e->GetFieldID(e->GetObjectClass(fd),"descriptor","I"));struct stat st{};if(offset<0||length<0||fstat(n,&st)||!S_ISREG(st.st_mode)||offset>st.st_size){fail(e,"java/io/IOException","MediaPlayer needs a valid seekable fd range");return;}p->fd=dup(n);p->offset=offset;p->length=std::min<int64_t>(length,st.st_size-offset);if(p->fd<0){fail(e,"java/io/IOException","dup failed");return;}configure(e,p,"appsrc://");}
 static void source_callback(JNIEnv*e,jobject self,jobject source){auto p=get(e,self);if(!p)return;if(p->configured){fail(e,"java/lang/IllegalStateException","Data source already set");return;}if(!source){fail(e,"java/lang/IllegalArgumentException","Null MediaDataSource");return;}jclass cls=e->GetObjectClass(source);p->source_read=e->GetMethodID(cls,"readAt","(J[BII)I");p->source_size=e->GetMethodID(cls,"getSize","()J");p->source_close=e->GetMethodID(cls,"close","()V");if(e->ExceptionCheck())return;p->java_source=e->NewGlobalRef(source);p->length=-1;configure(e,p,"appsrc://");}
 static void source_uri(JNIEnv*e,jobject self,jobject,jstring uri,jobjectArray keys,jobjectArray values){
@@ -311,8 +340,8 @@ static void aux(JNIEnv*e,jobject,jint effect){if(effect)unsupported(e,"Audio aux
 static void aux_level(JNIEnv*e,jobject,jfloat level){if(level!=0)unsupported(e,"Audio auxiliary effect send");}
 #include "registration.inc"
 #include "retriever-host.inc"
-#include "../codec-host/codec-backend.h"
 extern "C" void sd_codec_set_window_acquire(void (*)(void *));
+extern "C" void sd_install_media_extras_jni(JNIEnv *, JavaVM *, jclass, jmethodID);
 extern "C" JNIEXPORT void JNICALL Java_SdMediaPlayer_nativeInstall(JNIEnv*e,jclass){
  e->GetJavaVM(&vm);jclass local=e->FindClass("android/media/MediaPlayer");if(!local)return;mp_class=(jclass)e->NewGlobalRef(local);context_field=e->GetFieldID(mp_class,"mNativeContext","J");post_event=e->GetStaticMethodID(mp_class,"postEventFromNative","(Ljava/lang/Object;IIILjava/lang/Object;)V");
  // Installation runs in the runtime JAR's loader. Later MediaPlayer and
@@ -336,6 +365,7 @@ extern "C" JNIEXPORT void JNICALL Java_SdMediaPlayer_nativeInstall(JNIEnv*e,jcla
  sd_install_mediacodec_jni(e,vm,from_surface,window_release,window_geometry,
                            reinterpret_cast<int(*)(void*,void*,void*)>(window_lock),
                            window_post);
+ sd_install_media_extras_jni(e,vm,http_source_class,http_source_constructor);
  {jclass version=e->FindClass("android/os/Build$VERSION");if(!version)return;
   jint sdk=e->GetStaticIntField(version,e->GetStaticFieldID(version,"SDK_INT","I"));
   e->DeleteLocalRef(version);

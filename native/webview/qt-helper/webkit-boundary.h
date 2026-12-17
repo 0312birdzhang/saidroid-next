@@ -36,7 +36,7 @@ class WebBoundary : public QObject {
     void *view=nullptr,*content=nullptr,*cookieManager=nullptr,*script=nullptr;
     Emit send;Load load;
     quint64 sequence=0;long long cookieVersion=0;int cookieWrites=0;
-    QHash<quint64,void*> policies,dialogs;
+    QHash<quint64,void*> policies,dialogs,fileChoosers;
     QHash<quint64,QString> popups;
     QHash<void*,int> historyIds;int nextHistoryId=1;
     QJsonObject delayedLoad;
@@ -68,7 +68,80 @@ class WebBoundary : public QObject {
         if(close)close(dialog);
         if(unref)unref(dialog);
     }
+    void releaseFileChooser(quint64 id,const QJsonArray &files){
+        void *req=fileChoosers.take(id);if(!req)return;
+        auto selectFiles=SdWebApi::web<void(*)(void*,const char*const*)>("webkit_file_chooser_request_select_files");
+        auto cancel=SdWebApi::web<void(*)(void*)>("webkit_file_chooser_request_cancel");
+        auto unref=SdWebApi::object<void(*)(void*)>("g_object_unref");
+        if(!files.isEmpty()&&selectFiles){
+            QList<QByteArray> storage;
+            std::vector<const char*> ptrs;
+            for(const auto &v:files){
+                QByteArray p=v.toString().toUtf8();
+                if(!p.isEmpty())storage.append(p);
+            }
+            for(const auto &s:storage)ptrs.push_back(s.constData());
+            ptrs.push_back(nullptr);
+            if(ptrs.size()>1)selectFiles(req,ptrs.data());
+            else if(cancel)cancel(req);
+        }else if(cancel){
+            cancel(req);
+        }
+        if(unref)unref(req);
+    }
+    bool fileChooser(void *req){
+        auto getMimes=SdWebApi::web<const char*const*(*)(void*)>("webkit_file_chooser_request_get_mime_types");
+        auto getMulti=SdWebApi::web<int(*)(void*)>("webkit_file_chooser_request_get_select_multiple");
+        auto ref=SdWebApi::object<void*(*)(void*)>("g_object_ref");
+        if(!req||!ref)return false;
+        QJsonArray accept;
+        if(getMimes){
+            const char *const *list=getMimes(req);
+            if(list){for(int i=0;list[i];++i)accept.append(QString::fromUtf8(list[i]));}
+        }
+        bool multi=getMulti&&getMulti(req)!=0;
+        const quint64 id=++sequence;
+        fileChoosers.insert(id,ref(req));
+        send(QJsonObject{{"event","file_chooser"},{"id",double(id)},{"accept",accept},{"multiple",multi}});
+        QTimer::singleShot(120000,this,[this,id]{if(fileChoosers.contains(id))releaseFileChooser(id,QJsonArray());});
+        return true;
+    }
+    bool responsePolicy(void *decision){
+        auto isSupported=SdWebApi::web<int(*)(void*)>("webkit_response_policy_decision_is_mime_type_supported");
+        auto getResp=SdWebApi::web<void*(*)(void*)>("webkit_response_policy_decision_get_response");
+        auto getReq=SdWebApi::web<void*(*)(void*)>("webkit_response_policy_decision_get_request");
+        auto getUri=SdWebApi::web<const char*(*)(void*)>("webkit_uri_response_get_uri");
+        auto getReqUri=SdWebApi::web<const char*(*)(void*)>("webkit_uri_request_get_uri");
+        auto getMime=SdWebApi::web<const char*(*)(void*)>("webkit_uri_response_get_mime_type");
+        auto getLen=SdWebApi::web<quint64(*)(void*)>("webkit_uri_response_get_content_length");
+        auto getHeaders=SdWebApi::web<void*(*)(void*)>("webkit_uri_response_get_http_headers");
+        auto getSuggested=SdWebApi::web<const char*(*)(void*)>("webkit_uri_response_get_suggested_filename");
+        auto headerOne=SdWebApi::soup<const char*(*)(void*,const char*)>("soup_message_headers_get_one");
+        auto ignore=SdWebApi::web<void(*)(void*)>("webkit_policy_decision_ignore");
+        if(!isSupported||!getResp||!ignore)return false;
+        void *resp=getResp(decision);
+        if(!resp)return false;
+        QString disposition;
+        if(getHeaders&&headerOne){
+            void *hdrs=getHeaders(resp);
+            const char *cd=hdrs?headerOne(hdrs,"Content-Disposition"):nullptr;
+            if(cd)disposition=QString::fromUtf8(cd);
+        }
+        bool attachment=disposition.trimmed().startsWith("attachment",Qt::CaseInsensitive);
+        bool supported=isSupported(decision)!=0;
+        if(supported&&!attachment)return false;
+        const char *u=getUri?getUri(resp):nullptr;
+        if((!u||!*u)&&getReq&&getReqUri){void *r=getReq(decision);if(r)u=getReqUri(r);}
+        const char *mime=getMime?getMime(resp):nullptr;
+        const char *sugg=getSuggested?getSuggested(resp):nullptr;
+        if(disposition.isEmpty()&&sugg&&*sugg)disposition=QString("attachment; filename=\"%1\"").arg(QString::fromUtf8(sugg));
+        quint64 len=getLen?getLen(resp):0;
+        send(QJsonObject{{"event","download"},{"url",QString::fromUtf8(u?u:"")},{"mimeType",QString::fromUtf8(mime?mime:"application/octet-stream")},{"contentDisposition",disposition},{"contentLength",double(len)}});
+        ignore(decision);
+        return true;
+    }
     bool policy(void *decision,int type){
+        if(type==2)return responsePolicy(decision);
         if(type!=0&&type!=1)return false;
         auto getAction=SdWebApi::web<void*(*)(void*)>("webkit_navigation_policy_decision_get_navigation_action");
         auto getRequest=SdWebApi::web<void*(*)(void*)>("webkit_navigation_action_get_request");
@@ -223,8 +296,17 @@ public:
         bool ok=connectSignal(view,"decide-policy",+[](void*,void *decision,int type,void *data)->int{return static_cast<WebBoundary*>(data)->policy(decision,type);});
         ok=connectSignal(view,"create",+[](void*,void *action,void *data)->void*{static_cast<WebBoundary*>(data)->popup(action);return nullptr;})&&ok;
         ok=connectSignal(view,"script-dialog",+[](void*,void *dialog,void *data)->int{return static_cast<WebBoundary*>(data)->dialog(dialog);})&&ok;
-        ok=connectSignal(view,"load-changed",+[](void*,int state,void *data){auto *self=static_cast<WebBoundary*>(data);if(state==2)self->send(QJsonObject{{"event","document_committed"}});})&&ok;
+        ok=connectSignal(view,"load-changed",+[](void *webView,int state,void *data){
+            auto *self=static_cast<WebBoundary*>(data);
+            if(state==2){
+                self->flushFinishedLoads();
+                auto uri=SdWebApi::web<const char*(*)(void*)>("webkit_web_view_get_uri");
+                const char *u=uri?uri(webView):nullptr;
+                self->send(QJsonObject{{"event","document_committed"},{"url",QString::fromUtf8(u?u:"")}});
+            }
+        })&&ok;
         ok=connectSignal(cookieManager,"changed",+[](void*,void *data){auto *self=static_cast<WebBoundary*>(data);QTimer::singleShot(0,self,[self]{self->snapshot();});})&&ok;
+        (void)connectSignal(view,"run-file-chooser",+[](void*,void *req,void *data)->int{return static_cast<WebBoundary*>(data)->fileChooser(req);});
         return ok;
     }
     void history(){
@@ -243,6 +325,11 @@ public:
         QJsonArray items;for(unsigned i=0;i<size;i++){void *item=nth(list,int(i)-index);if(!item)return;if(!historyIds.contains(item)){historyIds.insert(ref(item),nextHistoryId++);}const char *u=uri(item),*o=original(item),*t=title(item);items.append(QJsonObject{{"id",historyIds.value(item)},{"url",QString::fromUtf8(u?u:"")},{"original",QString::fromUtf8(o?o:"")},{"title",QString::fromUtf8(t?t:"")}});}
         send(QJsonObject{{"event","history"},{"index",size?index:-1},{"items",items},{"back",index>0},{"forward",index+1<int(size)}});
     }
+    void flushFinishedLoads(){
+        if(finishedLoads.isEmpty())return;
+        auto finished=finishedLoads;finishedLoads.clear();
+        for(auto &event:finished)send(event);
+    }
     void loaded(const QJsonObject &event){history();finishedLoads.append(event);snapshot();}
     bool command(const QJsonObject &object){
         QString op=object.value("op").toString();
@@ -252,6 +339,7 @@ public:
         }
         if(op=="interfaces"){scripts(object.value("interfaces").toObject());return true;}
         if(op=="js_interface_reply"||op=="js_dialog_reply"){releaseDialog(quint64(object.value("id").toDouble()),object);return true;}
+        if(op=="file_chooser_reply"){releaseFileChooser(quint64(object.value("id").toDouble()),object.value("files").toArray());return true;}
         if(op=="navigation_reply"){
             const quint64 id=quint64(object.value("id").toDouble());bool handled=object.value("handled").toBool();
             if(popups.contains(id)){
@@ -295,6 +383,7 @@ public:
         if(disconnect){disconnect(view,16,0,nullptr,nullptr,this);disconnect(cookieManager,16,0,nullptr,nullptr,this);}
         for(auto id:policies.keys())releasePolicy(id,true);
         for(auto id:dialogs.keys())releaseDialog(id,QJsonObject());
+        for(auto id:fileChoosers.keys())releaseFileChooser(id,QJsonArray());
         auto remove=SdWebApi::web<void(*)(void*,void*)>("webkit_user_content_manager_remove_script");auto unref=SdWebApi::web<void(*)(void*)>("webkit_user_script_unref");if(script&&remove&&unref){remove(content,script);unref(script);}
     }
 };

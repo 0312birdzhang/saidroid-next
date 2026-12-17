@@ -43,11 +43,15 @@ int main() {
   assert(p2z.low_ram == false);
   assert(std::fabs(p2z.target_utilization - 0.78) < 0.001);
 
-  // 3. 4 GB RAM, no swap -> 512 MB max, tighter free margin.
+  // 3. 4 GB RAM, no swap -> 512 MB max, tighter free margin (including 3598 MB usable).
   auto p4 = sd_compute_art_heap_policy(make_mem(3900, 1200, 0, 0), base);
   assert(p4.max_mb == 512);
   assert(p4.growth_limit_mb == 512);
   assert(p4.max_free_mb == 24);
+  auto p4u = sd_compute_art_heap_policy(make_mem(3598, 1200, 0, 0), base);
+  assert(p4u.min_free_mb == 8);
+  assert(p4u.max_free_mb == 24);
+  assert(std::fabs(p4u.target_utilization - 0.78) < 0.001);
 
   // 4. 4 GB RAM + 4 GB zram swap -> effective 5850 MB -> 640 MB max.
   auto p4z = sd_compute_art_heap_policy(make_mem(3900, 1200, 4096, 3000), base);
@@ -103,6 +107,72 @@ int main() {
   assert(sd_foreground_trim_level(t_crit) == 15);
   auto t_swap_crit_ram = sd_compute_host_memory_thresholds(make_mem(3598, 120, 2048, 1500));
   assert(sd_foreground_trim_level(t_swap_crit_ram) == 15);
+
+  // 9c. Foreground trim hysteresis, escalation gap, backoff, and deterioration reset.
+  {
+    SdFgTrimState st{};
+    SdFgTrimConfig cfg{};
+    const int64_t S = 1000LL * 1000;
+    bool reset = false;
+    // Initial low pressure (350 MB < 495 MB trim_floor on 3598 MB no-swap) dispatches immediately.
+    assert(sd_should_dispatch_fg_trim(st, t_low, 10, 100 * S, cfg, &reset));
+    assert(reset);
+    sd_record_fg_trim(st, 10, t_low.ram_avail_mb, 100 * S, reset);
+    assert(st.last_level == 10 && st.streak == 1);
+
+    // Fluctuating just above trim_floor (+20 MB < 64 MB hysteresis) must NOT reset last_level.
+    auto t_hyst = sd_compute_host_memory_thresholds(make_mem(3598, t_low.trim_floor_mb + 20, 0, 0));
+    assert(!sd_should_dispatch_fg_trim(st, t_hyst, 0, 103 * S, cfg, &reset));
+    assert(st.last_level == 10);
+    // Dropping back to 10 right after must still obey 60s cooldown.
+    assert(!sd_should_dispatch_fg_trim(st, t_low, 10, 115 * S, cfg, &reset));
+    assert(!sd_should_dispatch_fg_trim(st, t_low, 10, 159 * S, cfg, &reset));
+    assert(sd_should_dispatch_fg_trim(st, t_low, 10, 160 * S, cfg, &reset));
+    assert(!reset);
+    sd_record_fg_trim(st, 10, t_low.ram_avail_mb, 160 * S, reset);
+    assert(st.streak == 2);
+
+    // Steady level 10 backs off to 120s.
+    assert(!sd_should_dispatch_fg_trim(st, t_low, 10, 220 * S, cfg, &reset));
+    assert(!sd_should_dispatch_fg_trim(st, t_low, 10, 279 * S, cfg, &reset));
+    // Dropping by >= 48 MB (350 -> 295) resets backoff back to base 60s.
+    auto t_low_worse = sd_compute_host_memory_thresholds(make_mem(3598, 295, 0, 0));
+    assert(sd_should_dispatch_fg_trim(st, t_low_worse, 10, 220 * S, cfg, &reset));
+    assert(reset);
+    sd_record_fg_trim(st, 10, t_low_worse.ram_avail_mb, 220 * S, reset);
+    assert(st.streak == 1);
+
+    // Escalation 10 -> 15 enforces 5s gap (unless physical RAM < critical_ram_floor_mb -> 2s).
+    auto t_crit_soft = sd_compute_host_memory_thresholds(make_mem(3598, 240, 0, 0));
+    assert(sd_foreground_trim_level(t_crit_soft) == 15);
+    assert(!sd_should_dispatch_fg_trim(st, t_crit_soft, 15, 224 * S, cfg, &reset));
+    assert(sd_should_dispatch_fg_trim(st, t_crit_soft, 15, 225 * S, cfg, &reset));
+    assert(reset);
+    sd_record_fg_trim(st, 15, t_crit_soft.ram_avail_mb, 225 * S, reset);
+    assert(st.last_level == 15 && st.streak == 1);
+
+    // Bouncing 15 -> 10 (inside tombstone_floor + 64) -> 15 does NOT bypass 30s critical cooldown.
+    auto t_crit_hyst = sd_compute_host_memory_thresholds(make_mem(3598, t_low.tombstone_floor_mb + 20, 0, 0));
+    assert(!sd_should_dispatch_fg_trim(st, t_crit_hyst, 10, 230 * S, cfg, &reset));
+    assert(st.last_level == 15);
+    assert(!sd_should_dispatch_fg_trim(st, t_crit_soft, 15, 235 * S, cfg, &reset));
+    assert(sd_should_dispatch_fg_trim(st, t_crit_soft, 15, 255 * S, cfg, &reset));
+    sd_record_fg_trim(st, 15, t_crit_soft.ram_avail_mb, 255 * S, false);
+    assert(st.streak == 2);
+    // Steady level 15 backs off to 60s.
+    assert(!sd_should_dispatch_fg_trim(st, t_crit_soft, 15, 314 * S, cfg, &reset));
+
+    // Full recovery past trim_floor + 64 resets last_level and streak.
+    auto t_recovered = sd_compute_host_memory_thresholds(make_mem(3598, t_low.trim_floor_mb + 80, 0, 0));
+    assert(!sd_should_dispatch_fg_trim(st, t_recovered, 0, 320 * S, cfg, &reset));
+    assert(st.last_level == 0 && st.streak == 0);
+
+    // Physical RAM emergency (< critical_ram_floor_mb) escalates after 2s.
+    assert(sd_should_dispatch_fg_trim(st, t_low, 10, 400 * S, cfg, &reset));
+    sd_record_fg_trim(st, 10, t_low.ram_avail_mb, 400 * S, reset);
+    assert(!sd_should_dispatch_fg_trim(st, t_crit, 15, 401 * S, cfg, &reset));
+    assert(sd_should_dispatch_fg_trim(st, t_crit, 15, 402 * S, cfg, &reset));
+  }
 
   // 10. Real /proc/meminfo parser test.
   {

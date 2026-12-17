@@ -4,7 +4,9 @@
 #include "host-props.hpp"
 #include "kernel-caps.hpp"
 #include "sched-policy.hpp"
+#include <atomic>
 #include <deque>
+#include <functional>
 #include <gio/gunixfdlist.h>
 #include <glib-unix.h>
 #include <map>
@@ -54,8 +56,12 @@ struct Entry {
   gint64 background_since_us = 0;
   gint64 temp_thaw_until_us = 0;
   gint64 permission_prompt_until_us = 0;
-  gint64 last_fg_trim_us = 0;
-  int last_fg_trim_level = 0;
+  gint64 last_frozen_us = 0;
+  gint64 retired_at_us = 0;
+  bool reclaim_in_flight = false;
+  bool fg_trim_in_flight = false;
+  int wayland_wake_streak = 0;
+  SdFgTrimState fg_trim;
   SdForegroundDecoderAffinity decoder_affinity;
 };
 static std::map<std::string, Entry> entries;
@@ -93,6 +99,11 @@ struct SessionClipboard {
 } static session_clipboard;
 
 static std::map<std::string, guint> freeze_timers;
+static std::unordered_map<std::string, gint64> last_resume_event_us;
+static GDBusConnection *system_bus_conn = nullptr;
+static bool host_display_interactive = true;
+static bool host_tklock_locked = false;
+static uint64_t host_power_seq = 0;
 static guint retiring_timer_id = 0;
 static guint orphan_timer_id = 0;
 static guint exit_recheck_timer_id = 0;
@@ -126,6 +137,110 @@ static gint64 freeze_cooldown_us() {
 static gint64 freeze_cover_fallback_us() {
   return env_ms("SAILDROID_FREEZE_COVER_FALLBACK_MS", 8000) * 1000;
 }
+static bool valid_package(const std::string &s);
+static fs::path apps_dir() {
+  const char *env = getenv("SAILDROID_APPS_DIR");
+  if (env && env[0] == '/')
+    return fs::path(env);
+  return fs::path("/home/art/apps");
+}
+static void clear_app_tombstone_armed_if_live(const std::string &package) {
+  if (!valid_package(package))
+    return;
+  fs::path armed = apps_dir() / package / "data/cache/.saildroid-tombstone-armed";
+  struct stat st{};
+  if (lstat(armed.c_str(), &st) == 0 && S_ISREG(st.st_mode) && st.st_uid == getuid()) {
+    unlink(armed.c_str());
+  }
+}
+static bool try_unlink_unlocked_lockfile(const fs::path &p) {
+  struct stat lst{};
+  if (lstat(p.c_str(), &lst) != 0 || !S_ISREG(lst.st_mode) || lst.st_uid != getuid())
+    return false;
+  int fd = open(p.c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW);
+  if (fd < 0)
+    return false;
+  struct stat fst{};
+  struct flock fl{};
+  fl.l_type = F_WRLCK;
+  fl.l_whence = SEEK_SET;
+  bool removed = false;
+  if (fstat(fd, &fst) == 0 && fst.st_dev == lst.st_dev && fst.st_ino == lst.st_ino &&
+      fcntl(fd, F_SETLK, &fl) == 0) {
+    removed = (unlink(p.c_str()) == 0);
+  }
+  close(fd);
+  return removed;
+}
+static std::atomic<int> async_control_inflight{0};
+struct AsyncControlResult {
+  std::function<void(bool)> on_done;
+  bool ok = false;
+};
+static gboolean on_async_control_done(gpointer data) {
+  std::unique_ptr<AsyncControlResult> res(static_cast<AsyncControlResult *>(data));
+  try {
+    if (res->on_done)
+      res->on_done(res->ok);
+  } catch (...) {
+  }
+  return G_SOURCE_REMOVE;
+}
+static bool dispatch_control_async(Json record_copy, std::string verb,
+                                   std::function<void(bool)> on_done) {
+  if (async_control_inflight.load(std::memory_order_relaxed) >= 32)
+    return false;
+  async_control_inflight.fetch_add(1, std::memory_order_relaxed);
+  try {
+    std::thread([rec = std::move(record_copy), v = std::move(verb),
+                 cb = std::move(on_done)]() mutable {
+      bool ok = false;
+      try {
+        control(rec, v);
+        ok = true;
+      } catch (...) {
+      }
+      async_control_inflight.fetch_sub(1, std::memory_order_relaxed);
+      if (cb) {
+        auto *res = new AsyncControlResult{std::move(cb), ok};
+        g_idle_add(on_async_control_done, res);
+      }
+    }).detach();
+    return true;
+  } catch (...) {
+    async_control_inflight.fetch_sub(1, std::memory_order_relaxed);
+    return false;
+  }
+}
+static void prune_retired_entries(gint64 now_us) {
+  constexpr gint64 kRetireTtlUs = 300LL * 1000 * 1000;
+  constexpr gint64 kMinGraceUs = 10LL * 1000 * 1000;
+  constexpr size_t kMaxEntries = 128;
+  for (auto it = entries.begin(); it != entries.end();) {
+    if (it->second.cleaned && it->second.retired_at_us > 0 &&
+        (now_us - it->second.retired_at_us) >= kRetireTtlUs) {
+      fs::path sp = runtime_dir() / "sessions" / (it->first + ".json");
+      unlink(sp.c_str());
+      it = entries.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  while (entries.size() > kMaxEntries) {
+    auto oldest = entries.end();
+    for (auto it = entries.begin(); it != entries.end(); ++it) {
+      if (!it->second.cleaned) continue;
+      if (it->second.retired_at_us > 0 && (now_us - it->second.retired_at_us) < kMinGraceUs)
+        continue;
+      if (oldest == entries.end() || it->second.retired_at_us < oldest->second.retired_at_us)
+        oldest = it;
+    }
+    if (oldest == entries.end()) break;
+    fs::path sp = runtime_dir() / "sessions" / (oldest->first + ".json");
+    unlink(sp.c_str());
+    entries.erase(oldest);
+  }
+}
 static gint64 thaw_cooldown_us() {
   return env_ms("SAILDROID_THAW_COOLDOWN_MS", 2000) * 1000;
 }
@@ -146,6 +261,8 @@ static bool is_entry_backgrounded(const Entry &e) {
   return false;
 }
 static bool is_window_entry(const Entry &e) {
+  if (e.record.value("embedded_window", false))
+    return false;
   return e.record.value("role", "") == "activity" ||
          e.record.value("window_mapped", false) ||
          !e.record.value("activity_component", "").empty();
@@ -357,6 +474,8 @@ static gboolean on_wayland_wake(gint, GIOCondition condition, gpointer data) {
       close(e.wayland_fd);
       e.wayland_fd = -1;
     }
+    if (!e.frozen)
+      return G_SOURCE_REMOVE;
     thaw_family(e.record.value("package", ""), "wayland-event", false);
   }
   return G_SOURCE_REMOVE;
@@ -570,7 +689,10 @@ static bool allowed_host_file_open(const std::string &url, std::string *canon_ou
   std::string lower = s;
   for (char &c : lower)
     if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
-  if (lower.size() >= 4 && lower.compare(lower.size() - 4, 4, ".apk") == 0)
+  if ((lower.size() >= 4 && lower.compare(lower.size() - 4, 4, ".apk") == 0) ||
+      (lower.size() >= 5 && (lower.compare(lower.size() - 5, 5, ".apks") == 0 ||
+                             lower.compare(lower.size() - 5, 5, ".xapk") == 0 ||
+                             lower.compare(lower.size() - 5, 5, ".apkm") == 0)))
     return false;
   std::string staging = (runtime_dir() / "share-staging").string() + "/";
   const char *home_env = getenv("HOME");
@@ -894,8 +1016,9 @@ static void reap_helpers() {
         signal_owned(r, SIGKILL);
       }
     }
-    if (!reused)
-      for (auto &path : fs::directory_iterator("/proc")) {
+    if (!reused) {
+      std::error_code proc_ec;
+      for (auto &path : fs::directory_iterator("/proc", proc_ec)) {
         std::string name = path.path().filename();
         if (name.empty() || name.find_first_not_of("0123456789") != name.npos)
           continue;
@@ -918,6 +1041,7 @@ static void reap_helpers() {
         } catch (...) {
         }
       }
+    }
     if (reused || !members)
       it = retiring.erase(it);
     else
@@ -931,6 +1055,7 @@ static gboolean retiring_monitor(gpointer) {
     std::cerr << "SDHOST_MANAGER=monitor_error|" << e.what() << '\n';
   }
   if (retiring.empty()) {
+    prune_retired_entries(g_get_monotonic_time());
     retiring_timer_id = 0;
     return G_SOURCE_REMOVE;
   }
@@ -1007,6 +1132,17 @@ static gboolean exit_recheck_monitor(gpointer) {
   return G_SOURCE_CONTINUE;
 }
 
+static bool is_activity_only_host_event(const std::string &payload) {
+  return payload.rfind("cross_intent:", 0) == 0 ||
+         payload.rfind("cross_result:", 0) == 0 ||
+         payload.rfind("notif_click:", 0) == 0;
+}
+
+static bool is_launch_trigger_host_event(const std::string &payload) {
+  return payload.rfind("cross_intent:", 0) == 0 ||
+         payload.rfind("notif_click:", 0) == 0;
+}
+
 static void thaw_entry(Entry &e);
 static void cancel_ongoing_host_notifications(const std::string &package);
 static void clear_mpris_for_package(const std::string &pkg);
@@ -1018,10 +1154,23 @@ static void retire_entry(const std::string &key) {
   auto &value = it->second;
   auto &r = value.record;
   std::string package = r.value("package", "");
-  if (!value.cgroup_freeze_file.empty()) {
+  std::string role = r.value("role", "");
+  std::string prev_state = r.value("state", "");
+  bool was_closing = r.value("close_requested", false);
+  bool was_tombstoned = value.tombstoned;
+  pid_t dead_pid = r.value("pid", 0);
+  std::string saved_cg_file = value.cgroup_freeze_file;
+  if (!saved_cg_file.empty()) {
     thaw_entry(value);
+    fs::path cg_dir = fs::path(saved_cg_file).parent_path();
+    if (cg_dir.filename().string().rfind("saildroid-inst-", 0) == 0) {
+      rmdir(cg_dir.c_str());
+    }
   }
   value.cleaned = true;
+  value.retired_at_us = g_get_monotonic_time();
+  value.reclaim_in_flight = false;
+  value.fg_trim_in_flight = false;
   value.heavy = false;
   value.frozen = false;
   detach_entry_watches(value);
@@ -1032,11 +1181,16 @@ static void retire_entry(const std::string &key) {
   heavy_queue.erase(
       std::remove(heavy_queue.begin(), heavy_queue.end(), key),
       heavy_queue.end());
-  r["state"] = value.tombstoned ? "tombstoned" : "exited";
-  r["exit_reason"] = value.tombstoned ? "tombstoned-low-memory" : "process-ended";
+  r["state"] = was_tombstoned ? "tombstoned" : "exited";
+  r["exit_reason"] = was_tombstoned ? "tombstoned-low-memory" : "process-ended";
   r["exit_code"] = nullptr;
   r["frozen"] = false;
-  r["tombstoned"] = value.tombstoned;
+  r["tombstoned"] = was_tombstoned;
+  std::cerr << "SDHOST_MANAGER=exited|package=" << package
+            << "|pid=" << dead_pid << "|role=" << role
+            << "|prev_state=" << prev_state
+            << "|closing=" << (was_closing ? 1 : 0)
+            << "|reason=" << r.at("exit_reason").get<std::string>() << '\n';
   publish(key, true);
   retiring.push_back({r, g_get_monotonic_time() + 1500000});
   reap_helpers();
@@ -1052,6 +1206,17 @@ static void retire_entry(const std::string &key) {
            (std::string(field) == "ready_file" && S_ISREG(info.st_mode))))
         unlink(path.c_str());
     }
+  {
+    std::string lid = r.value("launch_id", "");
+    if (!package.empty() && !lid.empty()) {
+      fs::path wl_sock = runtime_dir() / "apps" / package /
+                         ("wl-" + lid.substr(0, 20) + ".sock");
+      struct stat winfo;
+      if (!lstat(wl_sock.c_str(), &winfo) && winfo.st_uid == getuid() &&
+          S_ISSOCK(winfo.st_mode))
+        unlink(wl_sock.c_str());
+    }
+  }
   if (r.value("role", "") == "activity") {
     pending_child_until_us.erase(package);
     for (auto &[child, service] : entries)
@@ -1067,6 +1232,34 @@ static void retire_entry(const std::string &key) {
         retiring.push_back({service.record, g_get_monotonic_time() + 3000000});
       }
     ensure_retiring_timer();
+    if (!package.empty()) {
+      auto pit = pending_host_events.find(package);
+      if (pit != pending_host_events.end() && !pit->second.empty()) {
+        if (was_closing && !was_tombstoned) {
+          bool should_relaunch = false;
+          for (const auto &ev : pit->second) {
+            if (is_launch_trigger_host_event(ev)) {
+              should_relaunch = true;
+              break;
+            }
+          }
+          if (should_relaunch && valid_package(package) &&
+              package.rfind("org.saildroid.", 0) != 0) {
+            std::cerr << "SDHOST_MANAGER=relaunch_pending_event|package=" << package << '\n';
+            std::vector<std::string> req = {"--package", package};
+            if (!try_zygote_launch(req))
+              launch(std::move(req));
+          }
+        } else if (!was_tombstoned) {
+          // Drop stale cross-app intents after an unexpected main-process crash
+          // so a later manual launch does not replay a failing handoff.
+          auto &q = pit->second;
+          q.erase(std::remove_if(q.begin(), q.end(), is_activity_only_host_event), q.end());
+          if (q.empty())
+            pending_host_events.erase(pit);
+        }
+      }
+    }
   }
   if (!package.empty()) {
     bool any_live = false;
@@ -1075,6 +1268,7 @@ static void retire_entry(const std::string &key) {
         any_live = true;
     if (!any_live) {
       cancel_freeze_timer(package);
+      last_resume_event_us.erase(package);
       cancel_ongoing_host_notifications(package);
       clear_mpris_for_package(package);
     } else
@@ -1113,11 +1307,19 @@ static bool try_cgroup_freeze_entry(Entry &e, const std::string &instance_key) {
   }
   fs::path app_cg = parent / ("saildroid-inst-" + safe_key);
   std::error_code ec;
-  if (!fs::exists(app_cg, ec) && !fs::create_directory(app_cg, ec))
-    return false;
+  bool created_dir = false;
+  if (!fs::exists(app_cg, ec)) {
+    if (!fs::create_directory(app_cg, ec))
+      return false;
+    created_dir = true;
+  }
   std::string procs_file = (app_cg / "cgroup.procs").string();
-  if (!write_cgroup_value(procs_file, std::to_string(pid)))
+  std::vector<pid_t> migrated;
+  if (!write_cgroup_value(procs_file, std::to_string(pid))) {
+    if (created_dir) rmdir(app_cg.c_str());
     return false;
+  }
+  migrated.push_back(pid);
   // Also migrate helper processes in the same process group (e.g. WebView helpers).
   if (getpgid(pid) == pid) {
     for (auto &ent : fs::directory_iterator("/proc", ec)) {
@@ -1128,13 +1330,21 @@ static bool try_cgroup_freeze_entry(Entry &e, const std::string &instance_key) {
       if (member <= 1 || member == pid || member == getpid())
         continue;
       if (getpgid(member) == pid) {
-        write_cgroup_value(procs_file, std::to_string(member));
+        if (write_cgroup_value(procs_file, std::to_string(member))) {
+          migrated.push_back(member);
+        }
       }
     }
   }
   std::string freeze_file = (app_cg / "cgroup.freeze").string();
-  if (!write_cgroup_value(freeze_file, "1"))
+  if (!write_cgroup_value(freeze_file, "1")) {
+    std::string parent_procs = (parent / "cgroup.procs").string();
+    for (pid_t m : migrated) {
+      write_cgroup_value(parent_procs, std::to_string(m));
+    }
+    if (created_dir) rmdir(app_cg.c_str());
     return false;
+  }
   e.cgroup_freeze_file = freeze_file;
   e.record["cgroup_freeze_file"] = freeze_file;
   return true;
@@ -1160,13 +1370,177 @@ static void thaw_entry(Entry &e) {
     cg_file = e.record.at("cgroup_freeze_file").get<std::string>();
   }
   if (!cg_file.empty()) {
-    write_cgroup_value(cg_file, "0");
-    e.cgroup_freeze_file.clear();
-    e.record.erase("cgroup_freeze_file");
+    bool thawed = write_cgroup_value(cg_file, "0");
+    std::error_code ec;
+    if (thawed || !fs::exists(cg_file, ec)) {
+      e.cgroup_freeze_file.clear();
+      e.record.erase("cgroup_freeze_file");
+      fs::path cg_dir = fs::path(cg_file).parent_path();
+      if (!alive(e.record) &&
+          cg_dir.filename().string().rfind("saildroid-inst-", 0) == 0) {
+        rmdir(cg_dir.c_str());
+      }
+    }
   }
   signal_owned(e.record, SIGCONT);
   e.frozen = false;
   e.record["frozen"] = false;
+}
+
+static std::string format_power_event(const char *kind) {
+  return std::string("event ") + kind + ":" + std::to_string(host_power_seq) +
+         ":" + (host_display_interactive ? "1" : "0") + ":" +
+         (host_tklock_locked ? "1" : "0");
+}
+
+static void dispatch_family_resume_event(const std::string &package, bool force) {
+  if (is_unfreezable_package(package))
+    return;
+  gint64 now = g_get_monotonic_time();
+  if (!force) {
+    auto it = last_resume_event_us.find(package);
+    if (it != last_resume_event_us.end() && (now - it->second) < 500000)
+      return;
+  }
+  std::vector<Json> targets;
+  for (const auto &[k, e] : entries) {
+    if (e.cleaned || e.record.value("package", "") != package || !alive(e.record))
+      continue;
+    if (e.record.value("role", "") == "broker" ||
+        e.record.value("close_requested", false) ||
+        e.record.value("state", "") != "art-running")
+      continue;
+    targets.push_back(e.record);
+  }
+  if (targets.empty())
+    return;
+  last_resume_event_us[package] = now;
+  std::string verb = format_power_event("host_resume");
+  for (auto &rec : targets) {
+    dispatch_control_async(std::move(rec), verb, nullptr);
+  }
+}
+
+static bool parse_mce_display_interactive(const char *state, bool &out) {
+  if (!state)
+    return false;
+  if (!strcmp(state, "on") || !strcmp(state, "dim") || !strcmp(state, "power up")) {
+    out = true;
+    return true;
+  }
+  if (!strcmp(state, "off") || !strcmp(state, "lpm_on") ||
+      !strcmp(state, "lpm_off") || !strcmp(state, "power down")) {
+    out = false;
+    return true;
+  }
+  return false;
+}
+
+static bool parse_mce_tklock_locked(const char *mode, bool &out) {
+  if (!mode)
+    return false;
+  if (!strcmp(mode, "unlocked")) {
+    out = false;
+    return true;
+  }
+  if (!strcmp(mode, "locked") || !strncmp(mode, "locked-", 7)) {
+    out = true;
+    return true;
+  }
+  return false;
+}
+
+static void update_host_power_state(bool interactive, bool locked) {
+  if (interactive == host_display_interactive && locked == host_tklock_locked)
+    return;
+  host_display_interactive = interactive;
+  host_tklock_locked = locked;
+  ++host_power_seq;
+  std::cerr << "SDHOST_MANAGER=power_state|interactive="
+            << (interactive ? 1 : 0) << "|locked=" << (locked ? 1 : 0)
+            << "|seq=" << host_power_seq << '\n';
+  std::string verb = format_power_event("host_power");
+  for (const auto &[k, e] : entries) {
+    // Never wake frozen background families on display/lock transitions; they
+    // receive the current state via host_resume when brought to foreground.
+    if (e.cleaned || e.frozen || !alive(e.record))
+      continue;
+    if (e.record.value("role", "") == "broker" ||
+        e.record.value("close_requested", false) ||
+        e.record.value("state", "") != "art-running")
+      continue;
+    dispatch_control_async(e.record, verb, nullptr);
+  }
+}
+
+static void on_mce_signal(GDBusConnection *, const gchar *, const gchar *,
+                          const gchar *, const gchar *signal_name,
+                          GVariant *parameters, gpointer) {
+  if (!signal_name || !parameters ||
+      !g_variant_is_of_type(parameters, G_VARIANT_TYPE("(s)")))
+    return;
+  const char *value = nullptr;
+  g_variant_get(parameters, "(&s)", &value);
+  if (!strcmp(signal_name, "display_status_ind")) {
+    bool interactive = host_display_interactive;
+    if (parse_mce_display_interactive(value, interactive))
+      update_host_power_state(interactive, host_tklock_locked);
+  } else if (!strcmp(signal_name, "tklock_mode_ind")) {
+    bool locked = host_tklock_locked;
+    if (parse_mce_tklock_locked(value, locked))
+      update_host_power_state(host_display_interactive, locked);
+  }
+}
+
+static void init_mce_power_monitor() {
+  GError *err = nullptr;
+  system_bus_conn = g_bus_get_sync(G_BUS_TYPE_SYSTEM, nullptr, &err);
+  if (!system_bus_conn) {
+    g_clear_error(&err);
+    return;
+  }
+  g_dbus_connection_signal_subscribe(
+      system_bus_conn, "com.nokia.mce", "com.nokia.mce.signal",
+      "display_status_ind", "/com/nokia/mce/signal", nullptr,
+      G_DBUS_SIGNAL_FLAGS_NONE, on_mce_signal, nullptr, nullptr);
+  g_dbus_connection_signal_subscribe(
+      system_bus_conn, "com.nokia.mce", "com.nokia.mce.signal",
+      "tklock_mode_ind", "/com/nokia/mce/signal", nullptr,
+      G_DBUS_SIGNAL_FLAGS_NONE, on_mce_signal, nullptr, nullptr);
+  GVariant *owner = g_dbus_connection_call_sync(
+      system_bus_conn, "org.freedesktop.DBus", "/org/freedesktop/DBus",
+      "org.freedesktop.DBus", "GetNameOwner",
+      g_variant_new("(s)", "com.nokia.mce"), G_VARIANT_TYPE("(s)"),
+      G_DBUS_CALL_FLAGS_NONE, 500, nullptr, &err);
+  if (!owner) {
+    g_clear_error(&err);
+    return;
+  }
+  g_variant_unref(owner);
+  GVariant *disp = g_dbus_connection_call_sync(
+      system_bus_conn, "com.nokia.mce", "/com/nokia/mce/request",
+      "com.nokia.mce.request", "get_display_status", nullptr,
+      G_VARIANT_TYPE("(s)"), G_DBUS_CALL_FLAGS_NONE, 500, nullptr, &err);
+  if (disp) {
+    const char *v = nullptr;
+    g_variant_get(disp, "(&s)", &v);
+    parse_mce_display_interactive(v, host_display_interactive);
+    g_variant_unref(disp);
+  } else {
+    g_clear_error(&err);
+  }
+  GVariant *lock = g_dbus_connection_call_sync(
+      system_bus_conn, "com.nokia.mce", "/com/nokia/mce/request",
+      "com.nokia.mce.request", "get_tklock_mode", nullptr,
+      G_VARIANT_TYPE("(s)"), G_DBUS_CALL_FLAGS_NONE, 500, nullptr, &err);
+  if (lock) {
+    const char *v = nullptr;
+    g_variant_get(lock, "(&s)", &v);
+    parse_mce_tklock_locked(v, host_tklock_locked);
+    g_variant_unref(lock);
+  } else {
+    g_clear_error(&err);
+  }
 }
 
 static void thaw_family(const std::string &package, const char *reason,
@@ -1176,11 +1550,32 @@ static void thaw_family(const std::string &package, const char *reason,
   bool had_timer = freeze_timers.count(package) > 0;
   cancel_freeze_timer(package);
   gint64 now = g_get_monotonic_time();
+  bool is_wl_wake = !strcmp(reason, "wayland-event");
   gint64 cooldown = thaw_cooldown_us();
+  if (is_wl_wake) {
+    int max_streak = 0;
+    for (auto &[key, e] : entries) {
+      if (e.cleaned || e.record.value("package", "") != package)
+        continue;
+      if (e.frozen) {
+        if (e.last_frozen_us > 0 && (now - e.last_frozen_us) < 10LL * 1000 * 1000)
+          e.wayland_wake_streak = std::min(e.wayland_wake_streak + 1, 4);
+        else
+          e.wayland_wake_streak = 0;
+        if (e.wayland_wake_streak > max_streak)
+          max_streak = e.wayland_wake_streak;
+      }
+    }
+    if (max_streak > 0) {
+      cooldown = std::min<gint64>(30LL * 1000 * 1000, cooldown << max_streak);
+    }
+  }
   bool any_thawed = false;
   for (auto &[key, e] : entries) {
     if (e.cleaned || e.record.value("package", "") != package)
       continue;
+    if (foreground_transition)
+      e.wayland_wake_streak = 0;
     if (e.wayland_watch) {
       g_source_remove(e.wayland_watch);
       e.wayland_watch = 0;
@@ -1210,6 +1605,7 @@ static void thaw_family(const std::string &package, const char *reason,
   }
   if (foreground_transition) {
     apply_family_tier(package, TIER_FOREGROUND_UI);
+    dispatch_family_resume_event(package, any_thawed);
   }
   if (any_thawed || had_timer || !strcmp(reason, "wayland-event")) {
     evaluate_freeze(package);
@@ -1315,6 +1711,7 @@ static void evaluate_freeze(const std::string &package) {
     if (e.cleaned || !alive(e.record))
       continue;
     freeze_entry(e, key);
+    e.last_frozen_us = now;
     if (e.wayland_fd >= 0 && !e.wayland_watch) {
       e.wayland_watch = g_unix_fd_add_full(
           G_PRIORITY_DEFAULT, e.wayland_fd,
@@ -1335,7 +1732,7 @@ static void evaluate_freeze(const std::string &package) {
 static bool arm_app_tombstone_marker(const std::string &package) {
   if (!valid_package(package))
     return false;
-  fs::path cache_dir = fs::path("/home/art/apps") / package / "data/cache";
+  fs::path cache_dir = apps_dir() / package / "data/cache";
   std::error_code ec;
   if (!fs::exists(cache_dir, ec)) {
     fs::create_directories(cache_dir, ec);
@@ -1383,13 +1780,26 @@ static int reclaim_background_memory(gint64 explicit_target_mb, bool allow_tombs
   }
   for (const auto &svc_key : idle_services) {
     auto it = entries.find(svc_key);
-    if (it == entries.end() || it->second.cleaned)
+    if (it == entries.end() || it->second.cleaned || it->second.reclaim_in_flight)
       continue;
-    thaw_entry(it->second);
     it->second.record["close_requested"] = true;
-    try {
-      control(it->second.record, "close");
-    } catch (...) {
+    it->second.reclaim_in_flight = true;
+    thaw_entry(it->second);
+    Json rec_copy = it->second.record;
+    std::string lid = rec_copy.value("launch_id", "");
+    retiring.push_back({rec_copy, g_get_monotonic_time() + 3000000});
+    ensure_retiring_timer();
+    if (!dispatch_control_async(rec_copy, "close", [svc_key, lid, rec_copy](bool ok) {
+          auto eit = entries.find(svc_key);
+          if (eit != entries.end() && !eit->second.cleaned &&
+              eit->second.record.value("launch_id", "") == lid) {
+            eit->second.reclaim_in_flight = false;
+            if (!ok) signal_owned(eit->second.record, SIGTERM);
+          } else if (!ok) {
+            signal_owned(rec_copy, SIGTERM);
+          }
+        })) {
+      it->second.reclaim_in_flight = false;
       signal_owned(it->second.record, SIGTERM);
     }
     ++actions;
@@ -1422,22 +1832,39 @@ static int reclaim_background_memory(gint64 explicit_target_mb, bool allow_tombs
     if (cand.trimmed)
       continue;
     auto it = entries.find(cand.key);
-    if (it == entries.end() || it->second.cleaned)
+    if (it == entries.end() || it->second.cleaned || it->second.reclaim_in_flight)
       continue;
+    it->second.reclaim_in_flight = true;
     thaw_family(cand.package, "lowmem-tier-a-trim", false);
-    try {
-      control(it->second.record, "trim 80");
-    } catch (...) {
+    Json rec_copy = it->second.record;
+    std::string key = cand.key;
+    std::string pkg = cand.package;
+    std::string lid = rec_copy.value("launch_id", "");
+    gint64 swap_free_mb = mem_t.swap_free_mb;
+    bool dispatched = dispatch_control_async(
+        std::move(rec_copy), "trim 80",
+        [key, pkg, lid, avail_mb, eff_avail_mb, swap_free_mb, trim_floor_mb](bool ok) {
+          auto eit = entries.find(key);
+          if (eit == entries.end() || eit->second.cleaned ||
+              eit->second.record.value("launch_id", "") != lid)
+            return;
+          eit->second.reclaim_in_flight = false;
+          if (ok) {
+            eit->second.deep_trimmed = true;
+            eit->second.record["memory_trimmed"] = true;
+            publish(key, false);
+            std::cerr << "SDHOST_MANAGER=lowmem_trimmed|package=" << pkg
+                      << "|avail_mb=" << avail_mb
+                      << "|eff_avail_mb=" << eff_avail_mb
+                      << "|swap_free_mb=" << swap_free_mb
+                      << "|trim_floor_mb=" << trim_floor_mb << '\n';
+          }
+        });
+    if (dispatched) {
+      ++actions;
+    } else {
+      it->second.reclaim_in_flight = false;
     }
-    it->second.deep_trimmed = true;
-    it->second.record["memory_trimmed"] = true;
-    publish(cand.key, false);
-    std::cerr << "SDHOST_MANAGER=lowmem_trimmed|package=" << cand.package
-              << "|avail_mb=" << avail_mb
-              << "|eff_avail_mb=" << eff_avail_mb
-              << "|swap_free_mb=" << mem_t.swap_free_mb
-              << "|trim_floor_mb=" << trim_floor_mb << '\n';
-    ++actions;
     if (explicit_target_mb <= 0)
       break; // Pace background trims one family per tick unless explicitly requested.
   }
@@ -1447,20 +1874,43 @@ static int reclaim_background_memory(gint64 explicit_target_mb, bool allow_tombs
   mem_t = sd_compute_host_memory_thresholds(sd_read_meminfo());
   avail_mb = mem_t.ram_avail_mb;
   eff_avail_mb = mem_t.effective_avail_mb;
+  bool critical_ram = avail_mb < mem_t.critical_ram_floor_mb;
   if (allow_tombstone && actions == 0 &&
-      (eff_avail_mb < tombstone_floor_mb || avail_mb < mem_t.critical_ram_floor_mb) &&
+      (eff_avail_mb < tombstone_floor_mb || critical_ram) &&
       candidates.size() >= 1) {
-    const auto &oldest = candidates.front();
-    auto it = entries.find(oldest.key);
-    if (it != entries.end() && !it->second.cleaned && it->second.deep_trimmed) {
+    for (const auto &oldest : candidates) {
+      auto it = entries.find(oldest.key);
+      if (it == entries.end() || it->second.cleaned || !it->second.deep_trimmed ||
+          it->second.reclaim_in_flight)
+        continue;
       bool armed = arm_app_tombstone_marker(oldest.package);
+      if (!armed && !critical_ram)
+        continue;
       it->second.tombstoned = armed;
       it->second.record["tombstoned"] = armed;
       it->second.record["close_requested"] = true;
+      it->second.reclaim_in_flight = true;
       thaw_family(oldest.package, "lowmem-tier-b-tombstone", false);
-      try {
-        control(it->second.record, "close");
-      } catch (...) {
+      Json rec_copy = it->second.record;
+      std::string key = oldest.key;
+      std::string lid = rec_copy.value("launch_id", "");
+      retiring.push_back({rec_copy, g_get_monotonic_time() + 3000000});
+      ensure_retiring_timer();
+      if (!dispatch_control_async(rec_copy, "close", [key, lid, rec_copy](bool ok) {
+            auto eit = entries.find(key);
+            if (eit != entries.end() && !eit->second.cleaned &&
+                eit->second.record.value("launch_id", "") == lid) {
+              eit->second.reclaim_in_flight = false;
+              if (!ok) {
+                signal_owned(eit->second.record, SIGCONT);
+                signal_owned(eit->second.record, SIGTERM);
+              }
+            } else if (!ok) {
+              signal_owned(rec_copy, SIGCONT);
+              signal_owned(rec_copy, SIGTERM);
+            }
+          })) {
+        it->second.reclaim_in_flight = false;
         signal_owned(it->second.record, SIGCONT);
         signal_owned(it->second.record, SIGTERM);
       }
@@ -1471,6 +1921,7 @@ static int reclaim_background_memory(gint64 explicit_target_mb, bool allow_tombs
                 << "|swap_free_mb=" << mem_t.swap_free_mb
                 << "|tombstone_floor_mb=" << tombstone_floor_mb << '\n';
       ++actions;
+      break;
     }
   }
   return actions;
@@ -1479,39 +1930,73 @@ static int reclaim_background_memory(gint64 explicit_target_mb, bool allow_tombs
 static int reclaim_foreground_memory() {
   SdHostMemoryThresholds mem_t = sd_compute_host_memory_thresholds(sd_read_meminfo());
   int level = sd_foreground_trim_level(mem_t);
-  if (level <= 0) {
-    for (auto &[k, e] : entries) {
-      e.last_fg_trim_level = 0;
-    }
-    return 0;
-  }
   gint64 now = g_get_monotonic_time();
-  gint64 cooldown_us = (level >= 15)
-                           ? env_ms("SAILDROID_FG_TRIM_CRITICAL_COOLDOWN_MS", 8000) * 1000
-                           : env_ms("SAILDROID_FG_TRIM_LOW_COOLDOWN_MS", 15000) * 1000;
+  SdFgTrimConfig cfg{};
+  cfg.critical_cooldown_us =
+      env_ms("SAILDROID_FG_TRIM_CRITICAL_COOLDOWN_MS", 30000) * 1000;
+  cfg.low_cooldown_us =
+      env_ms("SAILDROID_FG_TRIM_LOW_COOLDOWN_MS", 60000) * 1000;
+  cfg.escalate_cooldown_us =
+      env_ms("SAILDROID_FG_TRIM_ESCALATE_COOLDOWN_MS", 5000) * 1000;
   int actions = 0;
   for (auto &[k, e] : entries) {
-    std::string pkg = e.record.value("package", "");
-    if (e.cleaned || e.frozen || is_unfreezable_package(pkg))
+    bool reset_streak = false;
+    if (level <= 0) {
+      sd_should_dispatch_fg_trim(e.fg_trim, mem_t, level, now, cfg, &reset_streak);
       continue;
-    if (e.record.value("role", "") != "activity" || !alive(e.record))
+    }
+    std::string pkg = e.record.value("package", "");
+    if (e.cleaned || e.frozen || e.fg_trim_in_flight || is_unfreezable_package(pkg))
+      continue;
+    std::string role = e.record.value("role", "");
+    bool is_fg_target = false;
+    if (role == "activity") {
+      is_fg_target = !is_entry_backgrounded(e);
+    } else if (role == "service" && !e.record.value("activity_component", "").empty()) {
+      auto owner_it = entries.find(pkg);
+      bool owner_fg = owner_it != entries.end() && !owner_it->second.cleaned &&
+                      !owner_it->second.frozen && !is_entry_backgrounded(owner_it->second);
+      is_fg_target = owner_fg && !is_entry_backgrounded(e);
+    }
+    if (!is_fg_target || !alive(e.record))
       continue;
     if (e.record.value("state", "") != "art-running")
       continue;
-    bool escalating = (level > e.last_fg_trim_level);
-    if (!escalating && e.last_fg_trim_us > 0 && (now - e.last_fg_trim_us) < cooldown_us)
+    if (!e.record.contains("socket") || !e.record.at("socket").is_string() ||
+        e.record.at("socket").get<std::string>().empty())
       continue;
-    try {
-      control(e.record, "trim " + std::to_string(level));
-      e.last_fg_trim_us = now;
-      e.last_fg_trim_level = level;
-      std::cerr << "SDHOST_MANAGER=lowmem_fg_trimmed|package=" << pkg
-                << "|level=" << level
-                << "|avail_mb=" << mem_t.ram_avail_mb
-                << "|eff_avail_mb=" << mem_t.effective_avail_mb
-                << "|swap_free_mb=" << mem_t.swap_free_mb << '\n';
+    if (!sd_should_dispatch_fg_trim(e.fg_trim, mem_t, level, now, cfg, &reset_streak))
+      continue;
+    e.fg_trim_in_flight = true;
+    Json rec_copy = e.record;
+    std::string key = k;
+    std::string lid = rec_copy.value("launch_id", "");
+    gint64 ram_avail_mb = mem_t.ram_avail_mb;
+    gint64 eff_avail_mb = mem_t.effective_avail_mb;
+    gint64 swap_free_mb = mem_t.swap_free_mb;
+    if (dispatch_control_async(
+            std::move(rec_copy), "trim " + std::to_string(level),
+            [key, pkg, lid, level, ram_avail_mb, eff_avail_mb, swap_free_mb, now,
+             reset_streak](bool ok) {
+              auto eit = entries.find(key);
+              if (eit == entries.end() || eit->second.cleaned ||
+                  eit->second.record.value("launch_id", "") != lid)
+                return;
+              eit->second.fg_trim_in_flight = false;
+              sd_record_fg_trim(eit->second.fg_trim, level, ram_avail_mb, now,
+                                ok ? reset_streak : false);
+              if (ok) {
+                std::cerr << "SDHOST_MANAGER=lowmem_fg_trimmed|package=" << pkg
+                          << "|level=" << level
+                          << "|streak=" << eit->second.fg_trim.streak
+                          << "|avail_mb=" << ram_avail_mb
+                          << "|eff_avail_mb=" << eff_avail_mb
+                          << "|swap_free_mb=" << swap_free_mb << '\n';
+              }
+            })) {
       ++actions;
-    } catch (...) {
+    } else {
+      e.fg_trim_in_flight = false;
     }
   }
   return actions;
@@ -1519,6 +2004,7 @@ static int reclaim_foreground_memory() {
 
 static gboolean memory_pressure_monitor(gpointer) {
   try {
+    prune_retired_entries(g_get_monotonic_time());
     bool any_frozen_app = false;
     for (const auto &[k, e] : entries) {
       if (!e.cleaned && e.frozen && e.record.value("role", "") == "activity") {
@@ -1591,11 +2077,12 @@ static bool valid_notif_icon_path(const std::string &path, const std::string &ow
       path_has_dir_prefix(canon, "/usr/share/icons")) {
     return true;
   }
+  const std::string apps_root = apps_dir().string();
   if (!owner_pkg.empty()) {
-    std::string pkg_prefix = "/home/art/apps/" + owner_pkg;
+    std::string pkg_prefix = (apps_dir() / owner_pkg).string();
     if (path_has_dir_prefix(canon, pkg_prefix))
       return true;
-  } else if (path_has_dir_prefix(canon, "/home/art/apps")) {
+  } else if (path_has_dir_prefix(canon, apps_root)) {
     return true;
   }
   return false;
@@ -1621,23 +2108,32 @@ static bool send_host_event_now(const std::string &package,
   if (payload.empty() || payload.size() > 14000 ||
       payload.find('\n') != std::string::npos)
     return false;
+  const bool activity_only = is_activity_only_host_event(payload);
   auto act_it = entries.find(package);
   if (act_it != entries.end() && !act_it->second.cleaned &&
-      alive(act_it->second.record)) {
+      alive(act_it->second.record) &&
+      act_it->second.record.value("role", "") == "activity" &&
+      !act_it->second.record.value("close_requested", false) &&
+      (!activity_only || act_it->second.record.value("state", "") == "art-running")) {
     try {
       thaw_family(package, "host-event", false);
-      control(act_it->second.record, "event " + payload);
-      return true;
+      std::string reply = control(act_it->second.record, "event " + payload);
+      if (reply.rfind("delivered", 0) == 0)
+        return true;
     } catch (...) {
     }
   }
+  if (activity_only)
+    return false;
   for (auto &[k, e] : entries) {
-    if (e.cleaned || e.record.value("package", "") != package || !alive(e.record))
+    if (e.cleaned || e.record.value("package", "") != package || !alive(e.record) ||
+        e.record.value("close_requested", false))
       continue;
     try {
       thaw_family(package, "host-event-svc", false);
-      control(e.record, "event " + payload);
-      return true;
+      std::string reply = control(e.record, "event " + payload);
+      if (reply.rfind("delivered", 0) == 0)
+        return true;
     } catch (...) {
     }
   }
@@ -1655,9 +2151,23 @@ static void queue_or_send_host_event(const std::string &package,
   q.push_back(payload);
   if (launch_if_absent && valid_package(package) &&
       package.rfind("org.saildroid.", 0) != 0) {
-    std::vector<std::string> req = {"--package", package};
-    if (!try_zygote_launch(req))
-      launch(std::move(req));
+    auto act_it = entries.find(package);
+    if (act_it != entries.end() && act_it->second.tombstoned) {
+      act_it->second.tombstoned = false;
+      act_it->second.record["tombstoned"] = false;
+      // Preserve .saildroid-tombstone-armed when cold-relaunching so the app restores its stack;
+      // only drop it if the previous instance is still alive and didn't exit yet.
+      if (!act_it->second.cleaned && alive(act_it->second.record))
+        clear_app_tombstone_armed_if_live(package);
+    }
+    bool has_live_activity = act_it != entries.end() && !act_it->second.cleaned &&
+                             alive(act_it->second.record) &&
+                             act_it->second.record.value("role", "") == "activity";
+    if (!has_live_activity) {
+      std::vector<std::string> req = {"--package", package};
+      if (!try_zygote_launch(req))
+        launch(std::move(req));
+    }
   }
 }
 
@@ -1667,8 +2177,18 @@ static void flush_pending_host_events(const std::string &package) {
     return;
   auto queued = std::move(it->second);
   pending_host_events.erase(it);
+  std::vector<std::string> remaining;
   for (const auto &ev : queued) {
-    send_host_event_now(package, ev);
+    if (!send_host_event_now(package, ev))
+      remaining.push_back(ev);
+  }
+  if (!remaining.empty()) {
+    auto &q = pending_host_events[package];
+    for (const auto &ev : q) {
+      if (remaining.size() >= 16) break;
+      remaining.push_back(ev);
+    }
+    q = std::move(remaining);
   }
 }
 
@@ -1728,7 +2248,7 @@ static uint32_t post_host_notification(
   std::string safe_body = sanitize_notif_text(body, 1024);
   std::string safe_icon = valid_notif_icon_path(icon_path) ? icon_path : "";
   if (safe_icon.empty()) {
-    fs::path app_icon = fs::path("/home/art/apps") / package / "icon.png";
+    fs::path app_icon = apps_dir() / package / "icon.png";
     if (fs::is_regular_file(app_icon))
       safe_icon = app_icon.string();
   }
@@ -2003,7 +2523,9 @@ static std::string start_cross_app_intent(const std::string &caller_pkg,
   thaw_family(target_pkg, "cross-intent", true);
   auto app_it = entries.find(target_pkg);
   if (app_it != entries.end() && !app_it->second.cleaned &&
-      alive(app_it->second.record)) {
+      alive(app_it->second.record) &&
+      app_it->second.record.value("role", "") == "activity" &&
+      !app_it->second.record.value("close_requested", false)) {
     latest_activation = target_pkg;
     app_it->second.record["activation_serial"] = ++activation_serial;
     publish(target_pkg, false);
@@ -2031,26 +2553,50 @@ static void open_installer_on_host(const std::string &apk_path,
   }
   std::error_code ec;
   fs::path canonical = fs::canonical(apk_path, ec);
-  if (ec || !fs::is_regular_file(canonical, ec))
-    throw std::runtime_error("APK file is not a regular file");
+  bool is_reg = !ec && fs::is_regular_file(canonical, ec);
+  bool is_dir = !ec && fs::is_directory(canonical, ec);
+  if (ec || (!is_reg && !is_dir))
+    throw std::runtime_error("APK source is not a regular file or split directory");
   std::string canon_str = canonical.string();
-  const std::string apps_prefix = "/home/art/apps/";
+  const std::string apps_prefix = apps_dir().string() + "/";
   if (!privileged && canon_str.rfind(apps_prefix, 0) == 0) {
     std::string own_prefix = apps_prefix + caller_pkg + "/";
     if (caller_pkg.empty() || canon_str.rfind(own_prefix, 0) != 0)
       throw std::runtime_error("APK path belongs to another application");
   }
-  uintmax_t sz = fs::file_size(canonical, ec);
-  if (ec || sz < 64 || sz > (2ULL << 30))
-    throw std::runtime_error("Invalid APK file size");
-  unsigned char magic[4] = {};
-  {
-    std::ifstream in(canonical, std::ios::binary);
-    if (!in || !in.read(reinterpret_cast<char *>(magic), 4))
-      throw std::runtime_error("Cannot read APK header");
+  auto check_zip_file = [](const fs::path &p, uintmax_t *size_out) {
+    std::error_code fec;
+    if (fs::is_symlink(p, fec) || !fs::is_regular_file(p, fec)) return false;
+    uintmax_t fsz = fs::file_size(p, fec);
+    if (fec || fsz < 64 || fsz > (2ULL << 30)) return false;
+    unsigned char magic[4] = {};
+    std::ifstream in(p, std::ios::binary);
+    if (!in || !in.read(reinterpret_cast<char *>(magic), 4)) return false;
+    if (!(magic[0] == 0x50 && magic[1] == 0x4b && magic[2] == 0x03 && magic[3] == 0x04))
+      return false;
+    if (size_out) *size_out = fsz;
+    return true;
+  };
+  if (is_reg) {
+    uintmax_t sz = 0;
+    if (!check_zip_file(canonical, &sz))
+      throw std::runtime_error("File is not a valid APK archive");
+  } else {
+    uintmax_t total_sz = 0;
+    size_t valid_count = 0;
+    for (const auto &entry : fs::directory_iterator(canonical, ec)) {
+      if (ec) break;
+      uintmax_t fsz = 0;
+      if (check_zip_file(entry.path(), &fsz)) {
+        total_sz += fsz;
+        valid_count++;
+        if (total_sz > (2ULL << 30))
+          throw std::runtime_error("Split APK directory exceeds size limit");
+      }
+    }
+    if (valid_count == 0)
+      throw std::runtime_error("Split APK directory contains no valid APK files");
   }
-  if (!(magic[0] == 0x50 && magic[1] == 0x4b && magic[2] == 0x03 && magic[3] == 0x04))
-    throw std::runtime_error("File is not a valid APK archive");
   thaw_family("org.saildroid.manager", "open-installer", true);
   auto mgr_it = entries.find("org.saildroid.manager");
   if (mgr_it != entries.end() && !mgr_it->second.cleaned &&
@@ -2507,7 +3053,9 @@ static bool deliver_cross_app_result(const std::string &token, int32_t result_co
   thaw_family(caller_pkg, "cross-result", true);
   auto app_it = entries.find(caller_pkg);
   if (app_it != entries.end() && !app_it->second.cleaned &&
-      alive(app_it->second.record)) {
+      alive(app_it->second.record) &&
+      app_it->second.record.value("role", "") == "activity" &&
+      !app_it->second.record.value("close_requested", false)) {
     latest_activation = caller_pkg;
     app_it->second.record["activation_serial"] = ++activation_serial;
     publish(caller_pkg, false);
@@ -2538,7 +3086,7 @@ static bool allowed_share_path(const std::string &raw_path, const std::string &c
       "/home/art/data/shared",
   };
   if (!caller_pkg.empty()) {
-    allowed_roots.push_back("/home/art/apps/" + caller_pkg + "/data");
+    allowed_roots.push_back((apps_dir() / caller_pkg / "data").string());
   }
   if (const char *home = getenv("HOME"); home && home[0] == '/') {
     std::string hs(home);
@@ -2834,7 +3382,7 @@ static void dispatch(GDBusConnection *, const gchar *sender, const gchar *,
       int lease = acquire_lease(key);
       if (r.contains("app_record_sha256")) {
         try {
-          if (sha(read_text(fs::path("/home/art/apps") / package /
+          if (sha(read_text(apps_dir() / package /
                             "record.json")) !=
               r.at("app_record_sha256").get<std::string>())
             throw std::runtime_error(
@@ -2882,6 +3430,10 @@ static void dispatch(GDBusConnection *, const gchar *sender, const gchar *,
       if (existing_it != entries.end() && existing_it->second.tombstoned) {
         existing_it->second.tombstoned = false;
         existing_it->second.record["tombstoned"] = false;
+        // Keep .saildroid-tombstone-armed on disk for cold relaunch restoration;
+        // only remove it if the process is still alive (stale marker).
+        if (!existing_it->second.cleaned && alive(existing_it->second.record))
+          clear_app_tombstone_armed_if_live(a);
       }
       thaw_family(a, "open-app", true);
       std::vector<std::string> req = {"--package", a};
@@ -3069,17 +3621,6 @@ static void dispatch(GDBusConnection *, const gchar *sender, const gchar *,
       if (m == "ActivateApplication") {
         thaw_family(host.record.value("package", ""), "activate-app", true);
         auto selected=it;
-        uint64_t serial=host.record.value("activation_serial",uint64_t(0));
-        for(auto child=entries.begin();child!=entries.end();++child){
-          const auto &r=child->second.record;
-          if(r.value("role","")=="service" &&
-             r.value("package","")==host.record.value("package","") &&
-             r.value("owner_launch_id","")==host.record.value("launch_id","") &&
-             r.value("window_mapped",false) && !r.value("task_background",false) && !r.value("close_requested",false) &&
-             alive(r) && r.value("activation_serial",uint64_t(0))>serial){
-            selected=child;serial=r.value("activation_serial",uint64_t(0));
-          }
-        }
         latest_activation=selected->first;
         selected->second.record["activation_serial"]=++activation_serial;
         publish(selected->first, false);control(selected->second.record,"activate");
@@ -3093,9 +3634,9 @@ static void dispatch(GDBusConnection *, const gchar *sender, const gchar *,
         if (!is_privileged_host_caller(caller_pkg) &&
             host.record.value("package", "") != caller_pkg)
           throw std::runtime_error("Cannot close another application");
-        thaw_family(host.record.value("package", ""), "close", false);
         host.record["close_requested"] = true;
         host.record["state"] = "closing";
+        thaw_family(host.record.value("package", ""), "close", false);
         publish(a, true);
         try {
           control(host.record, "close");
@@ -3178,6 +3719,7 @@ static void dispatch(GDBusConnection *, const gchar *sender, const gchar *,
             host.gpu_busy = number != 0;
             host.record["gpu_busy"] = host.gpu_busy;
           } else if (event == "mapped") {
+            if (!host.record.value("embedded_window", false)) {
             bool newly_mapped = !host.record.value("window_mapped", false);
             host.record["window_mapped"] = true;
             auto selected = entries.find(latest_activation);
@@ -3200,12 +3742,23 @@ static void dispatch(GDBusConnection *, const gchar *sender, const gchar *,
                 control(entries[latest_activation].record, "activate");
               } catch (...) {
               }
+            }
+          } else if (event == "embedded") {
+            host.record["embedded_window"] = number != 0;
+            if (number != 0)
+              host.record["window_mapped"] = false;
+          } else if (event == "unmapped") {
+            host.record["window_mapped"] = false;
+            host.record["focused"] = false;
+            host.record["visibility"] = 0;
+            host.record["task_background"] = true;
           } else
             throw std::runtime_error("Invalid window event");
           bool now_bg = is_entry_backgrounded(host);
           if (now_bg && !was_bg) {
             host.background_since_us = g_get_monotonic_time();
-            if (all_family_windows_backgrounded(pkg))
+            if (all_family_windows_backgrounded(pkg) &&
+                !(host.permission_prompt_until_us > g_get_monotonic_time()))
               apply_family_tier(pkg, TIER_BACKGROUND);
           } else if (!now_bg && was_bg) {
             host.background_since_us = 0;
@@ -3358,13 +3911,18 @@ int sd_manager_main(const fs::path &root) {
             true);
   // Re-adopt only matching host identities from this component after a manager
   // restart (read exclusively from manager-owned sessions/ directory).
-  for (auto &p : fs::directory_iterator(sessions_dir()))
-    if (p.path().extension() == ".json")
+  std::set<std::string> live_launch_ids;
+  std::set<std::string> live_keys;
+  std::error_code sweep_ec;
+  size_t swept_files = 0;
+  for (auto &p : fs::directory_iterator(sessions_dir(), sweep_ec))
+    if (p.path().extension() == ".json") {
+      auto key = p.path().stem().string();
+      bool adopted = false;
       try {
         auto r = read_json(p.path());
         if (r.value("schema", 0) == 3 &&
             r.value("component", "") == component && alive(r)) {
-          auto key = p.path().stem().string();
           Entry entry;
           entry.record = r;
           entry.lease = acquire_lease(key);
@@ -3372,17 +3930,73 @@ int sd_manager_main(const fs::path &root) {
           if (r.contains("cgroup_freeze_file") && r.at("cgroup_freeze_file").is_string()) {
             entry.cgroup_freeze_file = r.at("cgroup_freeze_file").get<std::string>();
           }
+          if (entry.frozen) {
+            // wayland_fd is lost across restart; thaw so the app cannot stay stuck frozen.
+            thaw_entry(entry);
+          }
           uint64_t serial = r.value("activation_serial", uint64_t(0));
           if (serial > activation_serial) {
             activation_serial = serial;
             latest_activation = key;
           }
+          std::string lid = r.value("launch_id", "");
+          if (!lid.empty()) live_launch_ids.insert(lid.substr(0, 20));
+          live_keys.insert(key);
           entries[key] = std::move(entry);
           attach_pidfd(key);
+          adopted = true;
         }
       } catch (...) {
       }
+      if (!adopted) {
+        if (unlink(p.path().c_str()) == 0) ++swept_files;
+        fs::path lock_p = runtime_dir() / (key + ".lock");
+        if (lock_p.filename() != "host-manager.lock" && try_unlink_unlocked_lockfile(lock_p))
+          ++swept_files;
+      }
+    }
+  fs::path apps_rt = runtime_dir() / "apps";
+  for (auto &pkg_dir : fs::directory_iterator(apps_rt, sweep_ec)) {
+    if (!pkg_dir.is_directory(sweep_ec)) continue;
+    for (auto &item : fs::directory_iterator(pkg_dir.path(), sweep_ec)) {
+      std::string fn = item.path().filename().string();
+      std::string prefix;
+      if (fn.rfind("window-", 0) == 0 && fn.size() > 12 && fn.compare(fn.size() - 5, 5, ".sock") == 0)
+        prefix = fn.substr(7, fn.size() - 12);
+      else if (fn.rfind("wl-", 0) == 0 && fn.size() > 8 && fn.compare(fn.size() - 5, 5, ".sock") == 0)
+        prefix = fn.substr(3, fn.size() - 8);
+      else
+        continue;
+      if (live_launch_ids.count(prefix.substr(0, 20))) continue;
+      struct stat st;
+      if (!lstat(item.path().c_str(), &st) && st.st_uid == getuid() && S_ISSOCK(st.st_mode)) {
+        if (unlink(item.path().c_str()) == 0) ++swept_files;
+      }
+    }
+  }
+  for (auto &item : fs::directory_iterator(runtime_dir(), sweep_ec)) {
+    std::string fn = item.path().filename().string();
+    if (fn == "host-manager.lock" || fn.size() <= 5 || fn.compare(fn.size() - 5, 5, ".lock") != 0)
+      continue;
+    std::string k = fn.substr(0, fn.size() - 5);
+    if (live_keys.count(k)) continue;
+    if (try_unlink_unlocked_lockfile(item.path())) ++swept_files;
+  }
+  const auto &sweep_caps = sd_kernel_caps();
+  if (sweep_caps.has_cgroup_v2_freeze && !sweep_caps.cgroup_v2_freeze_path.empty()) {
+    fs::path cg_parent = fs::path(sweep_caps.cgroup_v2_freeze_path).parent_path();
+    for (auto &cg_ent : fs::directory_iterator(cg_parent, sweep_ec)) {
+      if (!cg_ent.is_directory(sweep_ec)) continue;
+      if (cg_ent.path().filename().string().rfind("saildroid-inst-", 0) == 0) {
+        if (rmdir(cg_ent.path().c_str()) == 0) ++swept_files;
+      }
+    }
+  }
+  if (swept_files > 0) {
+    std::cerr << "SDHOST_MANAGER=startup_sweep|removed=" << swept_files << '\n';
+  }
   sd_host_props::init(connection);
+  init_mce_power_monitor();
   if (std::any_of(entries.begin(), entries.end(), [](const auto &item) { return has_focused_app(item.second); }))
     watch_foreground_decoders();
   ensure_orphan_timer();

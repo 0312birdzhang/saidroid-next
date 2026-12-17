@@ -57,6 +57,8 @@ import android.os.Bundle;
 public final class SdRemoteServices {
     public static SdActivityManagerService target;
     public static int calls;
+    public static void appendRunningProcesses(String packageName, String selfProcess, int selfPid,
+            java.util.List<android.app.ActivityManager.RunningAppProcessInfo> out) {}
     public static void broadcast(Intent intent, String type, int result, String data,
             Bundle extras, String[] permissions, int user) throws Exception {
         calls++;

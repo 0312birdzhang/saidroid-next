@@ -100,6 +100,18 @@ public final class WakeLocksProbe {
             second.acquire(); cpu.acquire();
             first.release();
             require(HostApi.owners() == 2 && HostApi.screenPaused, "Second display owner lost its pause");
+            // Multiplexing: overlapping partial wake locks must reuse the single native CPU lease
+            // without triggering spurious immediate renewals on the renewal thread.
+            int startsBefore = HostApi.starts;
+            int renewalsBefore = HostApi.renewals;
+            for (int i = 0; i < 20; i++) {
+                Binder extra = new Binder();
+                service.acquireWakeLock(extra, PowerManager.PARTIAL_WAKE_LOCK, "burst-" + i, "com.tencent.mm", null, null);
+                require(HostApi.owners() == 2, "Overlapping CPU lock created extra native lease");
+                service.releaseWakeLock(extra, 0);
+            }
+            require(HostApi.starts == startsBefore, "Overlapping CPU locks started extra native leases");
+            require(HostApi.renewals == renewalsBefore, "Acquire/release burst triggered premature renewal");
             second.release();
             require(HostApi.owners() == 1 && !HostApi.screenPaused, "Last display release failed");
             int oldRenewals = HostApi.renewals;

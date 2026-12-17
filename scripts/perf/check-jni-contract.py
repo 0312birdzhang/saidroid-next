@@ -43,7 +43,7 @@ PRODUCT_CLASSES = ('SdBridge SdStartup SdClassLoaderNamespaces SdGraphicsEnviron
                    'SdRuntimeDiagnostics SdViewDump SdViewRepair SdRuntimeControl SdKernelServices '
                    'SdBinderRegistry SdSensorService SdServiceEndpoint SdRemoteServices '
                    'SdApkPackage SdAppPermissions SdActivityManagerService '
-                   'SdActivityTaskManager SdActivityHost SdServiceHost SdServiceManagerStub '
+                   'SdActivityTaskManager SdTaskPolicy SdActivityHost SdServiceHost SdServiceManagerStub '
                    'SdServices SdPackageManagerService SdStorageManager SdUsers SdDisplayShim '
                    'SdWindowHost SdCoverSnapshot SdClipboard SdWindowManager SdWindowSession SdDisplayFrames '
                    'SdSurfaceStore SdSurfaceControls SdMaliit SdInputMethods SdConnectivity '

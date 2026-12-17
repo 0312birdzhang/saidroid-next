@@ -282,10 +282,12 @@ public final class SdWindowHost {
     public static int[] mockSubsurfaces = null;
     public static java.util.HashMap<Integer, int[]> mockLayerPixels = new java.util.HashMap<Integer, int[]>();
     public static java.util.HashMap<Integer, int[]> mockLayerDims = new java.util.HashMap<Integer, int[]>();
+    public static java.util.ArrayList<Integer> capturedLayerIds = new java.util.ArrayList<Integer>();
     public static boolean captureEndCalled = false;
     public static boolean hardware() { return hw; }
     static int[] coverSubsurfaces() { return mockSubsurfaces; }
     static int[] captureCoverLayer(int id, int maxW, int maxH, int[] outDims) {
+        capturedLayerIds.add(id);
         int[] px = mockLayerPixels.get(id);
         int[] d = mockLayerDims.get(id);
         if (px == null || d == null) return null;
@@ -482,6 +484,7 @@ public final class CoverSnapshotProbe {
                 new Rect(0, 0, 1080, 2160));
         SdWindowSession.mockClients = new Object[]{new FakeClient(baseRoot), new FakeClient(secureRoot)};
         require(SdCoverSnapshot.capture() == null, "FLAG_SECURE window must suppress Cover snapshot");
+        require(SdCoverSnapshot.wasLastCaptureSecure(), "wasLastCaptureSecure must be true after FLAG_SECURE skip");
 
         // 5. Landscape game SurfaceView (like Golden Spatula 2160x1080) behind DecorView punching CLEAR hole
         //    plus an Android HUD overlay on top of the hole.
@@ -514,6 +517,7 @@ public final class CoverSnapshotProbe {
         SdWindowHost.mockLayerDims.put(2, new int[]{540, 270});
         SdWindowHost.captureEndCalled = false;
         SdCoverSnapshot.Frame gameFrame = SdCoverSnapshot.capture();
+        require(!SdCoverSnapshot.wasLastCaptureSecure(), "wasLastCaptureSecure must reset on non-secure capture");
         require(gameFrame != null && gameFrame.width == 540 && gameFrame.height == 270,
                 "Expected 540x270 landscape game cover");
         require("software-canvas+surfaceview".equals(gameFrame.source), "Unexpected source: " + gameFrame.source);
@@ -552,9 +556,12 @@ public final class CoverSnapshotProbe {
         SdWindowSession.mockClients = new Object[]{videoClient};
         SdWindowSession.mockZ.clear();
         SdWindowSession.mockZ.put(videoClient, 10000);
+        SdWindowHost.capturedLayerIds.clear();
         SdWindowHost.mockSubsurfaces = new int[]{
             4, 0, 0, 1080, 608, 9998, 2, 0, 1,
             5, 700, 1600, 300, 300, 10001, 2, 0, 1,
+            9, 4289, 2031, 1080, 1920, 9998, 3, 0, 1,
+            10, 0, 1800, 1080, 400, 9998, 3, 0, 1,
         };
         int[] vidPx = new int[540 * 304];
         java.util.Arrays.fill(vidPx, 0xFF2266EE);
@@ -579,6 +586,9 @@ public final class CoverSnapshotProbe {
         // PiP proportionally shifted into 1728 height: centerY=round(1750*0.8)=1400 -> top=1250 -> 540x864 y=[625..775]
         require(vidFrame.pixels[700 * 540 + 425] == 0xFFFFFF00,
                 String.format("Expected yellow ZOrderOnTop PiP inside 5:8 Cover, got 0x%08X", vidFrame.pixels[700 * 540 + 425]));
+        require(SdWindowHost.capturedLayerIds.contains(4) && SdWindowHost.capturedLayerIds.contains(5)
+                && !SdWindowHost.capturedLayerIds.contains(9) && !SdWindowHost.capturedLayerIds.contains(10),
+                "Expected offscreen/below-fold subsurfaces (9, 10) to be skipped, captured=" + SdWindowHost.capturedLayerIds);
 
         // 7. TextureView video player with 5:8 proportional relayout + callback suppression + cyan overlay controls on top.
         SdWindowHost.mockSubsurfaces = null;

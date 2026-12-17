@@ -14,20 +14,31 @@ import android.widget.CheckBox;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import java.io.File;
+import java.lang.reflect.Method;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /** The API 28 permission prompt and per-app choices bridged to Sailfish OS Lipstick UI. */
 public final class SdPermissionController {
     public static final String PACKAGE = "org.saildroid.permissioncontroller";
     private static final Map<IBinder, AlertDialog> pending = new HashMap<IBinder, AlertDialog>();
+    private static final Map<IBinder, ArrayDeque<Request>> queuedRequests = new HashMap<IBinder, ArrayDeque<Request>>();
+    private static final AtomicInteger activeSfosPrompts = new AtomicInteger();
     private static volatile int nativeState; // 0 = unloaded, 1 = loaded, -1 = unavailable
+    private static volatile Method setProcessFlagMethod;
+    private static volatile boolean setProcessFlagResolved;
 
     private static native boolean nativeDecision(String packageName, String permission);
     private static native int nativePromptBatch(String packageName, String[] permissions);
+
+    public static boolean isPromptActive() {
+        return activeSfosPrompts.get() > 0;
+    }
 
     private static boolean ensureNativeLoaded() {
         int current = nativeState;
@@ -50,9 +61,23 @@ public final class SdPermissionController {
     }
 
     private static void setProcessFlagSafe(String flag, boolean active) {
+        if ("permission-prompt".equals(flag)) {
+            if (active) {
+                activeSfosPrompts.incrementAndGet();
+            } else {
+                int v = activeSfosPrompts.decrementAndGet();
+                if (v < 0) activeSfosPrompts.set(0);
+            }
+        }
         try {
-            Class<?> hostApi = Class.forName("org.saildroid.host.HostApi");
-            hostApi.getMethod("setProcessFlag", String.class, boolean.class).invoke(null, flag, active);
+            Method m = setProcessFlagMethod;
+            if (!setProcessFlagResolved) {
+                setProcessFlagResolved = true;
+                Class<?> hostApi = Class.forName("org.saildroid.host.HostApi");
+                m = hostApi.getMethod("setProcessFlag", String.class, boolean.class);
+                setProcessFlagMethod = m;
+            }
+            if (m != null) m.invoke(null, flag, active);
         } catch (Throwable ignored) {
         }
     }
@@ -159,8 +184,8 @@ public final class SdPermissionController {
     }
 
     public static void request(Activity activity, IBinder token, Intent intent, String who, int code) {
-        if (!accepts(intent) || pending.containsKey(token)) {
-            throw new IllegalStateException("Invalid or overlapping permission request");
+        if (!accepts(intent)) {
+            throw new IllegalStateException("Invalid permission request intent");
         }
         String[] requested = intent.getStringArrayExtra(PackageManager.EXTRA_REQUEST_PERMISSIONS_NAMES);
         if (requested == null || requested.length > 64) {
@@ -171,12 +196,39 @@ public final class SdPermissionController {
         }
         try {
             Request request = new Request(activity, token, requested.clone(), who, code);
+            if (pending.containsKey(token)) {
+                ArrayDeque<Request> q = queuedRequests.get(token);
+                if (q == null) {
+                    q = new ArrayDeque<Request>();
+                    queuedRequests.put(token, q);
+                }
+                if (q.size() < 32) {
+                    q.addLast(request);
+                }
+                return;
+            }
             pending.put(token, null);
             request.show();
         } catch (Exception failure) {
             cancel(token);
             throw new IllegalStateException("Permission request failed", failure);
         }
+    }
+
+    private static void drainNextQueuedRequest(IBinder token) {
+        ArrayDeque<Request> q = queuedRequests.get(token);
+        if (q == null || q.isEmpty()) {
+            queuedRequests.remove(token);
+            return;
+        }
+        Request next = q.pollFirst();
+        if (q.isEmpty()) queuedRequests.remove(token);
+        if (next == null || next.activity.isFinishing() || next.activity.isDestroyed()) {
+            drainNextQueuedRequest(token);
+            return;
+        }
+        pending.put(token, null);
+        next.show();
     }
 
     private static final class Request implements DialogInterface.OnClickListener, DialogInterface.OnCancelListener {
@@ -212,11 +264,14 @@ public final class SdPermissionController {
                     || System.getenv("SAILDROID_DIAG_INPUT") != null;
             if (!forceInApp && ensureNativeLoaded()) {
                 final String[] batch = toPrompt.toArray(new String[0]);
+                setProcessFlagSafe("permission-prompt", true);
                 Thread worker = new Thread(() -> {
                     int status = -1;
-                    setProcessFlagSafe("permission-prompt", true);
                     try {
                         status = nativePromptBatch(SdApkPackage.NAME, batch);
+                        if (status == 1 || status == 0) {
+                            state.onBrokerDecisionSaved(toPrompt);
+                        }
                     } catch (Throwable failure) {
                         System.err.println("SDPERMISSION=sfos_broker_error|type=" + failure.getClass().getName());
                         status = -1;
@@ -228,14 +283,14 @@ public final class SdPermissionController {
                         if (completed || !pending.containsKey(token)) return;
                         if (finalStatus == 1) {
                             System.err.println("SDPERMISSION=sfos_decision|choice=allow_always|request_code=" + code);
-                            finish(true, true, false);
+                            finish(true, false, true);
                         } else if (finalStatus == 2) {
                             System.err.println("SDPERMISSION=sfos_decision|choice=allow_once|request_code=" + code);
                             state.grantSessionOnly(toPrompt);
                             finish(true, false, false);
                         } else if (finalStatus == 0) {
                             System.err.println("SDPERMISSION=sfos_decision|choice=deny|request_code=" + code);
-                            finish(false, true, false);
+                            finish(false, false, true);
                         } else if (finalStatus == 3) {
                             System.err.println("SDPERMISSION=sfos_decision|choice=cancelled|request_code=" + code);
                             finish(false, false, false);
@@ -284,11 +339,11 @@ public final class SdPermissionController {
             finish(false, false, false);
         }
 
-        void finish(boolean grant, boolean save, boolean unusedSyncBroker) {
+        void finish(boolean grant, boolean saveSync, boolean mirrorLocalAsync) {
             if (completed || !pending.containsKey(token)) return;
             completed = true;
             pending.remove(token);
-            if (save) {
+            if (saveSync) {
                 Map<String, Boolean> choices = new LinkedHashMap<String, Boolean>();
                 for (String name : names) {
                     if (state.supported(name) && !state.holds(name)) choices.put(name, grant);
@@ -300,26 +355,45 @@ public final class SdPermissionController {
                         System.err.println("SDPERMISSION=save_failed|type=" + failure.getClass().getName());
                     }
                 }
+            } else if (mirrorLocalAsync) {
+                final Map<String, Boolean> choices = new LinkedHashMap<String, Boolean>();
+                for (String name : names) {
+                    if (state.supported(name)) choices.put(name, grant);
+                }
+                if (!choices.isEmpty()) {
+                    Thread mirror = new Thread(() -> {
+                        try {
+                            state.decide(choices);
+                        } catch (RuntimeException ignored) {
+                        }
+                    }, "SailDroid permission mirror");
+                    mirror.setDaemon(true);
+                    mirror.start();
+                }
             }
-            if (activity.isFinishing() || activity.isDestroyed()
-                    || ActivityThread.currentActivityThread().getActivityClient(token) == null) {
-                return;
+            try {
+                if (activity.isFinishing() || activity.isDestroyed()
+                        || ActivityThread.currentActivityThread().getActivityClient(token) == null) {
+                    return;
+                }
+                int[] grants = new int[names.length];
+                for (int index = 0; index < names.length; index++) {
+                    grants[index] = state.holds(names[index])
+                            ? PackageManager.PERMISSION_GRANTED
+                            : PackageManager.PERMISSION_DENIED;
+                    System.err.println("SDPERMISSION=result|permission=" + names[index] + "|granted="
+                            + (grants[index] == PackageManager.PERMISSION_GRANTED) + "|request_code=" + code);
+                }
+                Intent result = new Intent().putExtra(PackageManager.EXTRA_REQUEST_PERMISSIONS_NAMES, names)
+                        .putExtra(PackageManager.EXTRA_REQUEST_PERMISSIONS_RESULTS, grants);
+                ArrayList<ResultInfo> results = new ArrayList<ResultInfo>();
+                results.add(new ResultInfo(who, code, Activity.RESULT_OK, result));
+                ActivityThread.currentActivityThread().handleSendResult(
+                        token, results, "SailDroid runtime permission decision");
+                System.err.println("SDPERMISSION=callback_delivered|request_code=" + code + "|count=" + names.length);
+            } finally {
+                drainNextQueuedRequest(token);
             }
-            int[] grants = new int[names.length];
-            for (int index = 0; index < names.length; index++) {
-                grants[index] = state.holds(names[index])
-                        ? PackageManager.PERMISSION_GRANTED
-                        : PackageManager.PERMISSION_DENIED;
-                System.err.println("SDPERMISSION=result|permission=" + names[index] + "|granted="
-                        + (grants[index] == PackageManager.PERMISSION_GRANTED) + "|request_code=" + code);
-            }
-            Intent result = new Intent().putExtra(PackageManager.EXTRA_REQUEST_PERMISSIONS_NAMES, names)
-                    .putExtra(PackageManager.EXTRA_REQUEST_PERMISSIONS_RESULTS, grants);
-            ArrayList<ResultInfo> results = new ArrayList<ResultInfo>();
-            results.add(new ResultInfo(who, code, Activity.RESULT_OK, result));
-            ActivityThread.currentActivityThread().handleSendResult(
-                    token, results, "SailDroid runtime permission decision");
-            System.err.println("SDPERMISSION=callback_delivered|request_code=" + code + "|count=" + names.length);
         }
     }
 
@@ -441,6 +515,7 @@ public final class SdPermissionController {
     }
 
     public static void cancel(IBinder token) {
+        queuedRequests.remove(token);
         AlertDialog dialog = pending.remove(token);
         if (dialog != null) dialog.dismiss();
     }

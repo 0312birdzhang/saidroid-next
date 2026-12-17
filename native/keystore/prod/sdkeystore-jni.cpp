@@ -1,0 +1,1574 @@
+#include <jni.h>
+#include <openssl/bn.h>
+#include <openssl/core_names.h>
+#include <openssl/crypto.h>
+#include <openssl/ec.h>
+#include <openssl/evp.h>
+#include <openssl/param_build.h>
+#include <openssl/rand.h>
+#include <openssl/rsa.h>
+#include <openssl/x509.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cerrno>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <deque>
+#include <fcntl.h>
+#include <memory>
+#include <mutex>
+#include <set>
+#include <string>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <unordered_map>
+#include <vector>
+
+#include "../private-blob-store.hpp"
+
+namespace {
+
+// API 28 KeyStore response codes (android.security.KeyStore)
+constexpr int32_t KS_NO_ERROR = 1;
+constexpr int32_t KS_SYSTEM_ERROR = 4;
+constexpr int32_t KS_PERMISSION_DENIED = 6;
+constexpr int32_t KS_KEY_NOT_FOUND = 7;
+constexpr int32_t KS_VALUE_CORRUPTED = 8;
+
+// API 28 Keymaster tag types (android.security.keymaster.KeymasterDefs)
+constexpr uint32_t KM_TAG_TYPE_MASK = 0xF0000000U;
+constexpr uint32_t KM_ENUM = 0x10000000U;
+constexpr uint32_t KM_ENUM_REP = 0x20000000U;
+constexpr uint32_t KM_UINT = 0x30000000U;
+constexpr uint32_t KM_UINT_REP = 0x40000000U;
+constexpr uint32_t KM_ULONG = 0x50000000U;
+constexpr uint32_t KM_DATE = 0x60000000U;
+constexpr uint32_t KM_BOOL = 0x70000000U;
+constexpr uint32_t KM_BYTES = 0x90000000U;
+constexpr uint32_t KM_ULONG_REP = 0xA0000000U;
+
+// Keymaster tags
+constexpr uint32_t KM_TAG_PURPOSE = KM_ENUM_REP | 1;
+constexpr uint32_t KM_TAG_ALGORITHM = KM_ENUM | 2;
+constexpr uint32_t KM_TAG_KEY_SIZE = KM_UINT | 3;
+constexpr uint32_t KM_TAG_BLOCK_MODE = KM_ENUM_REP | 4;
+constexpr uint32_t KM_TAG_DIGEST = KM_ENUM_REP | 5;
+constexpr uint32_t KM_TAG_PADDING = KM_ENUM_REP | 6;
+constexpr uint32_t KM_TAG_CALLER_NONCE = KM_BOOL | 7;
+constexpr uint32_t KM_TAG_MIN_MAC_LENGTH = KM_UINT | 8;
+constexpr uint32_t KM_TAG_RSA_PUBLIC_EXPONENT = KM_ULONG | 200;
+constexpr uint32_t KM_TAG_ACTIVE_DATETIME = KM_DATE | 400;
+constexpr uint32_t KM_TAG_ORIGINATION_EXPIRE_DATETIME = KM_DATE | 401;
+constexpr uint32_t KM_TAG_USAGE_EXPIRE_DATETIME = KM_DATE | 402;
+constexpr uint32_t KM_TAG_NO_AUTH_REQUIRED = KM_BOOL | 503;
+constexpr uint32_t KM_TAG_CREATION_DATETIME = KM_DATE | 701;
+constexpr uint32_t KM_TAG_ORIGIN = KM_ENUM | 702;
+constexpr uint32_t KM_TAG_ASSOCIATED_DATA = KM_BYTES | 1000;
+constexpr uint32_t KM_TAG_NONCE = KM_BYTES | 1001;
+constexpr uint32_t KM_TAG_MAC_LENGTH = KM_UINT | 1003;
+
+// Keymaster enums
+constexpr uint32_t KM_ALGORITHM_RSA = 1;
+constexpr uint32_t KM_ALGORITHM_EC = 3;
+constexpr uint32_t KM_ALGORITHM_VALUE = 4; // private-blob-store value record
+constexpr uint32_t KM_ALGORITHM_AES = 32;
+constexpr uint32_t KM_ALGORITHM_HMAC = 128;
+
+constexpr uint32_t KM_MODE_ECB = 1;
+constexpr uint32_t KM_MODE_CBC = 2;
+constexpr uint32_t KM_MODE_CTR = 3;
+constexpr uint32_t KM_MODE_GCM = 32;
+
+constexpr uint32_t KM_PAD_NONE = 1;
+constexpr uint32_t KM_PAD_RSA_OAEP = 2;
+constexpr uint32_t KM_PAD_RSA_PSS = 3;
+constexpr uint32_t KM_PAD_RSA_PKCS1_1_5_ENCRYPT = 4;
+constexpr uint32_t KM_PAD_RSA_PKCS1_1_5_SIGN = 5;
+constexpr uint32_t KM_PAD_PKCS7 = 64;
+
+constexpr uint32_t KM_DIGEST_NONE = 0;
+constexpr uint32_t KM_DIGEST_MD5 = 1;
+constexpr uint32_t KM_DIGEST_SHA1 = 2;
+constexpr uint32_t KM_DIGEST_SHA_2_224 = 3;
+constexpr uint32_t KM_DIGEST_SHA_2_256 = 4;
+constexpr uint32_t KM_DIGEST_SHA_2_384 = 5;
+constexpr uint32_t KM_DIGEST_SHA_2_512 = 6;
+
+constexpr uint32_t KM_ORIGIN_GENERATED = 0;
+constexpr uint32_t KM_ORIGIN_IMPORTED = 2;
+
+constexpr uint32_t KM_PURPOSE_ENCRYPT = 0;
+constexpr uint32_t KM_PURPOSE_DECRYPT = 1;
+constexpr uint32_t KM_PURPOSE_SIGN = 2;
+constexpr uint32_t KM_PURPOSE_VERIFY = 3;
+
+constexpr uint32_t KM_KEY_FORMAT_X509 = 0;
+constexpr uint32_t KM_KEY_FORMAT_PKCS8 = 1;
+constexpr uint32_t KM_KEY_FORMAT_RAW = 3;
+
+// Keymaster errors (negative ints returned directly by API 28 IKeystoreService)
+constexpr int32_t KM_ERROR_UNSUPPORTED_PURPOSE = -2;
+constexpr int32_t KM_ERROR_INCOMPATIBLE_PURPOSE = -3;
+constexpr int32_t KM_ERROR_UNSUPPORTED_ALGORITHM = -4;
+constexpr int32_t KM_ERROR_UNSUPPORTED_KEY_SIZE = -6;
+constexpr int32_t KM_ERROR_UNSUPPORTED_BLOCK_MODE = -7;
+constexpr int32_t KM_ERROR_INCOMPATIBLE_BLOCK_MODE = -8;
+constexpr int32_t KM_ERROR_UNSUPPORTED_MAC_LENGTH = -9;
+constexpr int32_t KM_ERROR_UNSUPPORTED_PADDING_MODE = -10;
+constexpr int32_t KM_ERROR_INCOMPATIBLE_PADDING_MODE = -11;
+constexpr int32_t KM_ERROR_UNSUPPORTED_DIGEST = -12;
+constexpr int32_t KM_ERROR_INCOMPATIBLE_DIGEST = -13;
+constexpr int32_t KM_ERROR_UNSUPPORTED_KEY_FORMAT = -17;
+constexpr int32_t KM_ERROR_INVALID_INPUT_LENGTH = -21;
+constexpr int32_t KM_ERROR_KEY_NOT_YET_VALID = -24;
+constexpr int32_t KM_ERROR_KEY_EXPIRED = -25;
+constexpr int32_t KM_ERROR_INVALID_OPERATION_HANDLE = -28;
+constexpr int32_t KM_ERROR_VERIFICATION_FAILED = -30;
+constexpr int32_t KM_ERROR_TOO_MANY_OPERATIONS = -31;
+constexpr int32_t KM_ERROR_INVALID_KEY_BLOB = -33;
+constexpr int32_t KM_ERROR_INVALID_ARGUMENT = -38;
+constexpr int32_t KM_ERROR_MISSING_NONCE = -51;
+constexpr int32_t KM_ERROR_INVALID_NONCE = -52;
+constexpr int32_t KM_ERROR_MISSING_MAC_LENGTH = -53;
+constexpr int32_t KM_ERROR_CALLER_NONCE_PROHIBITED = -55;
+constexpr int32_t KM_ERROR_INVALID_MAC_LENGTH = -57;
+constexpr int32_t KM_ERROR_MISSING_MIN_MAC_LENGTH = -58;
+constexpr int32_t KM_ERROR_UNSUPPORTED_MIN_MAC_LENGTH = -59;
+constexpr int32_t KM_ERROR_UNIMPLEMENTED = -100;
+
+constexpr uint32_t kKeyBlobMagic = 0x4D4B4453U; // "SDKM"
+constexpr size_t kMaxActiveOps = 32;
+
+struct TagParam {
+  uint32_t tag = 0;
+  int64_t num = 0;
+  std::vector<uint8_t> bytes;
+};
+
+struct KeyRecord {
+  uint32_t algorithm = 0;
+  std::vector<uint8_t> material; // PKCS8 DER for RSA/EC, raw key for AES/HMAC
+  std::vector<TagParam> sw_enforced;
+  ~KeyRecord() { sd_keyblob::wipe_bytes(material.data(), material.size()); }
+};
+
+struct ActiveOp {
+  int64_t handle = 0;
+  uint32_t algorithm = 0;
+  uint32_t purpose = 0;
+  uint32_t block_mode = 0;
+  uint32_t padding = 0;
+  uint32_t digest = KM_DIGEST_NONE;
+  uint32_t mac_length_bytes = 0;
+  bool pruneable = false;
+  bool gcm_iv_set = false;
+  bool started = false;
+  std::vector<uint8_t> key_material;
+  std::vector<uint8_t> nonce;
+  std::vector<uint8_t> aad;
+  std::vector<uint8_t> buffered; // used for RSA / GCM decrypt tag buffering / raw ECDSA
+
+  EVP_CIPHER_CTX *cipher_ctx = nullptr;
+  EVP_MD_CTX *md_ctx = nullptr;
+  EVP_PKEY *pkey = nullptr;
+  EVP_MAC *hmac_alg = nullptr;
+  EVP_MAC_CTX *hmac_ctx = nullptr;
+
+  ~ActiveOp() {
+    if (cipher_ctx) EVP_CIPHER_CTX_free(cipher_ctx);
+    if (md_ctx) EVP_MD_CTX_free(md_ctx);
+    if (pkey) EVP_PKEY_free(pkey);
+    if (hmac_ctx) EVP_MAC_CTX_free(hmac_ctx);
+    if (hmac_alg) EVP_MAC_free(hmac_alg);
+    sd_keyblob::wipe_bytes(key_material.data(), key_material.size());
+    sd_keyblob::wipe_bytes(buffered.data(), buffered.size());
+  }
+};
+
+std::mutex g_mu;
+std::unique_ptr<sd_keyblob::Store> g_store;
+uid_t g_uid = 0;
+std::atomic<int64_t> g_next_handle{1};
+std::unordered_map<int64_t, std::unique_ptr<ActiveOp>> g_ops;
+std::deque<int64_t> g_op_order;
+
+static int64_t now_epoch_ms() {
+  using namespace std::chrono;
+  return duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
+}
+
+static bool has_tag(const std::vector<TagParam> &params, uint32_t tag) {
+  for (const auto &p : params) {
+    if (p.tag == tag) return true;
+  }
+  return false;
+}
+
+static bool has_enum_val(const std::vector<TagParam> &params, uint32_t tag, uint32_t val) {
+  for (const auto &p : params) {
+    if (p.tag == tag && static_cast<uint32_t>(p.num) == val) return true;
+  }
+  return false;
+}
+
+static bool get_first_num(const std::vector<TagParam> &params, uint32_t tag, int64_t *out) {
+  for (const auto &p : params) {
+    if (p.tag == tag) {
+      *out = p.num;
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool get_first_bytes(const std::vector<TagParam> &params, uint32_t tag,
+                            std::vector<uint8_t> *out) {
+  for (const auto &p : params) {
+    if (p.tag == tag) {
+      *out = p.bytes;
+      return true;
+    }
+  }
+  return false;
+}
+
+static const EVP_MD *evp_md_for(uint32_t km_digest) {
+  switch (km_digest) {
+    case KM_DIGEST_MD5: return EVP_md5();
+    case KM_DIGEST_SHA1: return EVP_sha1();
+    case KM_DIGEST_SHA_2_224: return EVP_sha224();
+    case KM_DIGEST_SHA_2_256: return EVP_sha256();
+    case KM_DIGEST_SHA_2_384: return EVP_sha384();
+    case KM_DIGEST_SHA_2_512: return EVP_sha512();
+    default: return nullptr;
+  }
+}
+
+static const char *hmac_md_name(uint32_t km_digest) {
+  switch (km_digest) {
+    case KM_DIGEST_MD5: return "MD5";
+    case KM_DIGEST_SHA1: return "SHA1";
+    case KM_DIGEST_SHA_2_224: return "SHA224";
+    case KM_DIGEST_SHA_2_256: return "SHA256";
+    case KM_DIGEST_SHA_2_384: return "SHA384";
+    case KM_DIGEST_SHA_2_512: return "SHA512";
+    default: return nullptr;
+  }
+}
+
+static uint32_t digest_size_bytes(uint32_t km_digest) {
+  switch (km_digest) {
+    case KM_DIGEST_MD5: return 16;
+    case KM_DIGEST_SHA1: return 20;
+    case KM_DIGEST_SHA_2_224: return 28;
+    case KM_DIGEST_SHA_2_256: return 32;
+    case KM_DIGEST_SHA_2_384: return 48;
+    case KM_DIGEST_SHA_2_512: return 64;
+    default: return 0;
+  }
+}
+
+static const EVP_CIPHER *aes_cipher_for(size_t key_bytes, uint32_t mode) {
+  if (mode == KM_MODE_GCM) {
+    if (key_bytes == 16) return EVP_aes_128_gcm();
+    if (key_bytes == 24) return EVP_aes_192_gcm();
+    if (key_bytes == 32) return EVP_aes_256_gcm();
+  } else if (mode == KM_MODE_CBC) {
+    if (key_bytes == 16) return EVP_aes_128_cbc();
+    if (key_bytes == 24) return EVP_aes_192_cbc();
+    if (key_bytes == 32) return EVP_aes_256_cbc();
+  } else if (mode == KM_MODE_CTR) {
+    if (key_bytes == 16) return EVP_aes_128_ctr();
+    if (key_bytes == 24) return EVP_aes_192_ctr();
+    if (key_bytes == 32) return EVP_aes_256_ctr();
+  } else if (mode == KM_MODE_ECB) {
+    if (key_bytes == 16) return EVP_aes_128_ecb();
+    if (key_bytes == 24) return EVP_aes_192_ecb();
+    if (key_bytes == 32) return EVP_aes_256_ecb();
+  }
+  return nullptr;
+}
+
+static int ec_nid_for_bits(uint32_t bits) {
+  switch (bits) {
+    case 224: return NID_secp224r1;
+    case 256: return NID_X9_62_prime256v1;
+    case 384: return NID_secp384r1;
+    case 521: return NID_secp521r1;
+    default: return NID_undef;
+  }
+}
+
+static void append_u32(std::vector<uint8_t> &out, uint32_t v) {
+  uint8_t b[4];
+  memcpy(b, &v, 4);
+  out.insert(out.end(), b, b + 4);
+}
+static void append_i64(std::vector<uint8_t> &out, int64_t v) {
+  uint8_t b[8];
+  memcpy(b, &v, 8);
+  out.insert(out.end(), b, b + 8);
+}
+static bool read_u32(const std::vector<uint8_t> &in, size_t &off, uint32_t *v) {
+  if (off + 4 > in.size()) return false;
+  memcpy(v, in.data() + off, 4);
+  off += 4;
+  return true;
+}
+static bool read_i64(const std::vector<uint8_t> &in, size_t &off, int64_t *v) {
+  if (off + 8 > in.size()) return false;
+  memcpy(v, in.data() + off, 8);
+  off += 8;
+  return true;
+}
+
+static std::vector<uint8_t> serialize_key_record(const KeyRecord &rec) {
+  std::vector<uint8_t> out;
+  append_u32(out, kKeyBlobMagic);
+  append_u32(out, 1); // version
+  append_u32(out, rec.algorithm);
+  append_u32(out, static_cast<uint32_t>(rec.material.size()));
+  out.insert(out.end(), rec.material.begin(), rec.material.end());
+  append_u32(out, static_cast<uint32_t>(rec.sw_enforced.size()));
+  for (const auto &t : rec.sw_enforced) {
+    append_u32(out, t.tag);
+    append_i64(out, t.num);
+    append_u32(out, static_cast<uint32_t>(t.bytes.size()));
+    out.insert(out.end(), t.bytes.begin(), t.bytes.end());
+  }
+  return out;
+}
+
+static bool deserialize_key_record(const std::vector<uint8_t> &in, KeyRecord *rec) {
+  size_t off = 0;
+  uint32_t magic = 0, ver = 0, alg = 0, mat_len = 0, tag_count = 0;
+  if (!read_u32(in, off, &magic) || magic != kKeyBlobMagic) return false;
+  if (!read_u32(in, off, &ver) || ver != 1) return false;
+  if (!read_u32(in, off, &alg)) return false;
+  if (!read_u32(in, off, &mat_len) || off + mat_len > in.size()) return false;
+  rec->algorithm = alg;
+  rec->material.assign(in.begin() + static_cast<ptrdiff_t>(off),
+                       in.begin() + static_cast<ptrdiff_t>(off + mat_len));
+  off += mat_len;
+  if (!read_u32(in, off, &tag_count) || tag_count > 512) return false;
+  rec->sw_enforced.clear();
+  rec->sw_enforced.reserve(tag_count);
+  for (uint32_t i = 0; i < tag_count; ++i) {
+    TagParam tp;
+    uint32_t blen = 0;
+    if (!read_u32(in, off, &tp.tag)) return false;
+    if (!read_i64(in, off, &tp.num)) return false;
+    if (!read_u32(in, off, &blen) || off + blen > in.size()) return false;
+    tp.bytes.assign(in.begin() + static_cast<ptrdiff_t>(off),
+                    in.begin() + static_cast<ptrdiff_t>(off + blen));
+    off += blen;
+    rec->sw_enforced.push_back(std::move(tp));
+  }
+  return off == in.size();
+}
+
+static std::string jstr_to_std(JNIEnv *env, jstring s) {
+  if (!s) return {};
+  const char *p = env->GetStringUTFChars(s, nullptr);
+  if (!p) return {};
+  std::string out(p);
+  env->ReleaseStringUTFChars(s, p);
+  return out;
+}
+
+static std::vector<uint8_t> jbytes_to_vec(JNIEnv *env, jbyteArray arr) {
+  if (!arr) return {};
+  jsize n = env->GetArrayLength(arr);
+  if (n <= 0) return {};
+  std::vector<uint8_t> out(static_cast<size_t>(n));
+  env->GetByteArrayRegion(arr, 0, n, reinterpret_cast<jbyte *>(out.data()));
+  return out;
+}
+
+static jbyteArray vec_to_jbytes(JNIEnv *env, const std::vector<uint8_t> &v) {
+  jbyteArray arr = env->NewByteArray(static_cast<jsize>(v.size()));
+  if (!arr) return nullptr;
+  if (!v.empty()) {
+    env->SetByteArrayRegion(arr, 0, static_cast<jsize>(v.size()),
+                            reinterpret_cast<const jbyte *>(v.data()));
+  }
+  return arr;
+}
+
+static std::vector<TagParam> parse_tag_arrays(JNIEnv *env, jintArray jtags, jlongArray jnums,
+                                              jobjectArray jblobs) {
+  std::vector<TagParam> out;
+  if (!jtags) return out;
+  jsize n = env->GetArrayLength(jtags);
+  if (n <= 0) return out;
+  std::vector<jint> tags(static_cast<size_t>(n));
+  std::vector<jlong> nums(static_cast<size_t>(n), 0);
+  env->GetIntArrayRegion(jtags, 0, n, tags.data());
+  if (jnums && env->GetArrayLength(jnums) == n) {
+    env->GetLongArrayRegion(jnums, 0, n, nums.data());
+  }
+  out.reserve(static_cast<size_t>(n));
+  for (jsize i = 0; i < n; ++i) {
+    TagParam tp;
+    tp.tag = static_cast<uint32_t>(tags[static_cast<size_t>(i)]);
+    tp.num = static_cast<int64_t>(nums[static_cast<size_t>(i)]);
+    if (jblobs && i < env->GetArrayLength(jblobs)) {
+      jobject elem = env->GetObjectArrayElement(jblobs, i);
+      if (elem) {
+        tp.bytes = jbytes_to_vec(env, static_cast<jbyteArray>(elem));
+        env->DeleteLocalRef(elem);
+      }
+    }
+    out.push_back(std::move(tp));
+  }
+  return out;
+}
+
+// Packs tags into a single byte[] wire format for fast JNI return:
+// [u32 count] followed by count * ([u32 tag][i64 num][u32 blen][bytes])
+static jbyteArray pack_tags_jbytes(JNIEnv *env, const std::vector<TagParam> &params) {
+  std::vector<uint8_t> buf;
+  append_u32(buf, static_cast<uint32_t>(params.size()));
+  for (const auto &t : params) {
+    append_u32(buf, t.tag);
+    append_i64(buf, t.num);
+    append_u32(buf, static_cast<uint32_t>(t.bytes.size()));
+    buf.insert(buf.end(), t.bytes.begin(), t.bytes.end());
+  }
+  return vec_to_jbytes(env, buf);
+}
+
+static jbyteArray pack_op_result(JNIEnv *env, int32_t rc, int64_t handle, int32_t consumed,
+                                 const std::vector<uint8_t> &output,
+                                 const std::vector<TagParam> &out_params) {
+  std::vector<uint8_t> buf;
+  append_u32(buf, static_cast<uint32_t>(rc));
+  append_i64(buf, handle);
+  append_u32(buf, static_cast<uint32_t>(consumed));
+  append_u32(buf, static_cast<uint32_t>(output.size()));
+  buf.insert(buf.end(), output.begin(), output.end());
+  append_u32(buf, static_cast<uint32_t>(out_params.size()));
+  for (const auto &t : out_params) {
+    append_u32(buf, t.tag);
+    append_i64(buf, t.num);
+    append_u32(buf, static_cast<uint32_t>(t.bytes.size()));
+    buf.insert(buf.end(), t.bytes.begin(), t.bytes.end());
+  }
+  return vec_to_jbytes(env, buf);
+}
+
+static bool pkey_to_pkcs8(EVP_PKEY *pkey, std::vector<uint8_t> *out) {
+  PKCS8_PRIV_KEY_INFO *p8 = EVP_PKEY2PKCS8(pkey);
+  if (!p8) return false;
+  int len = i2d_PKCS8_PRIV_KEY_INFO(p8, nullptr);
+  if (len <= 0) {
+    PKCS8_PRIV_KEY_INFO_free(p8);
+    return false;
+  }
+  out->resize(static_cast<size_t>(len));
+  unsigned char *p = out->data();
+  int written = i2d_PKCS8_PRIV_KEY_INFO(p8, &p);
+  PKCS8_PRIV_KEY_INFO_free(p8);
+  return written == len;
+}
+
+static EVP_PKEY *pkcs8_to_pkey(const std::vector<uint8_t> &der) {
+  if (der.empty()) return nullptr;
+  const unsigned char *p = der.data();
+  return d2i_AutoPrivateKey(nullptr, &p, static_cast<long>(der.size()));
+}
+
+static bool pkey_to_x509_spki(EVP_PKEY *pkey, std::vector<uint8_t> *out) {
+  int len = i2d_PUBKEY(pkey, nullptr);
+  if (len <= 0) return false;
+  out->resize(static_cast<size_t>(len));
+  unsigned char *p = out->data();
+  return i2d_PUBKEY(pkey, &p) == len;
+}
+
+static int32_t authorize_key_dates_and_purpose(const KeyRecord &rec, uint32_t purpose,
+                                               const std::vector<TagParam> &op_params) {
+  if (purpose != KM_PURPOSE_ENCRYPT && purpose != KM_PURPOSE_DECRYPT &&
+      purpose != KM_PURPOSE_SIGN && purpose != KM_PURPOSE_VERIFY) {
+    return KM_ERROR_UNSUPPORTED_PURPOSE;
+  }
+  if (!has_enum_val(rec.sw_enforced, KM_TAG_PURPOSE, purpose)) {
+    return KM_ERROR_INCOMPATIBLE_PURPOSE;
+  }
+  int64_t now_ms = now_epoch_ms();
+  int64_t active_ms = 0;
+  if (get_first_num(rec.sw_enforced, KM_TAG_ACTIVE_DATETIME, &active_ms) && now_ms < active_ms) {
+    return KM_ERROR_KEY_NOT_YET_VALID;
+  }
+  int64_t exp_ms = 0;
+  if ((purpose == KM_PURPOSE_ENCRYPT || purpose == KM_PURPOSE_SIGN) &&
+      get_first_num(rec.sw_enforced, KM_TAG_ORIGINATION_EXPIRE_DATETIME, &exp_ms) &&
+      now_ms > exp_ms) {
+    return KM_ERROR_KEY_EXPIRED;
+  }
+  if ((purpose == KM_PURPOSE_DECRYPT || purpose == KM_PURPOSE_VERIFY) &&
+      get_first_num(rec.sw_enforced, KM_TAG_USAGE_EXPIRE_DATETIME, &exp_ms) &&
+      now_ms > exp_ms) {
+    return KM_ERROR_KEY_EXPIRED;
+  }
+  if (purpose == KM_PURPOSE_ENCRYPT && has_tag(op_params, KM_TAG_NONCE) &&
+      !has_tag(rec.sw_enforced, KM_TAG_CALLER_NONCE)) {
+    return KM_ERROR_CALLER_NONCE_PROHIBITED;
+  }
+  return 0;
+}
+
+static void prune_ops_locked() {
+  while (g_ops.size() >= kMaxActiveOps) {
+    bool pruned = false;
+    for (auto it = g_op_order.begin(); it != g_op_order.end(); ++it) {
+      auto map_it = g_ops.find(*it);
+      if (map_it == g_ops.end()) {
+        g_op_order.erase(it);
+        pruned = true;
+        break;
+      }
+      if (map_it->second->pruneable) {
+        g_ops.erase(map_it);
+        g_op_order.erase(it);
+        pruned = true;
+        break;
+      }
+    }
+    if (!pruned) break;
+  }
+}
+
+static int32_t save_key_record_locked(const std::string &alias, const KeyRecord &rec) {
+  if (!g_store) return KS_SYSTEM_ERROR;
+  // Android Keystore overwrites an existing alias on generateKey/importKey.
+  try {
+    g_store->erase(g_uid, alias);
+  } catch (const sd_keyblob::Missing &) {
+  } catch (...) {
+  }
+  try {
+    auto packed = serialize_key_record(rec);
+    g_store->create(g_uid, alias, rec.algorithm, packed, false);
+    sd_keyblob::wipe_bytes(packed.data(), packed.size());
+    return KS_NO_ERROR;
+  } catch (const sd_keyblob::Denied &) {
+    return KS_PERMISSION_DENIED;
+  } catch (...) {
+    return KS_SYSTEM_ERROR;
+  }
+}
+
+static int32_t load_key_record_locked(const std::string &alias, KeyRecord *rec) {
+  if (!g_store) return KS_SYSTEM_ERROR;
+  try {
+    auto blob = g_store->read(g_uid, alias);
+    if (blob.algorithm == KM_ALGORITHM_VALUE) return KM_ERROR_INVALID_KEY_BLOB;
+    if (!deserialize_key_record(blob.data, rec)) return KS_VALUE_CORRUPTED;
+    return KS_NO_ERROR;
+  } catch (const sd_keyblob::Missing &) {
+    return KS_KEY_NOT_FOUND;
+  } catch (const sd_keyblob::Denied &) {
+    return KS_PERMISSION_DENIED;
+  } catch (...) {
+    return KS_VALUE_CORRUPTED;
+  }
+}
+
+static void add_base_chars(std::vector<TagParam> &chars, const std::vector<TagParam> &req,
+                           uint32_t alg, uint32_t key_bits, uint32_t origin) {
+  // Copy requested authorization tags cleanly.
+  for (const auto &t : req) {
+    if (t.tag == KM_TAG_ALGORITHM || t.tag == KM_TAG_KEY_SIZE ||
+        t.tag == KM_TAG_ORIGIN || t.tag == KM_TAG_CREATION_DATETIME) {
+      continue;
+    }
+    chars.push_back(t);
+  }
+  chars.push_back({KM_TAG_ALGORITHM, static_cast<int64_t>(alg), {}});
+  chars.push_back({KM_TAG_KEY_SIZE, static_cast<int64_t>(key_bits), {}});
+  chars.push_back({KM_TAG_ORIGIN, static_cast<int64_t>(origin), {}});
+  chars.push_back({KM_TAG_CREATION_DATETIME, now_epoch_ms(), {}});
+  if (!has_tag(chars, KM_TAG_NO_AUTH_REQUIRED)) {
+    chars.push_back({KM_TAG_NO_AUTH_REQUIRED, 1, {}});
+  }
+}
+
+static int32_t configure_rsa_pkey_ctx(EVP_PKEY_CTX *pctx, uint32_t padding, uint32_t digest,
+                                      bool is_sign_or_verify) {
+  int pad = RSA_NO_PADDING;
+  if (padding == KM_PAD_NONE) {
+    pad = RSA_NO_PADDING;
+  } else if (padding == KM_PAD_RSA_PKCS1_1_5_SIGN || padding == KM_PAD_RSA_PKCS1_1_5_ENCRYPT) {
+    pad = RSA_PKCS1_PADDING;
+  } else if (padding == KM_PAD_RSA_PSS) {
+    if (!is_sign_or_verify) return KM_ERROR_INCOMPATIBLE_PADDING_MODE;
+    pad = RSA_PKCS1_PSS_PADDING;
+  } else if (padding == KM_PAD_RSA_OAEP) {
+    if (is_sign_or_verify) return KM_ERROR_INCOMPATIBLE_PADDING_MODE;
+    pad = RSA_PKCS1_OAEP_PADDING;
+  } else {
+    return KM_ERROR_UNSUPPORTED_PADDING_MODE;
+  }
+  if (EVP_PKEY_CTX_set_rsa_padding(pctx, pad) <= 0) return KM_ERROR_UNSUPPORTED_PADDING_MODE;
+  if (pad == RSA_PKCS1_PSS_PADDING) {
+    const EVP_MD *md = evp_md_for(digest);
+    if (!md) return KM_ERROR_UNSUPPORTED_DIGEST;
+    if (EVP_PKEY_CTX_set_rsa_pss_saltlen(pctx, RSA_PSS_SALTLEN_DIGEST) <= 0) {
+      return KM_ERROR_INVALID_ARGUMENT;
+    }
+    if (EVP_PKEY_CTX_set_rsa_mgf1_md(pctx, md) <= 0) return KM_ERROR_UNSUPPORTED_DIGEST;
+  } else if (pad == RSA_PKCS1_OAEP_PADDING) {
+    const EVP_MD *md = evp_md_for(digest != KM_DIGEST_NONE ? digest : KM_DIGEST_SHA1);
+    if (!md) return KM_ERROR_UNSUPPORTED_DIGEST;
+    if (EVP_PKEY_CTX_set_rsa_oaep_md(pctx, md) <= 0) return KM_ERROR_UNSUPPORTED_DIGEST;
+    // Keymaster2 / AndroidKeyStore uses SHA-1 for OAEP MGF1 by default.
+    if (EVP_PKEY_CTX_set_rsa_mgf1_md(pctx, EVP_sha1()) <= 0) return KM_ERROR_UNSUPPORTED_DIGEST;
+  }
+  return 0;
+}
+
+} // namespace
+
+extern "C" {
+
+JNIEXPORT jint JNICALL Java_SdKeystoreService_nativeInit(JNIEnv *env, jclass, jstring jdir) {
+  std::string dir = jstr_to_std(env, jdir);
+  if (dir.empty()) return KS_SYSTEM_ERROR;
+  std::lock_guard<std::mutex> lock(g_mu);
+  if (g_store) return KS_NO_ERROR;
+  uid_t uid = getuid();
+  if (mkdir(dir.c_str(), 0700) != 0 && errno != EEXIST) {
+    return KS_SYSTEM_ERROR;
+  }
+  (void)chmod(dir.c_str(), 0700);
+  int fd = open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (fd < 0) return KS_SYSTEM_ERROR;
+  try {
+    g_uid = uid;
+    std::set<uid_t> allowed{uid};
+    std::set<uint32_t> kinds{KM_ALGORITHM_RSA, KM_ALGORITHM_EC, KM_ALGORITHM_VALUE,
+                             KM_ALGORITHM_AES, KM_ALGORITHM_HMAC};
+    g_store = std::make_unique<sd_keyblob::Store>(fd, uid, std::move(allowed), std::move(kinds));
+    close(fd);
+    fprintf(stderr, "SDKEYSTORE=ready|backend=openssl3|dir=%s\n", dir.c_str());
+    return KS_NO_ERROR;
+  } catch (const std::exception &ex) {
+    close(fd);
+    fprintf(stderr, "SDKEYSTORE=init_failed|error=%s\n", ex.what());
+    return KS_SYSTEM_ERROR;
+  }
+}
+
+JNIEXPORT jint JNICALL Java_SdKeystoreService_nativeAddRngEntropy(JNIEnv *env, jclass,
+                                                                  jbyteArray jentropy) {
+  auto entropy = jbytes_to_vec(env, jentropy);
+  if (!entropy.empty()) {
+    RAND_seed(entropy.data(), static_cast<int>(entropy.size()));
+    sd_keyblob::wipe_bytes(entropy.data(), entropy.size());
+  }
+  return KS_NO_ERROR;
+}
+
+JNIEXPORT jint JNICALL Java_SdKeystoreService_nativeInsert(JNIEnv *env, jclass, jstring jalias,
+                                                           jbyteArray jval) {
+  std::string alias = jstr_to_std(env, jalias);
+  auto val = jbytes_to_vec(env, jval);
+  std::lock_guard<std::mutex> lock(g_mu);
+  if (!g_store || alias.empty()) return KS_SYSTEM_ERROR;
+  try {
+    g_store->create(g_uid, alias, KM_ALGORITHM_VALUE, val, true);
+    return KS_NO_ERROR;
+  } catch (const sd_keyblob::Denied &) {
+    // Existing entry was a cryptographic key; replace only after erasing? No: reject or replace.
+    return KS_PERMISSION_DENIED;
+  } catch (...) {
+    return KS_SYSTEM_ERROR;
+  }
+}
+
+JNIEXPORT jbyteArray JNICALL Java_SdKeystoreService_nativeGet(JNIEnv *env, jclass, jstring jalias) {
+  std::string alias = jstr_to_std(env, jalias);
+  std::lock_guard<std::mutex> lock(g_mu);
+  if (!g_store || alias.empty()) return nullptr;
+  try {
+    auto blob = g_store->read(g_uid, alias);
+    if (blob.algorithm != KM_ALGORITHM_VALUE) return nullptr;
+    return vec_to_jbytes(env, blob.data);
+  } catch (...) {
+    return nullptr;
+  }
+}
+
+JNIEXPORT jint JNICALL Java_SdKeystoreService_nativeDel(JNIEnv *env, jclass, jstring jalias) {
+  std::string alias = jstr_to_std(env, jalias);
+  std::lock_guard<std::mutex> lock(g_mu);
+  if (!g_store || alias.empty()) return KS_SYSTEM_ERROR;
+  try {
+    g_store->erase(g_uid, alias);
+    return KS_NO_ERROR;
+  } catch (const sd_keyblob::Missing &) {
+    return KS_KEY_NOT_FOUND;
+  } catch (...) {
+    return KS_SYSTEM_ERROR;
+  }
+}
+
+JNIEXPORT jint JNICALL Java_SdKeystoreService_nativeExist(JNIEnv *env, jclass, jstring jalias) {
+  std::string alias = jstr_to_std(env, jalias);
+  std::lock_guard<std::mutex> lock(g_mu);
+  if (!g_store || alias.empty()) return KS_KEY_NOT_FOUND;
+  try {
+    (void)g_store->modification_time(g_uid, alias);
+    return KS_NO_ERROR;
+  } catch (const sd_keyblob::Missing &) {
+    return KS_KEY_NOT_FOUND;
+  } catch (...) {
+    return KS_SYSTEM_ERROR;
+  }
+}
+
+JNIEXPORT jlong JNICALL Java_SdKeystoreService_nativeGetMtime(JNIEnv *env, jclass, jstring jalias) {
+  std::string alias = jstr_to_std(env, jalias);
+  std::lock_guard<std::mutex> lock(g_mu);
+  if (!g_store || alias.empty()) return -1;
+  try {
+    return static_cast<jlong>(g_store->modification_time(g_uid, alias));
+  } catch (...) {
+    return -1;
+  }
+}
+
+JNIEXPORT jobjectArray JNICALL Java_SdKeystoreService_nativeList(JNIEnv *env, jclass,
+                                                                 jstring jprefix) {
+  std::string prefix = jstr_to_std(env, jprefix);
+  std::vector<std::string> items;
+  {
+    std::lock_guard<std::mutex> lock(g_mu);
+    if (g_store) {
+      try {
+        items = g_store->list(g_uid, prefix);
+      } catch (...) {
+      }
+    }
+  }
+  jclass str_cls = env->FindClass("java/lang/String");
+  jobjectArray out = env->NewObjectArray(static_cast<jsize>(items.size()), str_cls, nullptr);
+  if (!out) return nullptr;
+  for (size_t i = 0; i < items.size(); ++i) {
+    std::string suffix = items[i].size() >= prefix.size() ? items[i].substr(prefix.size()) : items[i];
+    jstring js = env->NewStringUTF(suffix.c_str());
+    env->SetObjectArrayElement(out, static_cast<jsize>(i), js);
+    env->DeleteLocalRef(js);
+  }
+  return out;
+}
+
+JNIEXPORT jint JNICALL Java_SdKeystoreService_nativeClearUid(JNIEnv *, jclass) {
+  std::lock_guard<std::mutex> lock(g_mu);
+  g_ops.clear();
+  g_op_order.clear();
+  if (!g_store) return KS_NO_ERROR;
+  try {
+    auto all = g_store->list(g_uid, "");
+    for (const auto &alias : all) {
+      try {
+        g_store->erase(g_uid, alias);
+      } catch (...) {
+      }
+    }
+    return KS_NO_ERROR;
+  } catch (...) {
+    return KS_SYSTEM_ERROR;
+  }
+}
+
+JNIEXPORT jint JNICALL Java_SdKeystoreService_nativeIsEmpty(JNIEnv *, jclass) {
+  std::lock_guard<std::mutex> lock(g_mu);
+  if (!g_store) return 1;
+  try {
+    return g_store->list(g_uid, "").empty() ? 1 : 0;
+  } catch (...) {
+    return 1;
+  }
+}
+
+JNIEXPORT jbyteArray JNICALL Java_SdKeystoreService_nativeGenerateKey(
+    JNIEnv *env, jclass, jstring jalias, jintArray jtags, jlongArray jnums, jobjectArray jblobs,
+    jbyteArray jentropy, jintArray jrc_out) {
+  auto set_rc = [&](int32_t rc) {
+    if (jrc_out && env->GetArrayLength(jrc_out) >= 1) {
+      jint v = rc;
+      env->SetIntArrayRegion(jrc_out, 0, 1, &v);
+    }
+  };
+  std::string alias = jstr_to_std(env, jalias);
+  auto req = parse_tag_arrays(env, jtags, jnums, jblobs);
+  auto entropy = jbytes_to_vec(env, jentropy);
+  if (!entropy.empty()) {
+    RAND_seed(entropy.data(), static_cast<int>(entropy.size()));
+    sd_keyblob::wipe_bytes(entropy.data(), entropy.size());
+  }
+
+  int64_t alg_v = -1, size_v = -1;
+  if (!get_first_num(req, KM_TAG_ALGORITHM, &alg_v)) {
+    set_rc(KM_ERROR_UNSUPPORTED_ALGORITHM);
+    return nullptr;
+  }
+  uint32_t alg = static_cast<uint32_t>(alg_v);
+  KeyRecord rec;
+  rec.algorithm = alg;
+  uint32_t key_bits = 0;
+
+  if (alg == KM_ALGORITHM_AES) {
+    if (!get_first_num(req, KM_TAG_KEY_SIZE, &size_v)) size_v = 256;
+    if (size_v != 128 && size_v != 192 && size_v != 256) {
+      set_rc(KM_ERROR_UNSUPPORTED_KEY_SIZE);
+      return nullptr;
+    }
+    key_bits = static_cast<uint32_t>(size_v);
+    rec.material.resize(key_bits / 8);
+    if (RAND_bytes(rec.material.data(), static_cast<int>(rec.material.size())) != 1) {
+      set_rc(KS_SYSTEM_ERROR);
+      return nullptr;
+    }
+    if (has_enum_val(req, KM_TAG_BLOCK_MODE, KM_MODE_GCM)) {
+      int64_t min_mac = 0;
+      if (!get_first_num(req, KM_TAG_MIN_MAC_LENGTH, &min_mac)) {
+        set_rc(KM_ERROR_MISSING_MIN_MAC_LENGTH);
+        return nullptr;
+      }
+      if (min_mac < 96 || min_mac > 128 || (min_mac % 8) != 0) {
+        set_rc(KM_ERROR_UNSUPPORTED_MIN_MAC_LENGTH);
+        return nullptr;
+      }
+    }
+  } else if (alg == KM_ALGORITHM_HMAC) {
+    if (!get_first_num(req, KM_TAG_KEY_SIZE, &size_v)) size_v = 256;
+    if (size_v < 64 || size_v > 1024 || (size_v % 8) != 0) {
+      set_rc(KM_ERROR_UNSUPPORTED_KEY_SIZE);
+      return nullptr;
+    }
+    int64_t min_mac = 0;
+    if (!get_first_num(req, KM_TAG_MIN_MAC_LENGTH, &min_mac)) {
+      set_rc(KM_ERROR_MISSING_MIN_MAC_LENGTH);
+      return nullptr;
+    }
+    if (min_mac < 64 || (min_mac % 8) != 0) {
+      set_rc(KM_ERROR_UNSUPPORTED_MIN_MAC_LENGTH);
+      return nullptr;
+    }
+    key_bits = static_cast<uint32_t>(size_v);
+    rec.material.resize(key_bits / 8);
+    if (RAND_bytes(rec.material.data(), static_cast<int>(rec.material.size())) != 1) {
+      set_rc(KS_SYSTEM_ERROR);
+      return nullptr;
+    }
+  } else if (alg == KM_ALGORITHM_RSA) {
+    if (!get_first_num(req, KM_TAG_KEY_SIZE, &size_v)) size_v = 2048;
+    if (size_v != 1024 && size_v != 2048 && size_v != 3072 && size_v != 4096) {
+      set_rc(KM_ERROR_UNSUPPORTED_KEY_SIZE);
+      return nullptr;
+    }
+    int64_t pub_exp = 65537;
+    (void)get_first_num(req, KM_TAG_RSA_PUBLIC_EXPONENT, &pub_exp);
+    if (pub_exp < 3 || (pub_exp & 1) == 0) pub_exp = 65537;
+    key_bits = static_cast<uint32_t>(size_v);
+
+    EVP_PKEY_CTX *kctx = EVP_PKEY_CTX_new_id(EVP_PKEY_RSA, nullptr);
+    EVP_PKEY *pkey = nullptr;
+    BIGNUM *e_bn = BN_new();
+    bool ok = kctx && e_bn && BN_set_word(e_bn, static_cast<BN_ULONG>(pub_exp)) == 1 &&
+              EVP_PKEY_keygen_init(kctx) > 0 &&
+              EVP_PKEY_CTX_set_rsa_keygen_bits(kctx, static_cast<int>(key_bits)) > 0 &&
+              EVP_PKEY_CTX_set1_rsa_keygen_pubexp(kctx, e_bn) > 0 &&
+              EVP_PKEY_keygen(kctx, &pkey) > 0 && pkey &&
+              pkey_to_pkcs8(pkey, &rec.material);
+    if (e_bn) BN_free(e_bn);
+    if (pkey) EVP_PKEY_free(pkey);
+    if (kctx) EVP_PKEY_CTX_free(kctx);
+    if (!ok) {
+      set_rc(KS_SYSTEM_ERROR);
+      return nullptr;
+    }
+    if (!has_tag(req, KM_TAG_RSA_PUBLIC_EXPONENT)) {
+      rec.sw_enforced.push_back({KM_TAG_RSA_PUBLIC_EXPONENT, pub_exp, {}});
+    }
+  } else if (alg == KM_ALGORITHM_EC) {
+    if (!get_first_num(req, KM_TAG_KEY_SIZE, &size_v)) size_v = 256;
+    int nid = ec_nid_for_bits(static_cast<uint32_t>(size_v));
+    if (nid == NID_undef) {
+      set_rc(KM_ERROR_UNSUPPORTED_KEY_SIZE);
+      return nullptr;
+    }
+    key_bits = static_cast<uint32_t>(size_v);
+    EVP_PKEY_CTX *kctx = EVP_PKEY_CTX_new_id(EVP_PKEY_EC, nullptr);
+    EVP_PKEY *pkey = nullptr;
+    bool ok = kctx && EVP_PKEY_keygen_init(kctx) > 0 &&
+              EVP_PKEY_CTX_set_ec_paramgen_curve_nid(kctx, nid) > 0 &&
+              EVP_PKEY_keygen(kctx, &pkey) > 0 && pkey &&
+              pkey_to_pkcs8(pkey, &rec.material);
+    if (pkey) EVP_PKEY_free(pkey);
+    if (kctx) EVP_PKEY_CTX_free(kctx);
+    if (!ok) {
+      set_rc(KS_SYSTEM_ERROR);
+      return nullptr;
+    }
+  } else {
+    set_rc(KM_ERROR_UNSUPPORTED_ALGORITHM);
+    return nullptr;
+  }
+
+  add_base_chars(rec.sw_enforced, req, alg, key_bits, KM_ORIGIN_GENERATED);
+  std::lock_guard<std::mutex> lock(g_mu);
+  int32_t rc = save_key_record_locked(alias, rec);
+  set_rc(rc);
+  return rc == KS_NO_ERROR ? pack_tags_jbytes(env, rec.sw_enforced) : nullptr;
+}
+
+JNIEXPORT jbyteArray JNICALL Java_SdKeystoreService_nativeImportKey(
+    JNIEnv *env, jclass, jstring jalias, jintArray jtags, jlongArray jnums, jobjectArray jblobs,
+    jint format, jbyteArray jdata, jintArray jrc_out) {
+  auto set_rc = [&](int32_t rc) {
+    if (jrc_out && env->GetArrayLength(jrc_out) >= 1) {
+      jint v = rc;
+      env->SetIntArrayRegion(jrc_out, 0, 1, &v);
+    }
+  };
+  std::string alias = jstr_to_std(env, jalias);
+  auto req = parse_tag_arrays(env, jtags, jnums, jblobs);
+  auto data = jbytes_to_vec(env, jdata);
+  if (data.empty()) {
+    set_rc(KM_ERROR_INVALID_ARGUMENT);
+    return nullptr;
+  }
+  int64_t alg_v = -1;
+  if (!get_first_num(req, KM_TAG_ALGORITHM, &alg_v)) {
+    set_rc(KM_ERROR_UNSUPPORTED_ALGORITHM);
+    return nullptr;
+  }
+  uint32_t alg = static_cast<uint32_t>(alg_v);
+  KeyRecord rec;
+  rec.algorithm = alg;
+  uint32_t key_bits = 0;
+
+  if (alg == KM_ALGORITHM_AES) {
+    if (static_cast<uint32_t>(format) != KM_KEY_FORMAT_RAW) {
+      set_rc(KM_ERROR_UNSUPPORTED_KEY_FORMAT);
+      return nullptr;
+    }
+    if (data.size() != 16 && data.size() != 24 && data.size() != 32) {
+      set_rc(KM_ERROR_UNSUPPORTED_KEY_SIZE);
+      return nullptr;
+    }
+    key_bits = static_cast<uint32_t>(data.size() * 8);
+    rec.material = std::move(data);
+  } else if (alg == KM_ALGORITHM_HMAC) {
+    if (static_cast<uint32_t>(format) != KM_KEY_FORMAT_RAW) {
+      set_rc(KM_ERROR_UNSUPPORTED_KEY_FORMAT);
+      return nullptr;
+    }
+    if (data.size() < 8 || data.size() > 128) {
+      set_rc(KM_ERROR_UNSUPPORTED_KEY_SIZE);
+      return nullptr;
+    }
+    key_bits = static_cast<uint32_t>(data.size() * 8);
+    rec.material = std::move(data);
+  } else if (alg == KM_ALGORITHM_RSA || alg == KM_ALGORITHM_EC) {
+    if (static_cast<uint32_t>(format) != KM_KEY_FORMAT_PKCS8) {
+      set_rc(KM_ERROR_UNSUPPORTED_KEY_FORMAT);
+      return nullptr;
+    }
+    EVP_PKEY *pkey = pkcs8_to_pkey(data);
+    if (!pkey) {
+      set_rc(KM_ERROR_INVALID_ARGUMENT);
+      return nullptr;
+    }
+    int base_id = EVP_PKEY_get_base_id(pkey);
+    bool match = (alg == KM_ALGORITHM_RSA && base_id == EVP_PKEY_RSA) ||
+                 (alg == KM_ALGORITHM_EC && base_id == EVP_PKEY_EC);
+    if (!match) {
+      EVP_PKEY_free(pkey);
+      set_rc(KM_ERROR_INVALID_ARGUMENT);
+      return nullptr;
+    }
+    key_bits = static_cast<uint32_t>(EVP_PKEY_get_bits(pkey));
+    bool ok = pkey_to_pkcs8(pkey, &rec.material);
+    EVP_PKEY_free(pkey);
+    if (!ok) {
+      set_rc(KS_SYSTEM_ERROR);
+      return nullptr;
+    }
+  } else {
+    set_rc(KM_ERROR_UNSUPPORTED_ALGORITHM);
+    return nullptr;
+  }
+
+  add_base_chars(rec.sw_enforced, req, alg, key_bits, KM_ORIGIN_IMPORTED);
+  std::lock_guard<std::mutex> lock(g_mu);
+  int32_t rc = save_key_record_locked(alias, rec);
+  set_rc(rc);
+  return rc == KS_NO_ERROR ? pack_tags_jbytes(env, rec.sw_enforced) : nullptr;
+}
+
+JNIEXPORT jbyteArray JNICALL Java_SdKeystoreService_nativeGetKeyCharacteristics(
+    JNIEnv *env, jclass, jstring jalias, jintArray jrc_out) {
+  auto set_rc = [&](int32_t rc) {
+    if (jrc_out && env->GetArrayLength(jrc_out) >= 1) {
+      jint v = rc;
+      env->SetIntArrayRegion(jrc_out, 0, 1, &v);
+    }
+  };
+  std::string alias = jstr_to_std(env, jalias);
+  std::lock_guard<std::mutex> lock(g_mu);
+  KeyRecord rec;
+  int32_t rc = load_key_record_locked(alias, &rec);
+  set_rc(rc);
+  return rc == KS_NO_ERROR ? pack_tags_jbytes(env, rec.sw_enforced) : nullptr;
+}
+
+JNIEXPORT jbyteArray JNICALL Java_SdKeystoreService_nativeExportKey(
+    JNIEnv *env, jclass, jstring jalias, jint format, jintArray jrc_out) {
+  auto set_rc = [&](int32_t rc) {
+    if (jrc_out && env->GetArrayLength(jrc_out) >= 1) {
+      jint v = rc;
+      env->SetIntArrayRegion(jrc_out, 0, 1, &v);
+    }
+  };
+  if (static_cast<uint32_t>(format) != KM_KEY_FORMAT_X509) {
+    set_rc(KM_ERROR_UNSUPPORTED_KEY_FORMAT);
+    return nullptr;
+  }
+  std::string alias = jstr_to_std(env, jalias);
+  KeyRecord rec;
+  {
+    std::lock_guard<std::mutex> lock(g_mu);
+    int32_t rc = load_key_record_locked(alias, &rec);
+    if (rc != KS_NO_ERROR) {
+      set_rc(rc);
+      return nullptr;
+    }
+  }
+  if (rec.algorithm != KM_ALGORITHM_RSA && rec.algorithm != KM_ALGORITHM_EC) {
+    set_rc(KM_ERROR_UNSUPPORTED_ALGORITHM);
+    return nullptr;
+  }
+  EVP_PKEY *pkey = pkcs8_to_pkey(rec.material);
+  if (!pkey) {
+    set_rc(KM_ERROR_INVALID_KEY_BLOB);
+    return nullptr;
+  }
+  std::vector<uint8_t> spki;
+  bool ok = pkey_to_x509_spki(pkey, &spki);
+  EVP_PKEY_free(pkey);
+  if (!ok) {
+    set_rc(KS_SYSTEM_ERROR);
+    return nullptr;
+  }
+  set_rc(KS_NO_ERROR);
+  return vec_to_jbytes(env, spki);
+}
+
+JNIEXPORT jbyteArray JNICALL Java_SdKeystoreService_nativeBegin(
+    JNIEnv *env, jclass, jstring jalias, jint jpurpose, jboolean jpruneable,
+    jintArray jtags, jlongArray jnums, jobjectArray jblobs, jbyteArray jentropy) {
+  std::string alias = jstr_to_std(env, jalias);
+  auto op_params = parse_tag_arrays(env, jtags, jnums, jblobs);
+  auto entropy = jbytes_to_vec(env, jentropy);
+  if (!entropy.empty()) {
+    RAND_seed(entropy.data(), static_cast<int>(entropy.size()));
+    sd_keyblob::wipe_bytes(entropy.data(), entropy.size());
+  }
+
+  uint32_t purpose = static_cast<uint32_t>(jpurpose);
+  std::lock_guard<std::mutex> lock(g_mu);
+  KeyRecord rec;
+  int32_t rc = load_key_record_locked(alias, &rec);
+  if (rc != KS_NO_ERROR) {
+    return pack_op_result(env, rc, 0, 0, {}, {});
+  }
+  int32_t auth_rc = authorize_key_dates_and_purpose(rec, purpose, op_params);
+  if (auth_rc != 0) {
+    return pack_op_result(env, auth_rc, 0, 0, {}, {});
+  }
+
+  auto op = std::make_unique<ActiveOp>();
+  op->algorithm = rec.algorithm;
+  op->purpose = purpose;
+  op->pruneable = (jpruneable == JNI_TRUE);
+  op->key_material = rec.material;
+  std::vector<TagParam> out_params;
+
+  if (rec.algorithm == KM_ALGORITHM_AES) {
+    int64_t mode_v = -1, pad_v = KM_PAD_NONE;
+    if (!get_first_num(op_params, KM_TAG_BLOCK_MODE, &mode_v)) {
+      if (!get_first_num(rec.sw_enforced, KM_TAG_BLOCK_MODE, &mode_v)) {
+        return pack_op_result(env, KM_ERROR_UNSUPPORTED_BLOCK_MODE, 0, 0, {}, {});
+      }
+    }
+    if (!has_enum_val(rec.sw_enforced, KM_TAG_BLOCK_MODE, static_cast<uint32_t>(mode_v))) {
+      return pack_op_result(env, KM_ERROR_INCOMPATIBLE_BLOCK_MODE, 0, 0, {}, {});
+    }
+    if (!get_first_num(op_params, KM_TAG_PADDING, &pad_v)) {
+      if (!get_first_num(rec.sw_enforced, KM_TAG_PADDING, &pad_v)) pad_v = KM_PAD_NONE;
+    }
+    if (has_tag(rec.sw_enforced, KM_TAG_PADDING) &&
+        !has_enum_val(rec.sw_enforced, KM_TAG_PADDING, static_cast<uint32_t>(pad_v))) {
+      return pack_op_result(env, KM_ERROR_INCOMPATIBLE_PADDING_MODE, 0, 0, {}, {});
+    }
+    op->block_mode = static_cast<uint32_t>(mode_v);
+    op->padding = static_cast<uint32_t>(pad_v);
+    const EVP_CIPHER *cipher = aes_cipher_for(rec.material.size(), op->block_mode);
+    if (!cipher) return pack_op_result(env, KM_ERROR_UNSUPPORTED_BLOCK_MODE, 0, 0, {}, {});
+
+    size_t iv_len = (op->block_mode == KM_MODE_GCM) ? 12 : (op->block_mode == KM_MODE_ECB ? 0 : 16);
+    if (op->block_mode == KM_MODE_GCM) {
+      int64_t mac_bits = 128;
+      int64_t min_mac_bits = 96;
+      (void)get_first_num(rec.sw_enforced, KM_TAG_MIN_MAC_LENGTH, &min_mac_bits);
+      if (!get_first_num(op_params, KM_TAG_MAC_LENGTH, &mac_bits)) {
+        if (purpose == KM_PURPOSE_ENCRYPT) {
+          return pack_op_result(env, KM_ERROR_MISSING_MAC_LENGTH, 0, 0, {}, {});
+        }
+        mac_bits = 128;
+      }
+      if (mac_bits < min_mac_bits || mac_bits > 128 || (mac_bits % 8) != 0) {
+        return pack_op_result(env, KM_ERROR_INVALID_MAC_LENGTH, 0, 0, {}, {});
+      }
+      op->mac_length_bytes = static_cast<uint32_t>(mac_bits / 8);
+    }
+
+    if (iv_len > 0) {
+      std::vector<uint8_t> provided_iv;
+      if (get_first_bytes(op_params, KM_TAG_NONCE, &provided_iv)) {
+        if (provided_iv.size() != iv_len) {
+          return pack_op_result(env, KM_ERROR_INVALID_NONCE, 0, 0, {}, {});
+        }
+        op->nonce = std::move(provided_iv);
+      } else if (purpose == KM_PURPOSE_ENCRYPT) {
+        op->nonce.resize(iv_len);
+        if (RAND_bytes(op->nonce.data(), static_cast<int>(iv_len)) != 1) {
+          return pack_op_result(env, KS_SYSTEM_ERROR, 0, 0, {}, {});
+        }
+        out_params.push_back({KM_TAG_NONCE, 0, op->nonce});
+      } else {
+        return pack_op_result(env, KM_ERROR_MISSING_NONCE, 0, 0, {}, {});
+      }
+    }
+
+    op->cipher_ctx = EVP_CIPHER_CTX_new();
+    if (!op->cipher_ctx) return pack_op_result(env, KS_SYSTEM_ERROR, 0, 0, {}, {});
+    int enc = (purpose == KM_PURPOSE_ENCRYPT) ? 1 : 0;
+    if (EVP_CipherInit_ex(op->cipher_ctx, cipher, nullptr, nullptr, nullptr, enc) != 1) {
+      return pack_op_result(env, KS_SYSTEM_ERROR, 0, 0, {}, {});
+    }
+    if (op->block_mode == KM_MODE_GCM) {
+      if (EVP_CIPHER_CTX_ctrl(op->cipher_ctx, EVP_CTRL_GCM_SET_IVLEN,
+                              static_cast<int>(op->nonce.size()), nullptr) != 1) {
+        return pack_op_result(env, KS_SYSTEM_ERROR, 0, 0, {}, {});
+      }
+    }
+    if (EVP_CipherInit_ex(op->cipher_ctx, nullptr, nullptr, rec.material.data(),
+                          op->nonce.empty() ? nullptr : op->nonce.data(), enc) != 1) {
+      return pack_op_result(env, KS_SYSTEM_ERROR, 0, 0, {}, {});
+    }
+    if (op->block_mode == KM_MODE_CBC || op->block_mode == KM_MODE_ECB) {
+      EVP_CIPHER_CTX_set_padding(op->cipher_ctx, op->padding == KM_PAD_PKCS7 ? 1 : 0);
+    }
+    std::vector<uint8_t> aad;
+    if (op->block_mode == KM_MODE_GCM && get_first_bytes(op_params, KM_TAG_ASSOCIATED_DATA, &aad) &&
+        !aad.empty()) {
+      int outl = 0;
+      if (EVP_CipherUpdate(op->cipher_ctx, nullptr, &outl, aad.data(),
+                           static_cast<int>(aad.size())) != 1) {
+        return pack_op_result(env, KS_SYSTEM_ERROR, 0, 0, {}, {});
+      }
+    }
+  } else if (rec.algorithm == KM_ALGORITHM_HMAC) {
+    int64_t dig_v = -1;
+    if (!get_first_num(op_params, KM_TAG_DIGEST, &dig_v)) {
+      if (!get_first_num(rec.sw_enforced, KM_TAG_DIGEST, &dig_v)) {
+        return pack_op_result(env, KM_ERROR_UNSUPPORTED_DIGEST, 0, 0, {}, {});
+      }
+    }
+    if (!has_enum_val(rec.sw_enforced, KM_TAG_DIGEST, static_cast<uint32_t>(dig_v))) {
+      return pack_op_result(env, KM_ERROR_INCOMPATIBLE_DIGEST, 0, 0, {}, {});
+    }
+    op->digest = static_cast<uint32_t>(dig_v);
+    const char *dname = hmac_md_name(op->digest);
+    uint32_t full_bytes = digest_size_bytes(op->digest);
+    if (!dname || full_bytes == 0) {
+      return pack_op_result(env, KM_ERROR_UNSUPPORTED_DIGEST, 0, 0, {}, {});
+    }
+    int64_t min_mac_bits = 64;
+    (void)get_first_num(rec.sw_enforced, KM_TAG_MIN_MAC_LENGTH, &min_mac_bits);
+    int64_t mac_bits = static_cast<int64_t>(full_bytes * 8);
+    if (purpose == KM_PURPOSE_SIGN) {
+      if (!get_first_num(op_params, KM_TAG_MAC_LENGTH, &mac_bits)) {
+        return pack_op_result(env, KM_ERROR_MISSING_MAC_LENGTH, 0, 0, {}, {});
+      }
+      if (mac_bits < min_mac_bits || mac_bits > static_cast<int64_t>(full_bytes * 8) ||
+          (mac_bits % 8) != 0) {
+        return pack_op_result(env, KM_ERROR_INVALID_MAC_LENGTH, 0, 0, {}, {});
+      }
+    }
+    op->mac_length_bytes = static_cast<uint32_t>(mac_bits / 8);
+    op->hmac_alg = EVP_MAC_fetch(nullptr, "HMAC", nullptr);
+    op->hmac_ctx = op->hmac_alg ? EVP_MAC_CTX_new(op->hmac_alg) : nullptr;
+    if (!op->hmac_ctx) return pack_op_result(env, KS_SYSTEM_ERROR, 0, 0, {}, {});
+    OSSL_PARAM params[2];
+    params[0] = OSSL_PARAM_construct_utf8_string(OSSL_MAC_PARAM_DIGEST,
+                                                 const_cast<char *>(dname), 0);
+    params[1] = OSSL_PARAM_construct_end();
+    if (EVP_MAC_init(op->hmac_ctx, rec.material.data(), rec.material.size(), params) != 1) {
+      return pack_op_result(env, KS_SYSTEM_ERROR, 0, 0, {}, {});
+    }
+  } else if (rec.algorithm == KM_ALGORITHM_RSA || rec.algorithm == KM_ALGORITHM_EC) {
+    op->pkey = pkcs8_to_pkey(rec.material);
+    if (!op->pkey) return pack_op_result(env, KM_ERROR_INVALID_KEY_BLOB, 0, 0, {}, {});
+    int64_t dig_v = KM_DIGEST_NONE, pad_v = KM_PAD_NONE;
+    if (!get_first_num(op_params, KM_TAG_DIGEST, &dig_v)) {
+      if (!get_first_num(rec.sw_enforced, KM_TAG_DIGEST, &dig_v)) dig_v = KM_DIGEST_NONE;
+    }
+    if (has_tag(rec.sw_enforced, KM_TAG_DIGEST) &&
+        !has_enum_val(rec.sw_enforced, KM_TAG_DIGEST, static_cast<uint32_t>(dig_v))) {
+      return pack_op_result(env, KM_ERROR_INCOMPATIBLE_DIGEST, 0, 0, {}, {});
+    }
+    op->digest = static_cast<uint32_t>(dig_v);
+    if (rec.algorithm == KM_ALGORITHM_RSA) {
+      if (!get_first_num(op_params, KM_TAG_PADDING, &pad_v)) {
+        if (!get_first_num(rec.sw_enforced, KM_TAG_PADDING, &pad_v)) pad_v = KM_PAD_NONE;
+      }
+      if (has_tag(rec.sw_enforced, KM_TAG_PADDING) &&
+          !has_enum_val(rec.sw_enforced, KM_TAG_PADDING, static_cast<uint32_t>(pad_v))) {
+        return pack_op_result(env, KM_ERROR_INCOMPATIBLE_PADDING_MODE, 0, 0, {}, {});
+      }
+      op->padding = static_cast<uint32_t>(pad_v);
+    }
+    // Streaming digest sign/verify when digest != NONE
+    if ((purpose == KM_PURPOSE_SIGN || purpose == KM_PURPOSE_VERIFY) &&
+        op->digest != KM_DIGEST_NONE) {
+      const EVP_MD *md = evp_md_for(op->digest);
+      if (!md) return pack_op_result(env, KM_ERROR_UNSUPPORTED_DIGEST, 0, 0, {}, {});
+      op->md_ctx = EVP_MD_CTX_new();
+      if (!op->md_ctx) return pack_op_result(env, KS_SYSTEM_ERROR, 0, 0, {}, {});
+      EVP_PKEY_CTX *pctx = nullptr;
+      int ok = (purpose == KM_PURPOSE_SIGN)
+                   ? EVP_DigestSignInit(op->md_ctx, &pctx, md, nullptr, op->pkey)
+                   : EVP_DigestVerifyInit(op->md_ctx, &pctx, md, nullptr, op->pkey);
+      if (ok != 1 || !pctx) return pack_op_result(env, KS_SYSTEM_ERROR, 0, 0, {}, {});
+      if (rec.algorithm == KM_ALGORITHM_RSA) {
+        int32_t prc = configure_rsa_pkey_ctx(pctx, op->padding, op->digest, true);
+        if (prc != 0) return pack_op_result(env, prc, 0, 0, {}, {});
+      }
+    }
+  } else {
+    return pack_op_result(env, KM_ERROR_UNSUPPORTED_ALGORITHM, 0, 0, {}, {});
+  }
+
+  prune_ops_locked();
+  if (g_ops.size() >= kMaxActiveOps) {
+    return pack_op_result(env, KM_ERROR_TOO_MANY_OPERATIONS, 0, 0, {}, {});
+  }
+  int64_t handle = g_next_handle.fetch_add(1, std::memory_order_relaxed);
+  op->handle = handle;
+  g_ops[handle] = std::move(op);
+  g_op_order.push_back(handle);
+  return pack_op_result(env, KS_NO_ERROR, handle, 0, {}, out_params);
+}
+
+JNIEXPORT jbyteArray JNICALL Java_SdKeystoreService_nativeUpdate(
+    JNIEnv *env, jclass, jlong jhandle, jintArray jtags, jlongArray jnums, jobjectArray jblobs,
+    jbyteArray jinput) {
+  auto op_params = parse_tag_arrays(env, jtags, jnums, jblobs);
+  auto input = jbytes_to_vec(env, jinput);
+  std::lock_guard<std::mutex> lock(g_mu);
+  auto it = g_ops.find(static_cast<int64_t>(jhandle));
+  if (it == g_ops.end()) {
+    return pack_op_result(env, KM_ERROR_INVALID_OPERATION_HANDLE, 0, 0, {}, {});
+  }
+  ActiveOp *op = it->second.get();
+  std::vector<uint8_t> output;
+  int32_t consumed = static_cast<int32_t>(input.size());
+
+  if (op->algorithm == KM_ALGORITHM_AES) {
+    std::vector<uint8_t> aad;
+    if (op->block_mode == KM_MODE_GCM && get_first_bytes(op_params, KM_TAG_ASSOCIATED_DATA, &aad) &&
+        !aad.empty()) {
+      int outl = 0;
+      if (EVP_CipherUpdate(op->cipher_ctx, nullptr, &outl, aad.data(),
+                           static_cast<int>(aad.size())) != 1) {
+        return pack_op_result(env, KS_SYSTEM_ERROR, 0, 0, {}, {});
+      }
+    }
+    if (!input.empty()) {
+      if (op->block_mode == KM_MODE_GCM && op->purpose == KM_PURPOSE_DECRYPT) {
+        // Hold back trailing mac_length_bytes until finish() so we can verify the GCM tag.
+        op->buffered.insert(op->buffered.end(), input.begin(), input.end());
+        if (op->buffered.size() > op->mac_length_bytes) {
+          size_t avail = op->buffered.size() - op->mac_length_bytes;
+          output.resize(avail + 16);
+          int outl = 0;
+          if (EVP_CipherUpdate(op->cipher_ctx, output.data(), &outl, op->buffered.data(),
+                               static_cast<int>(avail)) != 1) {
+            return pack_op_result(env, KS_SYSTEM_ERROR, 0, 0, {}, {});
+          }
+          output.resize(static_cast<size_t>(outl));
+          op->buffered.erase(op->buffered.begin(), op->buffered.begin() + static_cast<ptrdiff_t>(avail));
+        }
+      } else {
+        output.resize(input.size() + 32);
+        int outl = 0;
+        if (EVP_CipherUpdate(op->cipher_ctx, output.data(), &outl, input.data(),
+                             static_cast<int>(input.size())) != 1) {
+          return pack_op_result(env, KS_SYSTEM_ERROR, 0, 0, {}, {});
+        }
+        output.resize(static_cast<size_t>(outl));
+      }
+    }
+  } else if (op->algorithm == KM_ALGORITHM_HMAC) {
+    if (!input.empty() && EVP_MAC_update(op->hmac_ctx, input.data(), input.size()) != 1) {
+      return pack_op_result(env, KS_SYSTEM_ERROR, 0, 0, {}, {});
+    }
+  } else if (op->md_ctx) {
+    if (!input.empty()) {
+      int ok = (op->purpose == KM_PURPOSE_SIGN)
+                   ? EVP_DigestSignUpdate(op->md_ctx, input.data(), input.size())
+                   : EVP_DigestVerifyUpdate(op->md_ctx, input.data(), input.size());
+      if (ok != 1) return pack_op_result(env, KS_SYSTEM_ERROR, 0, 0, {}, {});
+    }
+  } else {
+    // Buffered path (RSA encrypt/decrypt, RSA/ECDSA with KM_DIGEST_NONE)
+    if (op->buffered.size() + input.size() > 65536) {
+      return pack_op_result(env, KM_ERROR_INVALID_INPUT_LENGTH, 0, 0, {}, {});
+    }
+    op->buffered.insert(op->buffered.end(), input.begin(), input.end());
+  }
+
+  return pack_op_result(env, KS_NO_ERROR, op->handle, consumed, output, {});
+}
+
+JNIEXPORT jbyteArray JNICALL Java_SdKeystoreService_nativeFinish(
+    JNIEnv *env, jclass, jlong jhandle, jintArray jtags, jlongArray jnums, jobjectArray jblobs,
+    jbyteArray jinput, jbyteArray jsig) {
+  auto op_params = parse_tag_arrays(env, jtags, jnums, jblobs);
+  auto input = jbytes_to_vec(env, jinput);
+  auto sig = jbytes_to_vec(env, jsig);
+
+  std::unique_ptr<ActiveOp> op;
+  {
+    std::lock_guard<std::mutex> lock(g_mu);
+    auto it = g_ops.find(static_cast<int64_t>(jhandle));
+    if (it == g_ops.end()) {
+      return pack_op_result(env, KM_ERROR_INVALID_OPERATION_HANDLE, 0, 0, {}, {});
+    }
+    op = std::move(it->second);
+    g_ops.erase(it);
+    auto oit = std::find(g_op_order.begin(), g_op_order.end(), static_cast<int64_t>(jhandle));
+    if (oit != g_op_order.end()) g_op_order.erase(oit);
+  }
+
+  std::vector<uint8_t> output;
+  int32_t consumed = static_cast<int32_t>(input.size());
+
+  if (op->algorithm == KM_ALGORITHM_AES) {
+    std::vector<uint8_t> aad;
+    if (op->block_mode == KM_MODE_GCM && get_first_bytes(op_params, KM_TAG_ASSOCIATED_DATA, &aad) &&
+        !aad.empty()) {
+      int outl = 0;
+      if (EVP_CipherUpdate(op->cipher_ctx, nullptr, &outl, aad.data(),
+                           static_cast<int>(aad.size())) != 1) {
+        return pack_op_result(env, KS_SYSTEM_ERROR, 0, 0, {}, {});
+      }
+    }
+    if (op->block_mode == KM_MODE_GCM && op->purpose == KM_PURPOSE_DECRYPT) {
+      op->buffered.insert(op->buffered.end(), input.begin(), input.end());
+      if (op->buffered.size() < op->mac_length_bytes) {
+        return pack_op_result(env, KM_ERROR_INVALID_INPUT_LENGTH, 0, 0, {}, {});
+      }
+      size_t pt_len = op->buffered.size() - op->mac_length_bytes;
+      output.resize(pt_len + 32);
+      int outl1 = 0, outl2 = 0;
+      if (pt_len > 0 &&
+          EVP_CipherUpdate(op->cipher_ctx, output.data(), &outl1, op->buffered.data(),
+                           static_cast<int>(pt_len)) != 1) {
+        return pack_op_result(env, KS_SYSTEM_ERROR, 0, 0, {}, {});
+      }
+      if (EVP_CIPHER_CTX_ctrl(op->cipher_ctx, EVP_CTRL_GCM_SET_TAG,
+                              static_cast<int>(op->mac_length_bytes),
+                              op->buffered.data() + pt_len) != 1) {
+        return pack_op_result(env, KS_SYSTEM_ERROR, 0, 0, {}, {});
+      }
+      if (EVP_CipherFinal_ex(op->cipher_ctx, output.data() + outl1, &outl2) != 1) {
+        return pack_op_result(env, KM_ERROR_VERIFICATION_FAILED, 0, 0, {}, {});
+      }
+      output.resize(static_cast<size_t>(outl1 + outl2));
+    } else {
+      output.resize(input.size() + 64);
+      int outl1 = 0, outl2 = 0;
+      if (!input.empty() &&
+          EVP_CipherUpdate(op->cipher_ctx, output.data(), &outl1, input.data(),
+                           static_cast<int>(input.size())) != 1) {
+        return pack_op_result(env, KM_ERROR_INVALID_INPUT_LENGTH, 0, 0, {}, {});
+      }
+      if (EVP_CipherFinal_ex(op->cipher_ctx, output.data() + outl1, &outl2) != 1) {
+        return pack_op_result(env, KM_ERROR_INVALID_INPUT_LENGTH, 0, 0, {}, {});
+      }
+      output.resize(static_cast<size_t>(outl1 + outl2));
+      if (op->block_mode == KM_MODE_GCM && op->purpose == KM_PURPOSE_ENCRYPT) {
+        std::vector<uint8_t> tag(op->mac_length_bytes);
+        if (EVP_CIPHER_CTX_ctrl(op->cipher_ctx, EVP_CTRL_GCM_GET_TAG,
+                                static_cast<int>(op->mac_length_bytes), tag.data()) != 1) {
+          return pack_op_result(env, KS_SYSTEM_ERROR, 0, 0, {}, {});
+        }
+        output.insert(output.end(), tag.begin(), tag.end());
+      }
+    }
+  } else if (op->algorithm == KM_ALGORITHM_HMAC) {
+    if (!input.empty() && EVP_MAC_update(op->hmac_ctx, input.data(), input.size()) != 1) {
+      return pack_op_result(env, KS_SYSTEM_ERROR, 0, 0, {}, {});
+    }
+    uint8_t full[64];
+    size_t outl = sizeof(full);
+    if (EVP_MAC_final(op->hmac_ctx, full, &outl, sizeof(full)) != 1) {
+      return pack_op_result(env, KS_SYSTEM_ERROR, 0, 0, {}, {});
+    }
+    if (op->purpose == KM_PURPOSE_SIGN) {
+      size_t want = std::min<size_t>(outl, op->mac_length_bytes);
+      output.assign(full, full + want);
+    } else {
+      if (sig.empty() || sig.size() > outl || CRYPTO_memcmp(full, sig.data(), sig.size()) != 0) {
+        sd_keyblob::wipe_bytes(full, sizeof(full));
+        return pack_op_result(env, KM_ERROR_VERIFICATION_FAILED, 0, 0, {}, {});
+      }
+    }
+    sd_keyblob::wipe_bytes(full, sizeof(full));
+  } else if (op->md_ctx) {
+    if (!input.empty()) {
+      int ok = (op->purpose == KM_PURPOSE_SIGN)
+                   ? EVP_DigestSignUpdate(op->md_ctx, input.data(), input.size())
+                   : EVP_DigestVerifyUpdate(op->md_ctx, input.data(), input.size());
+      if (ok != 1) return pack_op_result(env, KS_SYSTEM_ERROR, 0, 0, {}, {});
+    }
+    if (op->purpose == KM_PURPOSE_SIGN) {
+      size_t slen = 0;
+      if (EVP_DigestSignFinal(op->md_ctx, nullptr, &slen) != 1 || slen == 0) {
+        return pack_op_result(env, KS_SYSTEM_ERROR, 0, 0, {}, {});
+      }
+      output.resize(slen);
+      if (EVP_DigestSignFinal(op->md_ctx, output.data(), &slen) != 1) {
+        return pack_op_result(env, KS_SYSTEM_ERROR, 0, 0, {}, {});
+      }
+      output.resize(slen);
+    } else {
+      if (EVP_DigestVerifyFinal(op->md_ctx, sig.data(), sig.size()) != 1) {
+        return pack_op_result(env, KM_ERROR_VERIFICATION_FAILED, 0, 0, {}, {});
+      }
+    }
+  } else if (op->algorithm == KM_ALGORITHM_RSA || op->algorithm == KM_ALGORITHM_EC) {
+    op->buffered.insert(op->buffered.end(), input.begin(), input.end());
+    EVP_PKEY_CTX *pctx = EVP_PKEY_CTX_new(op->pkey, nullptr);
+    if (!pctx) return pack_op_result(env, KS_SYSTEM_ERROR, 0, 0, {}, {});
+    auto free_pctx = [&]() { EVP_PKEY_CTX_free(pctx); };
+
+    if (op->purpose == KM_PURPOSE_ENCRYPT || op->purpose == KM_PURPOSE_DECRYPT) {
+      if (op->algorithm != KM_ALGORITHM_RSA) {
+        free_pctx();
+        return pack_op_result(env, KM_ERROR_UNSUPPORTED_PURPOSE, 0, 0, {}, {});
+      }
+      int init_ok = (op->purpose == KM_PURPOSE_ENCRYPT) ? EVP_PKEY_encrypt_init(pctx)
+                                                        : EVP_PKEY_decrypt_init(pctx);
+      if (init_ok != 1) {
+        free_pctx();
+        return pack_op_result(env, KS_SYSTEM_ERROR, 0, 0, {}, {});
+      }
+      int32_t prc = configure_rsa_pkey_ctx(pctx, op->padding, op->digest, false);
+      if (prc != 0) {
+        free_pctx();
+        return pack_op_result(env, prc, 0, 0, {}, {});
+      }
+      size_t outl = 0;
+      int sz_ok = (op->purpose == KM_PURPOSE_ENCRYPT)
+                      ? EVP_PKEY_encrypt(pctx, nullptr, &outl, op->buffered.data(), op->buffered.size())
+                      : EVP_PKEY_decrypt(pctx, nullptr, &outl, op->buffered.data(), op->buffered.size());
+      if (sz_ok != 1 || outl == 0) {
+        free_pctx();
+        return pack_op_result(env, KM_ERROR_INVALID_INPUT_LENGTH, 0, 0, {}, {});
+      }
+      output.resize(outl);
+      int run_ok = (op->purpose == KM_PURPOSE_ENCRYPT)
+                       ? EVP_PKEY_encrypt(pctx, output.data(), &outl, op->buffered.data(), op->buffered.size())
+                       : EVP_PKEY_decrypt(pctx, output.data(), &outl, op->buffered.data(), op->buffered.size());
+      free_pctx();
+      if (run_ok != 1) {
+        return pack_op_result(env, KM_ERROR_INVALID_INPUT_LENGTH, 0, 0, {}, {});
+      }
+      output.resize(outl);
+    } else if (op->purpose == KM_PURPOSE_SIGN) {
+      if (EVP_PKEY_sign_init(pctx) != 1) {
+        free_pctx();
+        return pack_op_result(env, KS_SYSTEM_ERROR, 0, 0, {}, {});
+      }
+      if (op->algorithm == KM_ALGORITHM_RSA) {
+        int32_t prc = configure_rsa_pkey_ctx(pctx, op->padding, op->digest, true);
+        if (prc != 0) {
+          free_pctx();
+          return pack_op_result(env, prc, 0, 0, {}, {});
+        }
+      }
+      size_t slen = 0;
+      if (EVP_PKEY_sign(pctx, nullptr, &slen, op->buffered.data(), op->buffered.size()) != 1 ||
+          slen == 0) {
+        free_pctx();
+        return pack_op_result(env, KM_ERROR_INVALID_INPUT_LENGTH, 0, 0, {}, {});
+      }
+      output.resize(slen);
+      if (EVP_PKEY_sign(pctx, output.data(), &slen, op->buffered.data(), op->buffered.size()) != 1) {
+        free_pctx();
+        return pack_op_result(env, KM_ERROR_INVALID_INPUT_LENGTH, 0, 0, {}, {});
+      }
+      output.resize(slen);
+      free_pctx();
+    } else if (op->purpose == KM_PURPOSE_VERIFY) {
+      if (EVP_PKEY_verify_init(pctx) != 1) {
+        free_pctx();
+        return pack_op_result(env, KS_SYSTEM_ERROR, 0, 0, {}, {});
+      }
+      if (op->algorithm == KM_ALGORITHM_RSA) {
+        int32_t prc = configure_rsa_pkey_ctx(pctx, op->padding, op->digest, true);
+        if (prc != 0) {
+          free_pctx();
+          return pack_op_result(env, prc, 0, 0, {}, {});
+        }
+      }
+      int vrc = EVP_PKEY_verify(pctx, sig.data(), sig.size(),
+                                op->buffered.data(), op->buffered.size());
+      free_pctx();
+      if (vrc != 1) {
+        return pack_op_result(env, KM_ERROR_VERIFICATION_FAILED, 0, 0, {}, {});
+      }
+    } else {
+      free_pctx();
+      return pack_op_result(env, KM_ERROR_UNSUPPORTED_PURPOSE, 0, 0, {}, {});
+    }
+  } else {
+    return pack_op_result(env, KM_ERROR_UNIMPLEMENTED, 0, 0, {}, {});
+  }
+
+  return pack_op_result(env, KS_NO_ERROR, 0, consumed, output, {});
+}
+
+JNIEXPORT jint JNICALL Java_SdKeystoreService_nativeAbort(JNIEnv *, jclass, jlong jhandle) {
+  std::lock_guard<std::mutex> lock(g_mu);
+  auto it = g_ops.find(static_cast<int64_t>(jhandle));
+  if (it == g_ops.end()) return KM_ERROR_INVALID_OPERATION_HANDLE;
+  g_ops.erase(it);
+  auto oit = std::find(g_op_order.begin(), g_op_order.end(), static_cast<int64_t>(jhandle));
+  if (oit != g_op_order.end()) g_op_order.erase(oit);
+  return KS_NO_ERROR;
+}
+
+} // extern "C"

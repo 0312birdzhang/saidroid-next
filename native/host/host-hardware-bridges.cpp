@@ -1,9 +1,11 @@
 #include "host-common.hpp"
 #include "jni.h"
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <dlfcn.h>
 #include <gio/gio.h>
 #include <mutex>
 #include <string>
@@ -114,19 +116,45 @@ static jstring jstring_from_utf8(JNIEnv *e, const std::string &utf8) {
 }
 
 static bool query_geoclue_provider(GDBusConnection *bus, const char *service,
-                                   const char *path, bool fine, double out[6]) {
+                                   const char *path, bool fine, double out[9]) {
   GError *e = nullptr;
-  // Geoclue 0.12 requires AddReference + optional SetOptions before GetPosition
-  // so Hybris/Mlsdb activates GPS/network location instead of staying dormant (Incomplete #6).
+  // Geoclue 0.12 requires AddReference + optional SetOptions before GetPosition.
+  // Keep a short-lived reference cached across consecutive polls (15s TTL) so
+  // GPS lock is not torn down between updates.
+  static std::mutex ref_lock;
+  static std::string held_service;
+  static std::string held_path;
+  static std::chrono::steady_clock::time_point held_at;
   bool added_ref = false;
-  GVariant *ref_res = g_dbus_connection_call_sync(
-      bus, service, path, "org.freedesktop.Geoclue", "AddReference",
-      nullptr, nullptr, G_DBUS_CALL_FLAGS_NONE, 1500, nullptr, &e);
-  if (ref_res) {
-    added_ref = true;
-    g_variant_unref(ref_res);
-  } else {
-    g_clear_error(&e);
+  {
+    std::lock_guard<std::mutex> g(ref_lock);
+    auto now = std::chrono::steady_clock::now();
+    bool already = (held_service == service && held_path == path &&
+                    (now - held_at) < std::chrono::seconds(15));
+    if (!already) {
+      if (!held_service.empty()) {
+        g_dbus_connection_call(
+            bus, held_service.c_str(), held_path.c_str(),
+            "org.freedesktop.Geoclue", "RemoveReference",
+            nullptr, nullptr, G_DBUS_CALL_FLAGS_NONE, 800, nullptr, nullptr, nullptr);
+        held_service.clear();
+        held_path.clear();
+      }
+      GVariant *ref_res = g_dbus_connection_call_sync(
+          bus, service, path, "org.freedesktop.Geoclue", "AddReference",
+          nullptr, nullptr, G_DBUS_CALL_FLAGS_NONE, 1500, nullptr, &e);
+      if (ref_res) {
+        added_ref = true;
+        held_service = service;
+        held_path = path;
+        held_at = now;
+        g_variant_unref(ref_res);
+      } else {
+        g_clear_error(&e);
+      }
+    } else {
+      held_at = now;
+    }
   }
   if (added_ref) {
     GVariantBuilder opts;
@@ -144,11 +172,6 @@ static bool query_geoclue_provider(GDBusConnection *bus, const char *service,
       bus, service, path, "org.freedesktop.Geoclue.Position", "GetPosition",
       nullptr, G_VARIANT_TYPE("(iiddd(idd))"), G_DBUS_CALL_FLAGS_NONE, 2000,
       nullptr, &e);
-  if (added_ref) {
-    g_dbus_connection_call(
-        bus, service, path, "org.freedesktop.Geoclue", "RemoveReference",
-        nullptr, nullptr, G_DBUS_CALL_FLAGS_NONE, 800, nullptr, nullptr, nullptr);
-  }
   if (!res) {
     g_clear_error(&e);
     return false;
@@ -167,6 +190,32 @@ static bool query_geoclue_provider(GDBusConnection *bus, const char *service,
   out[3] = lon;
   out[4] = std::isfinite(alt) ? alt : 0.0;
   out[5] = (std::isfinite(horiz) && horiz > 0.0) ? horiz : 35.0;
+  out[6] = 0.0;
+  out[7] = 0.0;
+  out[8] = 0.0;
+
+  // Query optional Velocity interface (speed in knots per Geoclue 0.12 spec, direction in degrees).
+  GVariant *vel = g_dbus_connection_call_sync(
+      bus, service, path, "org.freedesktop.Geoclue.Velocity", "GetVelocity",
+      nullptr, G_VARIANT_TYPE("(iiddd)"), G_DBUS_CALL_FLAGS_NO_AUTO_START, 500,
+      nullptr, &e);
+  if (vel) {
+    gint32 vfields = 0, vts = 0;
+    gdouble speed = 0.0, direction = 0.0, climb = 0.0;
+    g_variant_get(vel, "(iiddd)", &vfields, &vts, &speed, &direction, &climb);
+    g_variant_unref(vel);
+    if ((vfields & 0x3) != 0) {
+      out[6] = static_cast<double>(vfields);
+      if ((vfields & 0x1) && std::isfinite(speed) && speed >= 0.0) {
+        out[7] = speed * 0.5144444444444444; // knots -> m/s
+      }
+      if ((vfields & 0x2) && std::isfinite(direction)) {
+        out[8] = direction;
+      }
+    }
+  } else {
+    g_clear_error(&e);
+  }
   return true;
 }
 
@@ -194,7 +243,7 @@ Java_org_saildroid_host_HostApi_locationGetPosition(JNIEnv *e, jclass,
                                                     jboolean fine) {
   GDBusConnection *bus = get_bus(G_BUS_TYPE_SESSION);
   if (!bus) return nullptr;
-  double pos[6] = {};
+  double pos[9] = {};
   bool got = false;
   if (fine == JNI_TRUE) {
     got = query_geoclue_provider(
@@ -208,8 +257,8 @@ Java_org_saildroid_host_HostApi_locationGetPosition(JNIEnv *e, jclass,
   }
   g_object_unref(bus);
   if (!got) return nullptr;
-  jdoubleArray arr = e->NewDoubleArray(6);
-  if (arr) e->SetDoubleArrayRegion(arr, 0, 6, pos);
+  jdoubleArray arr = e->NewDoubleArray(9);
+  if (arr) e->SetDoubleArrayRegion(arr, 0, 9, pos);
   return arr;
 }
 
@@ -401,4 +450,223 @@ Java_org_saildroid_host_HostApi_ngfStop(JNIEnv *, jclass, jint event_id) {
       g_variant_new("(u)", static_cast<guint32>(event_id)), nullptr,
       G_DBUS_CALL_FLAGS_NO_AUTO_START, 800, nullptr, nullptr, nullptr);
   g_object_unref(bus);
+}
+
+// ---------------------------------------------------------------------------
+// 5. Sailfish OS Ambience Color Scheme (/desktop/jolla/theme/color_scheme)
+//    0 = dark (UI_MODE_NIGHT_YES), 1 = light (UI_MODE_NIGHT_NO), -1 = unknown
+// ---------------------------------------------------------------------------
+extern "C" JNIEXPORT jint JNICALL
+Java_org_saildroid_host_HostApi_hostColorScheme(JNIEnv *, jclass) {
+  // Prefer libdconf.so.1 via dlopen (zero new DT_NEEDED).
+  using ClientNewFn = void *(*)();
+  using ClientReadFn = GVariant *(*)(void *, const char *);
+  static std::once_flag once;
+  static void *dconf_client = nullptr;
+  static ClientReadFn fn_read = nullptr;
+  std::call_once(once, []() {
+    void *dl = dlopen("libdconf.so.1", RTLD_LAZY | RTLD_LOCAL);
+    if (!dl) return;
+    auto fn_new = reinterpret_cast<ClientNewFn>(dlsym(dl, "dconf_client_new"));
+    auto r = reinterpret_cast<ClientReadFn>(dlsym(dl, "dconf_client_read"));
+    if (fn_new && r) {
+      dconf_client = fn_new();
+      fn_read = r;
+    }
+  });
+  if (dconf_client && fn_read) {
+    GVariant *v = fn_read(dconf_client, "/desktop/jolla/theme/color_scheme");
+    if (v) {
+      jint scheme = -1;
+      if (g_variant_is_of_type(v, G_VARIANT_TYPE_INT32)) {
+        scheme = g_variant_get_int32(v);
+      } else if (g_variant_is_of_type(v, G_VARIANT_TYPE_UINT32)) {
+        scheme = static_cast<jint>(g_variant_get_uint32(v));
+      }
+      g_variant_unref(v);
+      return scheme;
+    }
+  }
+  return -1;
+}
+
+// ---------------------------------------------------------------------------
+// 6. Sailfish OS oFono Read-Only Telephony Snapshot (no IMEI/IMSI/ICCID)
+// ---------------------------------------------------------------------------
+extern "C" JNIEXPORT jstring JNICALL
+Java_org_saildroid_host_HostApi_telephonySnapshot(JNIEnv *e, jclass) {
+  Json out = {{"available", false},
+              {"online", false},
+              {"simPresent", false},
+              {"simReady", false},
+              {"operatorName", ""},
+              {"mcc", ""},
+              {"mnc", ""},
+              {"simMcc", ""},
+              {"simMnc", ""},
+              {"status", ""},
+              {"roaming", false},
+              {"technology", ""},
+              {"signalPercent", 0},
+              {"callState", 0}};
+  GDBusConnection *bus = get_bus(G_BUS_TYPE_SYSTEM);
+  if (!bus) return jstring_from_utf8(e, out.dump());
+
+  GError *err = nullptr;
+  GVariant *modems = g_dbus_connection_call_sync(
+      bus, "org.ofono", "/", "org.ofono.Manager", "GetModems", nullptr,
+      G_VARIANT_TYPE("(a(oa{sv}))"), G_DBUS_CALL_FLAGS_NO_AUTO_START, 1200,
+      nullptr, &err);
+  if (!modems) {
+    g_clear_error(&err);
+    g_object_unref(bus);
+    return jstring_from_utf8(e, out.dump());
+  }
+
+  std::string modem_path;
+  bool has_sim_iface = false, has_netreg_iface = false, has_voice_iface = false;
+  GVariantIter *m_iter = nullptr;
+  g_variant_get(modems, "(a(oa{sv}))", &m_iter);
+  const char *opath = nullptr;
+  GVariantIter *props_iter = nullptr;
+  while (m_iter && g_variant_iter_loop(m_iter, "(&oa{sv})", &opath, &props_iter)) {
+    bool powered = false, online = false;
+    bool sim_if = false, net_if = false, voice_if = false;
+    const char *k = nullptr;
+    GVariant *v = nullptr;
+    while (props_iter && g_variant_iter_loop(props_iter, "{&sv}", &k, &v)) {
+      if (!k || !v) continue;
+      if (strcmp(k, "Powered") == 0 && g_variant_is_of_type(v, G_VARIANT_TYPE_BOOLEAN))
+        powered = g_variant_get_boolean(v);
+      else if (strcmp(k, "Online") == 0 && g_variant_is_of_type(v, G_VARIANT_TYPE_BOOLEAN))
+        online = g_variant_get_boolean(v);
+      else if (strcmp(k, "Interfaces") == 0 && g_variant_is_of_type(v, G_VARIANT_TYPE_STRING_ARRAY)) {
+        gsize len = 0;
+        const char **ifaces = g_variant_get_strv(v, &len);
+        for (gsize i = 0; i < len; ++i) {
+          if (strcmp(ifaces[i], "org.ofono.SimManager") == 0) sim_if = true;
+          else if (strcmp(ifaces[i], "org.ofono.NetworkRegistration") == 0) net_if = true;
+          else if (strcmp(ifaces[i], "org.ofono.VoiceCallManager") == 0) voice_if = true;
+        }
+        g_free(ifaces);
+      }
+    }
+    if (modem_path.empty() || online || powered) {
+      modem_path = opath ? opath : "";
+      out["available"] = true;
+      out["online"] = online;
+      has_sim_iface = sim_if;
+      has_netreg_iface = net_if;
+      has_voice_iface = voice_if;
+      if (online) break;
+    }
+  }
+  if (m_iter) g_variant_iter_free(m_iter);
+  g_variant_unref(modems);
+
+  if (!modem_path.empty() && has_sim_iface) {
+    GVariant *sim = g_dbus_connection_call_sync(
+        bus, "org.ofono", modem_path.c_str(), "org.ofono.SimManager",
+        "GetProperties", nullptr, G_VARIANT_TYPE("(a{sv})"),
+        G_DBUS_CALL_FLAGS_NO_AUTO_START, 1000, nullptr, &err);
+    if (sim) {
+      GVariantIter *it = nullptr;
+      g_variant_get(sim, "(a{sv})", &it);
+      const char *k = nullptr;
+      GVariant *v = nullptr;
+      while (it && g_variant_iter_loop(it, "{&sv}", &k, &v)) {
+        if (strcmp(k, "Present") == 0 && g_variant_is_of_type(v, G_VARIANT_TYPE_BOOLEAN))
+          out["simPresent"] = static_cast<bool>(g_variant_get_boolean(v));
+        else if (strcmp(k, "PinRequired") == 0 && g_variant_is_of_type(v, G_VARIANT_TYPE_STRING))
+          out["simReady"] = (strcmp(g_variant_get_string(v, nullptr), "none") == 0);
+        else if (strcmp(k, "MobileCountryCode") == 0 && g_variant_is_of_type(v, G_VARIANT_TYPE_STRING)) {
+          const char *s = g_variant_get_string(v, nullptr);
+          out["simMcc"] = s;
+          if (out["mcc"].get<std::string>().empty()) out["mcc"] = s;
+        } else if (strcmp(k, "MobileNetworkCode") == 0 && g_variant_is_of_type(v, G_VARIANT_TYPE_STRING)) {
+          const char *s = g_variant_get_string(v, nullptr);
+          out["simMnc"] = s;
+          if (out["mnc"].get<std::string>().empty()) out["mnc"] = s;
+        }
+      }
+      if (it) g_variant_iter_free(it);
+      g_variant_unref(sim);
+    } else {
+      g_clear_error(&err);
+    }
+  }
+
+  if (!modem_path.empty() && has_netreg_iface) {
+    GVariant *nr = g_dbus_connection_call_sync(
+        bus, "org.ofono", modem_path.c_str(), "org.ofono.NetworkRegistration",
+        "GetProperties", nullptr, G_VARIANT_TYPE("(a{sv})"),
+        G_DBUS_CALL_FLAGS_NO_AUTO_START, 1000, nullptr, &err);
+    if (nr) {
+      GVariantIter *it = nullptr;
+      g_variant_get(nr, "(a{sv})", &it);
+      const char *k = nullptr;
+      GVariant *v = nullptr;
+      while (it && g_variant_iter_loop(it, "{&sv}", &k, &v)) {
+        if (strcmp(k, "Name") == 0 && g_variant_is_of_type(v, G_VARIANT_TYPE_STRING))
+          out["operatorName"] = g_variant_get_string(v, nullptr);
+        else if (strcmp(k, "Status") == 0 && g_variant_is_of_type(v, G_VARIANT_TYPE_STRING)) {
+          std::string st = g_variant_get_string(v, nullptr);
+          out["status"] = st;
+          out["roaming"] = (st == "roaming");
+        } else if (strcmp(k, "Technology") == 0 && g_variant_is_of_type(v, G_VARIANT_TYPE_STRING))
+          out["technology"] = g_variant_get_string(v, nullptr);
+        else if (strcmp(k, "MobileCountryCode") == 0 && g_variant_is_of_type(v, G_VARIANT_TYPE_STRING)) {
+          const char *s = g_variant_get_string(v, nullptr);
+          out["simMcc"] = s;
+          if (out["mcc"].get<std::string>().empty()) out["mcc"] = s;
+        } else if (strcmp(k, "MobileNetworkCode") == 0 && g_variant_is_of_type(v, G_VARIANT_TYPE_STRING)) {
+          const char *s = g_variant_get_string(v, nullptr);
+          out["simMnc"] = s;
+          if (out["mnc"].get<std::string>().empty()) out["mnc"] = s;
+        }
+        else if (strcmp(k, "Strength") == 0 && g_variant_is_of_type(v, G_VARIANT_TYPE_BYTE))
+          out["signalPercent"] = static_cast<int>(g_variant_get_byte(v));
+      }
+      if (it) g_variant_iter_free(it);
+      g_variant_unref(nr);
+    } else {
+      g_clear_error(&err);
+    }
+  }
+
+  if (!modem_path.empty() && has_voice_iface) {
+    GVariant *calls = g_dbus_connection_call_sync(
+        bus, "org.ofono", modem_path.c_str(), "org.ofono.VoiceCallManager",
+        "GetCalls", nullptr, G_VARIANT_TYPE("(a(oa{sv}))"),
+        G_DBUS_CALL_FLAGS_NO_AUTO_START, 1000, nullptr, &err);
+    if (calls) {
+      int call_state = 0; // CALL_STATE_IDLE
+      GVariantIter *c_iter = nullptr;
+      g_variant_get(calls, "(a(oa{sv}))", &c_iter);
+      const char *cpath = nullptr;
+      GVariantIter *cprops = nullptr;
+      while (c_iter && g_variant_iter_loop(c_iter, "(&oa{sv})", &cpath, &cprops)) {
+        const char *k = nullptr;
+        GVariant *v = nullptr;
+        while (cprops && g_variant_iter_loop(cprops, "{&sv}", &k, &v)) {
+          if (strcmp(k, "State") == 0 && g_variant_is_of_type(v, G_VARIANT_TYPE_STRING)) {
+            std::string st = g_variant_get_string(v, nullptr);
+            if (st == "incoming" || st == "waiting") {
+              if (call_state == 0) call_state = 1; // RINGING
+            } else if (st == "active" || st == "dialing" || st == "alerting" || st == "held") {
+              call_state = 2; // OFFHOOK
+            }
+          }
+        }
+      }
+      if (c_iter) g_variant_iter_free(c_iter);
+      g_variant_unref(calls);
+      out["callState"] = call_state;
+    } else {
+      g_clear_error(&err);
+    }
+  }
+
+  g_object_unref(bus);
+  return jstring_from_utf8(e, out.dump());
 }

@@ -44,6 +44,11 @@ public final class SdExternalIntents {
 
     private static final HashMap<String, PendingCrossResult> pendingResults =
             new HashMap<String, PendingCrossResult>();
+    private static final int MAX_BUNDLE_DEPTH = 6;
+    private static final int MAX_BYTE_ARRAY_EXTRA = 49152;
+    private static final Object earlyCrossLock = new Object();
+    private static boolean initialLaunchCompleted = false;
+    private static final ArrayList<String> earlyCrossTokens = new ArrayList<String>();
 
     private SdExternalIntents() {}
 
@@ -276,7 +281,10 @@ public final class SdExternalIntents {
             }
         }
         String path = data.getPath();
-        return path != null && path.toLowerCase(Locale.US).endsWith(".apk");
+        if (path == null) return false;
+        String lower = path.toLowerCase(Locale.US);
+        return lower.endsWith(".apk") || lower.endsWith(".apks")
+                || lower.endsWith(".xapk") || lower.endsWith(".apkm");
     }
 
     public static boolean isViewLocalFileIntent(Intent raw, String resolvedType) {
@@ -440,7 +448,9 @@ public final class SdExternalIntents {
             } catch (Throwable ignored) {
             }
             String name = safeFileName(uri.getLastPathSegment(), ".apk");
-            if (!name.toLowerCase(Locale.US).endsWith(".apk")) {
+            String lowerName = name.toLowerCase(Locale.US);
+            if (!lowerName.endsWith(".apk") && !lowerName.endsWith(".apks")
+                    && !lowerName.endsWith(".xapk") && !lowerName.endsWith(".apkm")) {
                 name = name + ".apk";
             }
             File out = new File(installStagingDir(), token + "-" + name);
@@ -598,22 +608,27 @@ public final class SdExternalIntents {
     }
 
     public static String serializeIntent(Intent intent, String token) {
+        return serializeIntent(intent, token, false);
+    }
+
+    public static String serializeIntent(Intent intent, String token, boolean expectResult) {
         if (intent == null) return "{}";
         try {
             JSONObject obj = new JSONObject();
             if (intent.getAction() != null) obj.put("action", intent.getAction());
             if (intent.getType() != null) obj.put("type", intent.getType());
             obj.put("flags", intent.getFlags());
+            if (expectResult) obj.put("expectResult", true);
             ComponentName comp = intent.getComponent();
             if (comp != null) {
                 obj.put("componentPkg", comp.getPackageName());
                 obj.put("componentCls", comp.getClassName());
             }
-            int stageIdx = 0;
+            int[] stageIdx = new int[]{0};
             Uri data = intent.getData();
             if (data != null) {
                 String staged = ("content".equalsIgnoreCase(data.getScheme()) && token != null)
-                        ? stageUriToFilePath(data, token, stageIdx++) : null;
+                        ? stageUriToFilePath(data, token, stageIdx[0]++) : null;
                 obj.put("data", staged != null ? Uri.fromFile(new File(staged)).toString() : data.toString());
             }
             Set<String> cats = intent.getCategories();
@@ -624,64 +639,249 @@ public final class SdExternalIntents {
             }
             Bundle extras = intent.getExtras();
             if (extras != null && !extras.isEmpty()) {
-                JSONObject eObj = new JSONObject();
-                for (String key : extras.keySet()) {
-                    Object val = extras.get(key);
-                    if (val == null) continue;
-                    JSONObject item = new JSONObject();
-                    if (val instanceof String) {
-                        item.put("t", "s"); item.put("v", (String) val);
-                    } else if (val instanceof CharSequence) {
-                        item.put("t", "s"); item.put("v", val.toString());
-                    } else if (val instanceof Integer) {
-                        item.put("t", "i"); item.put("v", ((Integer) val).intValue());
-                    } else if (val instanceof Long) {
-                        item.put("t", "l"); item.put("v", ((Long) val).longValue());
-                    } else if (val instanceof Boolean) {
-                        item.put("t", "b"); item.put("v", ((Boolean) val).booleanValue());
-                    } else if (val instanceof Double) {
-                        item.put("t", "d"); item.put("v", ((Double) val).doubleValue());
-                    } else if (val instanceof Float) {
-                        item.put("t", "f"); item.put("v", ((Float) val).doubleValue());
-                    } else if (val instanceof String[]) {
-                        item.put("t", "sa");
-                        JSONArray arr = new JSONArray();
-                        for (String s : (String[]) val) arr.put(s);
-                        item.put("v", arr);
-                    } else if (val instanceof Uri) {
-                        Uri u = (Uri) val;
-                        String staged = ("content".equalsIgnoreCase(u.getScheme()) && token != null)
-                                ? stageUriToFilePath(u, token, stageIdx++) : null;
-                        item.put("t", "u");
-                        item.put("v", staged != null ? Uri.fromFile(new File(staged)).toString() : u.toString());
-                    } else if (val instanceof ArrayList<?>) {
-                        ArrayList<?> list = (ArrayList<?>) val;
-                        if (!list.isEmpty() && list.get(0) instanceof Uri) {
-                            item.put("t", "ul");
-                            JSONArray arr = new JSONArray();
-                            for (Object elem : list) {
-                                if (elem instanceof Uri) {
-                                    Uri u = (Uri) elem;
-                                    String staged = ("content".equalsIgnoreCase(u.getScheme()) && token != null)
-                                            ? stageUriToFilePath(u, token, stageIdx++) : null;
-                                    arr.put(staged != null ? Uri.fromFile(new File(staged)).toString() : u.toString());
-                                }
-                            }
-                            item.put("v", arr);
-                        } else {
-                            continue;
-                        }
-                    } else {
-                        continue;
-                    }
-                    eObj.put(key, item);
-                }
+                ArrayList<String> droppedTypes = new ArrayList<String>();
+                JSONObject eObj = serializeBundle(extras, token, stageIdx, 0, droppedTypes);
                 if (eObj.length() > 0) obj.put("extras", eObj);
+                if (!droppedTypes.isEmpty()) {
+                    StringBuilder sb = new StringBuilder();
+                    int limit = Math.min(droppedTypes.size(), 8);
+                    for (int i = 0; i < limit; i++) {
+                        if (i > 0) sb.append(',');
+                        sb.append(droppedTypes.get(i));
+                    }
+                    SdRuntimeDiagnostics.write("SDCROSS_INTENT=extras_dropped|count="
+                            + droppedTypes.size() + "|types=" + sb);
+                }
             }
             return obj.toString();
         } catch (Throwable ignored) {
             return "{}";
         }
+    }
+
+    private static JSONObject serializeBundle(Bundle bundle, String token, int[] stageIdx,
+                                              int depth, ArrayList<String> droppedTypes) throws Exception {
+        JSONObject eObj = new JSONObject();
+        if (bundle == null || depth >= MAX_BUNDLE_DEPTH) return eObj;
+        for (String key : bundle.keySet()) {
+            Object val;
+            try {
+                val = bundle.get(key);
+            } catch (Throwable bad) {
+                droppedTypes.add(bad.getClass().getSimpleName());
+                continue;
+            }
+            if (val == null) continue;
+            JSONObject item = new JSONObject();
+            if (val instanceof String) {
+                item.put("t", "s"); item.put("v", (String) val);
+            } else if (val instanceof CharSequence) {
+                item.put("t", "s"); item.put("v", val.toString());
+            } else if (val instanceof Integer) {
+                item.put("t", "i"); item.put("v", ((Integer) val).intValue());
+            } else if (val instanceof Long) {
+                item.put("t", "l"); item.put("v", ((Long) val).longValue());
+            } else if (val instanceof Boolean) {
+                item.put("t", "b"); item.put("v", ((Boolean) val).booleanValue());
+            } else if (val instanceof Double) {
+                item.put("t", "d"); item.put("v", ((Double) val).doubleValue());
+            } else if (val instanceof Float) {
+                item.put("t", "f"); item.put("v", ((Float) val).doubleValue());
+            } else if (val instanceof Byte) {
+                item.put("t", "by"); item.put("v", ((Byte) val).intValue());
+            } else if (val instanceof Short) {
+                item.put("t", "sh"); item.put("v", ((Short) val).intValue());
+            } else if (val instanceof Character) {
+                item.put("t", "ch"); item.put("v", (int) ((Character) val).charValue());
+            } else if (val instanceof byte[]) {
+                byte[] bytes = (byte[]) val;
+                if (bytes.length > MAX_BYTE_ARRAY_EXTRA) {
+                    droppedTypes.add("byte[:" + bytes.length + "]");
+                    continue;
+                }
+                item.put("t", "ba");
+                item.put("v", java.util.Base64.getEncoder().encodeToString(bytes));
+            } else if (val instanceof int[]) {
+                JSONArray arr = new JSONArray();
+                for (int n : (int[]) val) arr.put(n);
+                item.put("t", "ia"); item.put("v", arr);
+            } else if (val instanceof long[]) {
+                JSONArray arr = new JSONArray();
+                for (long n : (long[]) val) arr.put(n);
+                item.put("t", "la"); item.put("v", arr);
+            } else if (val instanceof boolean[]) {
+                JSONArray arr = new JSONArray();
+                for (boolean z : (boolean[]) val) arr.put(z);
+                item.put("t", "boa"); item.put("v", arr);
+            } else if (val instanceof float[]) {
+                JSONArray arr = new JSONArray();
+                for (float n : (float[]) val) arr.put((double) n);
+                item.put("t", "fa"); item.put("v", arr);
+            } else if (val instanceof double[]) {
+                JSONArray arr = new JSONArray();
+                for (double n : (double[]) val) arr.put(n);
+                item.put("t", "da"); item.put("v", arr);
+            } else if (val instanceof String[]) {
+                item.put("t", "sa");
+                JSONArray arr = new JSONArray();
+                for (String s : (String[]) val) arr.put(s);
+                item.put("v", arr);
+            } else if (val instanceof CharSequence[]) {
+                item.put("t", "sa");
+                JSONArray arr = new JSONArray();
+                for (CharSequence cs : (CharSequence[]) val) arr.put(cs != null ? cs.toString() : null);
+                item.put("v", arr);
+            } else if (val instanceof Bundle) {
+                item.put("t", "bd");
+                item.put("v", serializeBundle((Bundle) val, token, stageIdx, depth + 1, droppedTypes));
+            } else if (val instanceof Uri) {
+                Uri u = (Uri) val;
+                String staged = ("content".equalsIgnoreCase(u.getScheme()) && token != null)
+                        ? stageUriToFilePath(u, token, stageIdx[0]++) : null;
+                item.put("t", "u");
+                item.put("v", staged != null ? Uri.fromFile(new File(staged)).toString() : u.toString());
+            } else if (val instanceof ArrayList<?>) {
+                ArrayList<?> list = (ArrayList<?>) val;
+                Object first = null;
+                for (Object elem : list) {
+                    if (elem != null) { first = elem; break; }
+                }
+                if (first instanceof Uri) {
+                    item.put("t", "ul");
+                    JSONArray arr = new JSONArray();
+                    for (Object elem : list) {
+                        if (elem instanceof Uri) {
+                            Uri u = (Uri) elem;
+                            String staged = ("content".equalsIgnoreCase(u.getScheme()) && token != null)
+                                    ? stageUriToFilePath(u, token, stageIdx[0]++) : null;
+                            arr.put(staged != null ? Uri.fromFile(new File(staged)).toString() : u.toString());
+                        }
+                    }
+                    item.put("v", arr);
+                } else if (first instanceof String || first instanceof CharSequence) {
+                    item.put("t", "sl");
+                    JSONArray arr = new JSONArray();
+                    for (Object elem : list) arr.put(elem != null ? elem.toString() : null);
+                    item.put("v", arr);
+                } else if (first instanceof Integer) {
+                    item.put("t", "il");
+                    JSONArray arr = new JSONArray();
+                    for (Object elem : list) {
+                        if (elem instanceof Integer) arr.put(((Integer) elem).intValue());
+                    }
+                    item.put("v", arr);
+                } else {
+                    if (first != null) droppedTypes.add("ArrayList<" + first.getClass().getSimpleName() + ">");
+                    continue;
+                }
+            } else {
+                droppedTypes.add(val.getClass().getSimpleName());
+                continue;
+            }
+            eObj.put(key, item);
+        }
+        return eObj;
+    }
+
+    private static Bundle deserializeBundle(JSONObject extras, int depth) {
+        Bundle bundle = new Bundle();
+        if (extras == null || depth >= MAX_BUNDLE_DEPTH) return bundle;
+        Iterator<String> it = extras.keys();
+        while (it.hasNext()) {
+            String k = it.next();
+            JSONObject item = extras.optJSONObject(k);
+            if (item == null) continue;
+            String t = item.optString("t", "");
+            if ("s".equals(t)) bundle.putString(k, item.optString("v", ""));
+            else if ("i".equals(t)) bundle.putInt(k, item.optInt("v", 0));
+            else if ("l".equals(t)) bundle.putLong(k, item.optLong("v", 0L));
+            else if ("b".equals(t)) bundle.putBoolean(k, item.optBoolean("v", false));
+            else if ("d".equals(t)) bundle.putDouble(k, item.optDouble("v", 0.0));
+            else if ("f".equals(t)) bundle.putFloat(k, (float) item.optDouble("v", 0.0));
+            else if ("by".equals(t)) bundle.putByte(k, (byte) item.optInt("v", 0));
+            else if ("sh".equals(t)) bundle.putShort(k, (short) item.optInt("v", 0));
+            else if ("ch".equals(t)) bundle.putChar(k, (char) item.optInt("v", 0));
+            else if ("ba".equals(t)) {
+                String b64 = item.optString("v", "");
+                try {
+                    bundle.putByteArray(k, b64.isEmpty() ? new byte[0] : java.util.Base64.getDecoder().decode(b64));
+                } catch (IllegalArgumentException ignored) {
+                }
+            } else if ("ia".equals(t)) {
+                JSONArray arr = item.optJSONArray("v");
+                if (arr != null) {
+                    int[] ia = new int[arr.length()];
+                    for (int i = 0; i < arr.length(); i++) ia[i] = arr.optInt(i, 0);
+                    bundle.putIntArray(k, ia);
+                }
+            } else if ("la".equals(t)) {
+                JSONArray arr = item.optJSONArray("v");
+                if (arr != null) {
+                    long[] la = new long[arr.length()];
+                    for (int i = 0; i < arr.length(); i++) la[i] = arr.optLong(i, 0L);
+                    bundle.putLongArray(k, la);
+                }
+            } else if ("boa".equals(t)) {
+                JSONArray arr = item.optJSONArray("v");
+                if (arr != null) {
+                    boolean[] boa = new boolean[arr.length()];
+                    for (int i = 0; i < arr.length(); i++) boa[i] = arr.optBoolean(i, false);
+                    bundle.putBooleanArray(k, boa);
+                }
+            } else if ("fa".equals(t)) {
+                JSONArray arr = item.optJSONArray("v");
+                if (arr != null) {
+                    float[] fa = new float[arr.length()];
+                    for (int i = 0; i < arr.length(); i++) fa[i] = (float) arr.optDouble(i, 0.0);
+                    bundle.putFloatArray(k, fa);
+                }
+            } else if ("da".equals(t)) {
+                JSONArray arr = item.optJSONArray("v");
+                if (arr != null) {
+                    double[] da = new double[arr.length()];
+                    for (int i = 0; i < arr.length(); i++) da[i] = arr.optDouble(i, 0.0);
+                    bundle.putDoubleArray(k, da);
+                }
+            } else if ("sa".equals(t)) {
+                JSONArray arr = item.optJSONArray("v");
+                if (arr != null) {
+                    String[] sa = new String[arr.length()];
+                    for (int i = 0; i < arr.length(); i++) sa[i] = arr.isNull(i) ? null : arr.optString(i, "");
+                    bundle.putStringArray(k, sa);
+                }
+            } else if ("bd".equals(t)) {
+                JSONObject sub = item.optJSONObject("v");
+                if (sub != null) bundle.putBundle(k, deserializeBundle(sub, depth + 1));
+            } else if ("u".equals(t)) {
+                String us = item.optString("v", "");
+                if (!us.isEmpty()) bundle.putParcelable(k, Uri.parse(us));
+            } else if ("ul".equals(t)) {
+                JSONArray arr = item.optJSONArray("v");
+                if (arr != null) {
+                    ArrayList<Uri> ul = new ArrayList<Uri>(arr.length());
+                    for (int i = 0; i < arr.length(); i++) {
+                        String us = arr.optString(i, "");
+                        if (!us.isEmpty()) ul.add(Uri.parse(us));
+                    }
+                    bundle.putParcelableArrayList(k, ul);
+                }
+            } else if ("sl".equals(t)) {
+                JSONArray arr = item.optJSONArray("v");
+                if (arr != null) {
+                    ArrayList<String> sl = new ArrayList<String>(arr.length());
+                    for (int i = 0; i < arr.length(); i++) sl.add(arr.isNull(i) ? null : arr.optString(i, ""));
+                    bundle.putStringArrayList(k, sl);
+                }
+            } else if ("il".equals(t)) {
+                JSONArray arr = item.optJSONArray("v");
+                if (arr != null) {
+                    ArrayList<Integer> il = new ArrayList<Integer>(arr.length());
+                    for (int i = 0; i < arr.length(); i++) il.add(arr.optInt(i, 0));
+                    bundle.putIntegerArrayList(k, il);
+                }
+            }
+        }
+        return bundle;
     }
 
     public static Intent deserializeIntent(String rawJson) {
@@ -716,40 +916,8 @@ public final class SdExternalIntents {
             }
             JSONObject extras = obj.optJSONObject("extras");
             if (extras != null) {
-                Iterator<String> it = extras.keys();
-                while (it.hasNext()) {
-                    String k = it.next();
-                    JSONObject item = extras.optJSONObject(k);
-                    if (item == null) continue;
-                    String t = item.optString("t", "");
-                    if ("s".equals(t)) intent.putExtra(k, item.optString("v", ""));
-                    else if ("i".equals(t)) intent.putExtra(k, item.optInt("v", 0));
-                    else if ("l".equals(t)) intent.putExtra(k, item.optLong("v", 0L));
-                    else if ("b".equals(t)) intent.putExtra(k, item.optBoolean("v", false));
-                    else if ("d".equals(t)) intent.putExtra(k, item.optDouble("v", 0.0));
-                    else if ("f".equals(t)) intent.putExtra(k, (float) item.optDouble("v", 0.0));
-                    else if ("sa".equals(t)) {
-                        JSONArray arr = item.optJSONArray("v");
-                        if (arr != null) {
-                            String[] sa = new String[arr.length()];
-                            for (int i = 0; i < arr.length(); i++) sa[i] = arr.optString(i, "");
-                            intent.putExtra(k, sa);
-                        }
-                    } else if ("u".equals(t)) {
-                        String us = item.optString("v", "");
-                        if (!us.isEmpty()) intent.putExtra(k, Uri.parse(us));
-                    } else if ("ul".equals(t)) {
-                        JSONArray arr = item.optJSONArray("v");
-                        if (arr != null) {
-                            ArrayList<Uri> ul = new ArrayList<Uri>(arr.length());
-                            for (int i = 0; i < arr.length(); i++) {
-                                String us = arr.optString(i, "");
-                                if (!us.isEmpty()) ul.add(Uri.parse(us));
-                            }
-                            intent.putParcelableArrayListExtra(k, ul);
-                        }
-                    }
-                }
+                Bundle decoded = deserializeBundle(extras, 0);
+                if (!decoded.isEmpty()) intent.putExtras(decoded);
             }
         } catch (Throwable ignored) {
         }
@@ -892,8 +1060,9 @@ public final class SdExternalIntents {
         outgoing.setComponent(new ComponentName(targetPkg, targetCls));
         final String reqToken = "ci-" + Long.toHexString(System.nanoTime()) + "-"
                 + Integer.toHexString(System.identityHashCode(outgoing));
-        final String serialized = serializeIntent(outgoing, reqToken);
-        if (requestCode >= 0 && resultTo != null) {
+        final boolean expectResult = requestCode >= 0 && resultTo != null;
+        final String serialized = serializeIntent(outgoing, reqToken, expectResult);
+        if (expectResult) {
             synchronized (pendingResults) {
                 pendingResults.put(reqToken, new PendingCrossResult(resultTo, resultWho, requestCode));
             }
@@ -903,15 +1072,15 @@ public final class SdExternalIntents {
                 try {
                     org.saildroid.host.HostApi.startCrossAppIntent(
                             SdApkPackage.NAME, targetPkg, targetCls, serialized, reqToken);
-                    System.err.println("SDCROSS_INTENT=dispatched|target=" + targetPkg
-                            + "|class=" + targetCls + "|token=" + reqToken);
+                    SdRuntimeDiagnostics.write("SDCROSS_INTENT=dispatched|target=" + targetPkg
+                            + "|class=" + targetCls + "|for_result=" + expectResult + "|token=" + reqToken);
                 } catch (LinkageError | RuntimeException failure) {
                     synchronized (pendingResults) {
                         pendingResults.remove(reqToken);
                     }
-                    System.err.println("SDCROSS_INTENT=dispatch_failed|target=" + targetPkg
+                    SdRuntimeDiagnostics.write("SDCROSS_INTENT=dispatch_failed|target=" + targetPkg
                             + "|error=" + failure.getClass().getSimpleName());
-                    if (requestCode >= 0 && resultTo != null) {
+                    if (expectResult) {
                         SdActivityHost.deliverExternalResult(
                                 resultTo, resultWho, requestCode, Activity.RESULT_CANCELED, null);
                     }
@@ -923,13 +1092,46 @@ public final class SdExternalIntents {
         return true;
     }
 
+    public static boolean tryBufferEarlyCrossAppIntent(String token) {
+        if (token == null || token.isEmpty()) return false;
+        synchronized (earlyCrossLock) {
+            if (initialLaunchCompleted) return false;
+            if (earlyCrossTokens.size() >= 16) earlyCrossTokens.remove(0);
+            earlyCrossTokens.add(token);
+            return true;
+        }
+    }
+
+    public static boolean consumeEarlyCrossAppIntents() {
+        ArrayList<String> drained;
+        synchronized (earlyCrossLock) {
+            initialLaunchCompleted = true;
+            if (earlyCrossTokens.isEmpty()) return false;
+            drained = new ArrayList<String>(earlyCrossTokens);
+            earlyCrossTokens.clear();
+        }
+        boolean launched = false;
+        for (String token : drained) {
+            if (deliverCrossAppIntent(token, true)) launched = true;
+        }
+        return launched;
+    }
+
     public static void onHostCrossAppIntent(final String token) {
         if (token == null || token.isEmpty()) return;
+        deliverCrossAppIntent(token, false);
+    }
+
+    private static boolean deliverCrossAppIntent(final String token, boolean immediate) {
+        if (!SdApkPackage.NAME.equals(SdApkPackage.processName())) {
+            SdRuntimeDiagnostics.write("SDCROSS_INTENT=ignored_non_main|token=" + token);
+            return false;
+        }
         try {
             String rawWrapper = org.saildroid.host.HostApi.fetchCrossAppPayload(token);
             if (rawWrapper == null || rawWrapper.isEmpty()) {
-                System.err.println("SDCROSS_INTENT=payload_missing|token=" + token);
-                return;
+                SdRuntimeDiagnostics.write("SDCROSS_INTENT=payload_missing|token=" + token);
+                return false;
             }
             JSONObject wrapper = new JSONObject(rawWrapper);
             String targetPkg = wrapper.optString("targetPackage", "");
@@ -937,16 +1139,25 @@ public final class SdExternalIntents {
             String callerPkg = wrapper.optString("callerPackage", "");
             String intentJson = wrapper.optString("intent", "{}");
             if (!SdApkPackage.NAME.equals(targetPkg)) {
-                System.err.println("SDCROSS_INTENT=target_mismatch|expected=" + SdApkPackage.NAME + "|got=" + targetPkg);
-                return;
+                SdRuntimeDiagnostics.write("SDCROSS_INTENT=target_mismatch|expected=" + SdApkPackage.NAME + "|got=" + targetPkg);
+                return false;
             }
+            boolean expectResult = new JSONObject(intentJson).optBoolean("expectResult", false);
             Intent incoming = deserializeIntent(intentJson);
             if (targetCls != null && !targetCls.isEmpty()) {
                 incoming.setComponent(new ComponentName(targetPkg, targetCls));
             }
-            SdActivityHost.launchCrossAppIntent(incoming, callerPkg, token);
+            String resultToken = expectResult ? token : null;
+            SdRuntimeDiagnostics.write("SDCROSS_INTENT=delivering|class=" + targetCls
+                    + "|for_result=" + expectResult + "|immediate=" + immediate);
+            if (immediate) {
+                return SdActivityHost.launchCrossAppIntentNow(incoming, callerPkg, resultToken);
+            }
+            SdActivityHost.launchCrossAppIntent(incoming, callerPkg, resultToken);
+            return true;
         } catch (Throwable failure) {
-            System.err.println("SDCROSS_INTENT=receive_failed|token=" + token + "|error=" + failure);
+            SdRuntimeDiagnostics.write("SDCROSS_INTENT=receive_failed|token=" + token + "|error=" + failure);
+            return false;
         }
     }
 
@@ -958,7 +1169,7 @@ public final class SdExternalIntents {
                 try {
                     org.saildroid.host.HostApi.deliverCrossAppResult(token, resultCode, serialized);
                 } catch (Throwable failure) {
-                    System.err.println("SDCROSS_INTENT=send_result_failed|token=" + token + "|error=" + failure);
+                    SdRuntimeDiagnostics.write("SDCROSS_INTENT=send_result_failed|token=" + token + "|error=" + failure);
                 }
             }
         }, "SailDroid cross-app result");
@@ -987,9 +1198,9 @@ public final class SdExternalIntents {
             }
             SdActivityHost.deliverExternalResult(
                     pending.resultTo, pending.resultWho, pending.requestCode, resultCode, resultIntent);
-            System.err.println("SDCROSS_INTENT=result_delivered|token=" + token + "|code=" + resultCode);
+            SdRuntimeDiagnostics.write("SDCROSS_INTENT=result_delivered|token=" + token + "|code=" + resultCode);
         } catch (Throwable failure) {
-            System.err.println("SDCROSS_INTENT=result_receive_failed|token=" + token + "|error=" + failure);
+            SdRuntimeDiagnostics.write("SDCROSS_INTENT=result_receive_failed|token=" + token + "|error=" + failure);
         }
     }
 

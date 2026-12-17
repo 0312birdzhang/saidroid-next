@@ -217,6 +217,19 @@ public final class SdIntentRegistry {
                 || Boolean.getBoolean("saidroid.cli.offline");
     }
 
+    public static void refreshIfStaleAsync() {
+        if (!canWriteSharedRegistry()) return;
+        Thread worker = new Thread(new Runnable() {
+            @Override public void run() {
+                synchronized (LOCK) {
+                    loadRootLocked();
+                }
+            }
+        }, "SailDroid intent registry refresh");
+        worker.setDaemon(true);
+        worker.start();
+    }
+
     private static JSONObject loadRootLocked() {
         long nowNs = System.nanoTime();
         if (cachedRoot != null && cachedStatNs != 0L && (nowNs - cachedStatNs) < 500_000_000L) {
@@ -230,6 +243,19 @@ public final class SdIntentRegistry {
         }
         JSONObject parsed = readFileUnlocked(file);
         if (parsed != null) {
+            if (!scannedOnce && canWriteSharedRegistry() && needsMetadataRefresh(parsed)) {
+                scannedOnce = true;
+                try {
+                    JSONObject rebuilt = scanInstalledApps();
+                    if (rebuilt != null) {
+                        cachedRoot = rebuilt;
+                        cachedMtime = file.isFile() ? file.lastModified() : -1L;
+                        cachedStatNs = nowNs;
+                        return cachedRoot;
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
             cachedRoot = parsed;
             cachedMtime = mtime;
             cachedStatNs = nowNs;
@@ -254,6 +280,17 @@ public final class SdIntentRegistry {
         }
         cachedMtime = mtime;
         return cachedRoot;
+    }
+
+    private static boolean needsMetadataRefresh(JSONObject root) {
+        JSONObject pkgs = root != null ? root.optJSONObject("packages") : null;
+        if (pkgs == null || pkgs.length() == 0) return false;
+        Iterator<String> keys = pkgs.keys();
+        while (keys.hasNext()) {
+            JSONObject entry = pkgs.optJSONObject(keys.next());
+            if (entry != null && !entry.has("versionCode")) return true;
+        }
+        return false;
     }
 
     private static JSONObject scanInstalledApps() {

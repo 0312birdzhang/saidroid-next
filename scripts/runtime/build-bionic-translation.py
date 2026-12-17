@@ -88,6 +88,7 @@ def build_bionic_translation(out_dir: Path, verify_ref: Path | None = None) -> d
         'bionic___fgets_chk',
         'bionic___fread_chk',
         'bionic___fwrite_chk',
+        'bionic_getnameinfo',
     ):
         assert sym in libc_exports, f'Missing {sym} in libc_bio.so.0'
     assert b'TracerPid:' not in (out_dir / 'libc_bio.so.0').read_bytes(), 'Broken TracerPid override still present in libc_bio.so.0'
@@ -97,7 +98,7 @@ def build_bionic_translation(out_dir: Path, verify_ref: Path | None = None) -> d
         )
 
     libdl_exports = defined_exports(out_dir / 'libdl_bio.so.0')
-    for sym in ('bionic_dl_iterate_phdr', 'sd_mixed_dl_iterate_phdr', 'bionic_cfi_check'):
+    for sym in ('bionic_dl_iterate_phdr', 'sd_mixed_dl_iterate_phdr', 'bionic_cfi_check', 'rtld_db_dlactivity'):
         assert sym in libdl_exports, f'Missing {sym} in libdl_bio.so.0'
 
     pthread_exports = defined_exports(out_dir / 'libpthread_bio.so.0')

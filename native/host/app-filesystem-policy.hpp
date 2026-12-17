@@ -206,8 +206,7 @@ sd_install_adaptive_filesystem_sandbox(const SdSandboxPolicyConfig &cfg) {
       "/usr",        "/lib",        "/lib64",    "/bin",
       "/sbin",       "/etc",        "/system",   "/vendor",
       "/odm",        "/apex",       "/proc",     "/sys",
-      "/system_ext", "/product",    "/marble-gpu", "/marble-direct-qt",
-      "/mnt/marble-hal",
+      "/system_ext", "/product",
       "/opt/saildroid", "/home/art/current", "/home/art/lib",
       "/home/art/framework",
       "/var/lib/saildroid-app-permissions",
@@ -239,7 +238,6 @@ sd_install_adaptive_filesystem_sandbox(const SdSandboxPolicyConfig &cfg) {
       "/run/display",
       "/run/dbus",
       "/var/run/dbus",
-      "/run/marble-droidmedia",
   };
   for (const char *p : rw_paths)
     add_path_rule(ruleset_fd, p, rw_dir, rw_file, handled_fs);

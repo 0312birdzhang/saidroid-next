@@ -1,4 +1,7 @@
 import android.Manifest;
+import android.app.ActivityThread;
+import android.app.PendingIntent;
+import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.location.Criteria;
 import android.location.ILocationListener;
@@ -94,6 +97,7 @@ public final class SdLocationManager implements InvocationHandler {
     private volatile LocationBackend backend = DEFAULT_BACKEND;
     private volatile PermissionChecker permissionChecker = DEFAULT_PERMS;
     private volatile boolean hostForeground = true;
+    private volatile boolean foregroundServiceActive = false;
     private volatile long minPollIntervalMs = 1000L;
     private volatile Location lastFix;
     private volatile long lastFixNs;
@@ -101,14 +105,17 @@ public final class SdLocationManager implements InvocationHandler {
 
     private static final class ListenerEntry {
         final ILocationListener listener;
+        final PendingIntent pendingIntent;
         final String provider;
         final boolean fine;
         final long intervalMs;
         int remainingUpdates;
         long nextDueMs;
 
-        ListenerEntry(ILocationListener listener, String provider, boolean fine, long intervalMs, int numUpdates) {
+        ListenerEntry(ILocationListener listener, PendingIntent pendingIntent, String provider,
+                      boolean fine, long intervalMs, int numUpdates) {
             this.listener = listener;
+            this.pendingIntent = pendingIntent;
             this.provider = provider;
             this.fine = fine;
             this.intervalMs = intervalMs;
@@ -135,6 +142,14 @@ public final class SdLocationManager implements InvocationHandler {
             if (INSTANCE.hostForeground == foreground) return;
             INSTANCE.hostForeground = foreground;
             if (foreground) INSTANCE.pollLock.notifyAll();
+        }
+    }
+
+    public static void setForegroundServiceActive(boolean active) {
+        synchronized (INSTANCE.pollLock) {
+            if (INSTANCE.foregroundServiceActive == active) return;
+            INSTANCE.foregroundServiceActive = active;
+            if (active) INSTANCE.pollLock.notifyAll();
         }
     }
 
@@ -209,6 +224,17 @@ public final class SdLocationManager implements InvocationHandler {
         float acc = (float) raw[5];
         if (acc <= 0f || Float.isNaN(acc)) acc = fine ? 15.0f : 50.0f;
         loc.setAccuracy(acc);
+        if (raw.length >= 9) {
+            int vfields = (int) raw[6];
+            if ((vfields & 0x1) != 0 && !Double.isNaN(raw[7]) && raw[7] >= 0.0) {
+                loc.setSpeed((float) raw[7]);
+            }
+            if ((vfields & 0x2) != 0 && !Double.isNaN(raw[8])) {
+                float b = (float) (raw[8] % 360.0);
+                if (b < 0f) b += 360f;
+                loc.setBearing(b);
+            }
+        }
         long tsMs = raw[1] > 1_000_000_000.0 ? (long) (raw[1] * 1000.0) : System.currentTimeMillis();
         loc.setTime(tsMs);
         try {
@@ -244,7 +270,7 @@ public final class SdLocationManager implements InvocationHandler {
                     pollThread = null;
                     return;
                 }
-                if (!hostForeground) {
+                if (!hostForeground && !foregroundServiceActive) {
                     try {
                         pollLock.wait(2000L);
                     } catch (InterruptedException ignored) {
@@ -278,14 +304,22 @@ public final class SdLocationManager implements InvocationHandler {
             Location fix = fetchLocation(null, anyFine, false);
             synchronized (pollLock) {
                 for (ListenerEntry entry : due) {
-                    IBinder key = entry.listener.asBinder();
-                    if (!listeners.containsKey(key)) continue;
+                    IBinder key = entry.listener != null
+                            ? entry.listener.asBinder()
+                            : (entry.pendingIntent != null ? entry.pendingIntent.getTarget().asBinder() : null);
+                    if (key == null || !listeners.containsKey(key)) continue;
                     entry.nextDueMs = deliveredAt + entry.intervalMs;
                     if (fix == null) continue;
                     Location out = new Location(fix);
                     out.setProvider(entry.provider);
                     try {
-                        entry.listener.onLocationChanged(out);
+                        if (entry.listener != null) {
+                            entry.listener.onLocationChanged(out);
+                        } else if (entry.pendingIntent != null) {
+                            Intent fill = new Intent();
+                            fill.putExtra(LocationManager.KEY_LOCATION_CHANGED, out);
+                            entry.pendingIntent.send(ActivityThread.currentApplication(), 0, fill);
+                        }
                         if (entry.remainingUpdates > 0 && entry.remainingUpdates < Integer.MAX_VALUE) {
                             entry.remainingUpdates--;
                             if (entry.remainingUpdates <= 0) {
@@ -386,14 +420,17 @@ public final class SdLocationManager implements InvocationHandler {
             boolean requireFine = LocationManager.GPS_PROVIDER.equals(provider);
             requireLocationPermission(requireFine);
             ILocationListener listener = (ILocationListener) args[1];
-            if (listener != null) {
+            PendingIntent pendingIntent = (args.length > 2 && args[2] instanceof PendingIntent)
+                    ? (PendingIntent) args[2] : null;
+            if (listener != null || pendingIntent != null) {
                 long rawInterval = request != null ? request.getInterval() : 5000L;
                 long interval = Math.max(minPollIntervalMs, Math.min(60_000L, rawInterval <= 0 ? 5000L : rawInterval));
                 int numUpdates = request != null ? request.getNumUpdates() : Integer.MAX_VALUE;
                 if (numUpdates <= 0) numUpdates = Integer.MAX_VALUE;
                 boolean fine = hasFinePermission() && !LocationManager.NETWORK_PROVIDER.equals(provider);
+                IBinder key = listener != null ? listener.asBinder() : pendingIntent.getTarget().asBinder();
                 synchronized (pollLock) {
-                    listeners.put(listener.asBinder(), new ListenerEntry(listener, provider, fine, interval, numUpdates));
+                    listeners.put(key, new ListenerEntry(listener, pendingIntent, provider, fine, interval, numUpdates));
                     ensurePollerRunningLocked();
                 }
             }
@@ -420,11 +457,12 @@ public final class SdLocationManager implements InvocationHandler {
         }
         if ("removeUpdates".equals(name)) {
             ILocationListener listener = args != null && args.length > 0 ? (ILocationListener) args[0] : null;
-            if (listener != null) {
-                synchronized (pollLock) {
-                    listeners.remove(listener.asBinder());
-                    pollLock.notifyAll();
-                }
+            PendingIntent pi = (args != null && args.length > 1 && args[1] instanceof PendingIntent)
+                    ? (PendingIntent) args[1] : null;
+            synchronized (pollLock) {
+                if (listener != null) listeners.remove(listener.asBinder());
+                if (pi != null && pi.getTarget() != null) listeners.remove(pi.getTarget().asBinder());
+                pollLock.notifyAll();
             }
             return null;
         }

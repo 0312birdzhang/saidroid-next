@@ -19,10 +19,19 @@ import java.util.Set;
 
 /** Package metadata is parsed from the selected installed APK, never guessed. */
 public final class SdApkPackage {
-    public static final String NAME=System.getProperty("saidroid.package","com.tencent.mobileqq");
-    public static final String APK=System.getProperty("saidroid.apk","/home/art/realapps/qq.apk");
-    public static final String NATIVE=System.getProperty("saidroid.native", "/home/art/realapps/qq-libs");
-    public static final String DATA=System.getProperty("saidroid.data","/home/art/data/qq");
+    public static final String NAME=System.getProperty("saidroid.package","");
+    public static final String APK=System.getProperty("saidroid.apk","");
+    public static final String NATIVE=System.getProperty("saidroid.native","");
+    public static final String DATA=System.getProperty("saidroid.data","");
+    public static final String[] SPLIT_APKS=parseColonList(System.getProperty("saidroid.split.apks",""));
+    public static final String[] SPLIT_NAMES=parseColonList(System.getProperty("saidroid.split.names",""));
+    private static String[] parseColonList(String raw){
+        if(raw==null||raw.isEmpty())return null;
+        String[] parts=raw.split(":");
+        ArrayList<String> out=new ArrayList<String>(parts.length);
+        for(String p:parts)if(p!=null&&!p.isEmpty())out.add(p);
+        return out.isEmpty()?null:out.toArray(new String[out.size()]);
+    }
     private static PackageParser.Package parsed;
     private static ApplicationInfo baseAppInfo;
     private static Map<String,PackageParser.Activity> activityIndex;
@@ -33,7 +42,15 @@ public final class SdApkPackage {
 
     public static synchronized PackageParser.Package parsed(){
         if(parsed==null)try{
-            PackageParser.Package pkg=new PackageParser().parsePackage(new File(APK),0);
+            if(NAME.isEmpty()||APK.isEmpty())throw new IllegalStateException("saidroid.package and saidroid.apk properties are required");
+            File parseTarget=new File(APK);
+            if(SPLIT_APKS!=null&&SPLIT_APKS.length>0){
+                File canonicalBase=parseTarget.getCanonicalFile();
+                if(canonicalBase.getParentFile()!=null&&canonicalBase.getParentFile().isDirectory()){
+                    parseTarget=canonicalBase.getParentFile();
+                }
+            }
+            PackageParser.Package pkg=new PackageParser().parsePackage(parseTarget,0);
             if(!NAME.equals(pkg.packageName))throw new SecurityException("APK package differs from its installation record");
             // API28 leaves the implicit application/component process unset.
             // Components without android:process belong to the application's process.
@@ -63,6 +80,20 @@ public final class SdApkPackage {
             proto.deviceProtectedDataDir=DATA+"/device-protected";
             proto.credentialProtectedDataDir=DATA;
             proto.sourceDir=proto.publicSourceDir=APK;
+            if(SPLIT_APKS!=null&&SPLIT_APKS.length>0){
+                proto.splitSourceDirs=SPLIT_APKS.clone();
+                proto.splitPublicSourceDirs=SPLIT_APKS.clone();
+                if(pkg.splitNames!=null&&pkg.splitNames.length==SPLIT_APKS.length){
+                    proto.splitNames=pkg.splitNames.clone();
+                }else if(SPLIT_NAMES!=null&&SPLIT_NAMES.length==SPLIT_APKS.length){
+                    proto.splitNames=SPLIT_NAMES.clone();
+                }
+                if(pkg.applicationInfo!=null){
+                    proto.splitDependencies=pkg.applicationInfo.splitDependencies;
+                    proto.splitClassLoaderNames=pkg.applicationInfo.splitClassLoaderNames!=null
+                            ?pkg.applicationInfo.splitClassLoaderNames.clone():null;
+                }
+            }
             proto.nativeLibraryDir=NATIVE;
             proto.dataDir=DATA;
             if(proto.className==null)proto.className="android.app.Application";
@@ -87,6 +118,11 @@ public final class SdApkPackage {
         ApplicationInfo result=new ApplicationInfo(baseAppInfo);
         result.metaData=baseAppInfo.metaData;
         result.sharedLibraryFiles=baseAppInfo.sharedLibraryFiles!=null?baseAppInfo.sharedLibraryFiles.clone():null;
+        result.splitNames=baseAppInfo.splitNames!=null?baseAppInfo.splitNames.clone():null;
+        result.splitSourceDirs=baseAppInfo.splitSourceDirs!=null?baseAppInfo.splitSourceDirs.clone():null;
+        result.splitPublicSourceDirs=baseAppInfo.splitPublicSourceDirs!=null?baseAppInfo.splitPublicSourceDirs.clone():null;
+        result.splitClassLoaderNames=baseAppInfo.splitClassLoaderNames!=null?baseAppInfo.splitClassLoaderNames.clone():null;
+        result.splitDependencies=baseAppInfo.splitDependencies;
         return result;
     }
 
@@ -117,7 +153,7 @@ public final class SdApkPackage {
     public static boolean hasDeclaredComponent(ComponentName component){
         if(component==null||!NAME.equals(component.getPackageName()))return false;
         String cls=component.getClassName();
-        if(SdDocumentPicker.class.getName().equals(cls))return true;
+        if(SdDocumentPicker.class.getName().equals(cls)||SdCameraCapture.class.getName().equals(cls))return true;
         parsed();
         return declaredClassNames.contains(cls);
     }
@@ -151,6 +187,7 @@ public final class SdApkPackage {
 
     public static ActivityInfo activityInfo(ComponentName component,int flags){
         if(component!=null&&NAME.equals(component.getPackageName())&&SdDocumentPicker.class.getName().equals(component.getClassName()))return SdDocumentPicker.activityInfo();
+        if(component!=null&&NAME.equals(component.getPackageName())&&SdCameraCapture.class.getName().equals(component.getClassName()))return SdCameraCapture.activityInfo();
         if(component!=null&&SdPermissionController.PACKAGE.equals(component.getPackageName())&&SdPermissionController.class.getName().equals(component.getClassName()))return SdPermissionController.settingsActivityInfo();
         if(component!=null&&SdExternalIntents.PACKAGE.equals(component.getPackageName())){
             if(SdExternalIntents.URL_CLASS.equals(component.getClassName()))return SdExternalIntents.activityInfo(SdExternalIntents.URL_CLASS,"Sailfish 浏览器");
@@ -325,6 +362,7 @@ public final class SdApkPackage {
             }
         }
         if(result.isEmpty()){ResolveInfo document=SdDocumentPicker.resolve(intent,type);if(document!=null)result.add(document);}
+        if(result.isEmpty()){ResolveInfo capture=SdCameraCapture.resolve(intent,type);if(capture!=null)result.add(capture);}
         if(result.isEmpty()){
             List<ResolveInfo> cross=SdIntentRegistry.query(unwrapped,type,NAME,flags);
             if(!cross.isEmpty())result.addAll(cross);
@@ -344,6 +382,12 @@ public final class SdApkPackage {
         ApplicationInfo app=applicationInfo();
         PackageInfo result=new PackageInfo();
         result.packageName=NAME;result.versionCode=source.mVersionCode;result.versionName=source.mVersionName;result.applicationInfo=app;result.installLocation=source.installLocation;
+        if(app.splitNames!=null&&app.splitNames.length>0){
+            result.splitNames=app.splitNames.clone();
+            if(source.splitRevisionCodes!=null&&source.splitRevisionCodes.length==app.splitNames.length){
+                result.splitRevisionCodes=source.splitRevisionCodes.clone();
+            }
+        }
         if((flags&PackageManager.GET_INSTRUMENTATION)!=0){java.util.ArrayList<android.content.pm.InstrumentationInfo> entries=new java.util.ArrayList<android.content.pm.InstrumentationInfo>();for(PackageParser.Instrumentation item:source.instrumentation)entries.add(SdInstrumentation.info(new ComponentName(NAME,item.info.name)));result.instrumentation=entries.toArray(new android.content.pm.InstrumentationInfo[entries.size()]);}
         SdComponentState.Snapshot states=new SdComponentState.Snapshot();
         boolean includeDisabled=includeDisabled(flags);

@@ -398,6 +398,14 @@ try:
     assert r_act.returncode == 0, r_act.stderr
     wait_frozen(fz.pid, False, timeout=1.5)
     assert 'activate' in request(fz, 'ControlLog')['commands']
+    deadline_hr = time.monotonic() + 1.5
+    while time.monotonic() < deadline_hr:
+        if any(c.startswith('event host_resume:') for c in request(fz_svc, 'ControlLog')['commands']):
+            break
+        time.sleep(0.02)
+    assert any(c.startswith('event host_resume:') for c in request(fz_svc, 'ControlLog')['commands']), (
+        f"Expected host_resume event on sibling service after foreground thaw, got {request(fz_svc, 'ControlLog')}"
+    )
 
     # 6. Pre-thaw on StartService (from package member or verify StartService pre-thaws)
     wait_frozen(fz.pid, True)

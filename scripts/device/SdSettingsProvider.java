@@ -13,57 +13,157 @@ import java.io.FileOutputStream;
 /** Runtime-local Android settings; never writes Sailfish system settings. */
 public final class SdSettingsProvider extends ContentProvider {
     private final HashMap<String,String> values=new HashMap<String,String>();
+    private boolean defaultsLoaded=false;
+    private void putDefault(String key,String value){
+        if(value!=null&&!values.containsKey(key))values.put(key,value);
+    }
+    private synchronized void ensureDefaults(){
+        if(defaultsLoaded)return;
+        defaultsLoaded=true;
+        String fontScale="1.0";
+        try{
+            if(getContext()!=null&&getContext().getResources()!=null){
+                fontScale=Float.toString(getContext().getResources().getConfiguration().fontScale);
+            }
+        }catch(Throwable ignored){}
+        String model="Android";
+        try{
+            String m=android.os.Build.MODEL;
+            if(m!=null&&!m.isEmpty())model=m;
+        }catch(Throwable ignored){}
+        // System settings
+        putDefault("system/font_scale",fontScale);
+        putDefault("system/sound_effects_enabled","0");
+        putDefault("system/screen_brightness","128");
+        putDefault("system/screen_brightness_mode","0");
+        putDefault("system/screen_off_timeout","60000");
+        putDefault("system/accelerometer_rotation","1");
+        putDefault("system/user_rotation","0");
+        putDefault("system/time_12_24","24");
+        putDefault("system/haptic_feedback_enabled","1");
+        putDefault("system/auto_time","1");
+        putDefault("system/auto_time_zone","1");
+        putDefault("system/mode_ringer","2");
+        putDefault("system/volume_music","11");
+        putDefault("system/volume_ring","5");
+        putDefault("system/volume_alarm","6");
+        putDefault("system/volume_system","5");
+        // Global settings
+        putDefault("global/animator_duration_scale","1.0");
+        putDefault("global/window_animation_scale","1.0");
+        putDefault("global/transition_animation_scale","1.0");
+        putDefault("global/adb_enabled","0");
+        putDefault("global/development_settings_enabled","0");
+        putDefault("global/device_provisioned","1");
+        putDefault("global/device_name",model);
+        putDefault("global/auto_time","1");
+        putDefault("global/auto_time_zone","1");
+        putDefault("global/airplane_mode_on","0");
+        putDefault("global/stay_on_while_plugged_in","0");
+        putDefault("global/boot_count","1");
+        putDefault("global/mobile_data","1");
+        putDefault("global/data_roaming","0");
+        putDefault("global/wifi_on","1");
+        putDefault("global/bluetooth_on","0");
+        putDefault("global/usb_mass_storage_enabled","0");
+        putDefault("global/http_proxy","");
+        // Secure settings
+        putDefault("secure/accessibility_enabled","0");
+        putDefault("secure/enabled_accessibility_services","");
+        putDefault("secure/adb_enabled","0");
+        putDefault("secure/development_settings_enabled","0");
+        putDefault("secure/mock_location","0");
+        putDefault("secure/user_setup_complete","1");
+        putDefault("secure/install_non_market_apps","0");
+        putDefault("secure/default_input_method","org.saildroid.ime/.MaliitInputMethodService");
+        putDefault("secure/enabled_input_methods","org.saildroid.ime/.MaliitInputMethodService");
+        putDefault("secure/location_mode","3");
+        putDefault("secure/bluetooth_name",model);
+    }
     @Override public boolean onCreate(){
-        values.put("system/font_scale",Float.toString(getContext().getResources().getConfiguration().fontScale));
-        values.put("global/animator_duration_scale","1.0");values.put("global/window_animation_scale","1.0");values.put("global/transition_animation_scale","1.0");
-        values.put("system/sound_effects_enabled","0"); // No host sound-effect producer is advertised.
-        values.put("secure/accessibility_enabled","0"); // No Android accessibility service is installed.
+        ensureDefaults();
         return true;
     }
-    private synchronized String get(String table,String name){
-        if(table.equals("secure")&&name.equals("android_id")){
-            String current=values.get("secure/android_id");if(current!=null)return current;
-            File dir=new File(System.getProperty("saidroid.settings.directory","/home/art/data/settings"));
-            File file=new File(dir,"android-id");
-            File lockFile=new File(dir,"android-id.lock");
-            try{
-                dir.mkdirs();
-                try(java.io.RandomAccessFile raf=new java.io.RandomAccessFile(lockFile,"rw");
-                    java.nio.channels.FileLock flock=raf.getChannel().lock()){
-                    if(file.isFile()){
-                        try(FileInputStream input=new FileInputStream(file)){
-                            byte[] raw=new byte[16];
-                            int off=0;
-                            while(off<16){
-                                int n=input.read(raw,off,16-off);
-                                if(n<=0)break;
-                                off+=n;
-                            }
-                            if(off==16)current=new String(raw,"US-ASCII");
+    private String resolveAndroidIdScope(){
+        String pkg=null;
+        try{pkg=getCallingPackage();}catch(Throwable ignored){}
+        if(pkg==null||pkg.isEmpty()||"android".equals(pkg)){
+            try{pkg=android.app.ActivityThread.currentPackageName();}catch(Throwable ignored){}
+        }
+        if(pkg==null||pkg.isEmpty()||"android".equals(pkg))pkg=System.getProperty("saidroid.package");
+        if(pkg==null||pkg.isEmpty()||"android".equals(pkg))pkg=System.getenv("SAILDROID_PACKAGE");
+        if(pkg==null||pkg.isEmpty()||"android".equals(pkg))return null;
+        return pkg;
+    }
+    private static String deriveScopedSsaid(String deviceSeed,String scopePackage){
+        if(scopePackage==null||scopePackage.isEmpty())return deviceSeed;
+        try{
+            java.security.MessageDigest digest=java.security.MessageDigest.getInstance("SHA-256");
+            digest.update("saildroid-ssaid-v1:".getBytes("UTF-8"));
+            digest.update(deviceSeed.getBytes("US-ASCII"));
+            digest.update((byte)':');
+            digest.update(scopePackage.getBytes("UTF-8"));
+            byte[] hash=digest.digest();
+            StringBuilder hex=new StringBuilder(16);
+            for(int i=0;i<8;i++)hex.append(String.format(java.util.Locale.US,"%02x",hash[i]&255));
+            return hex.toString();
+        }catch(Exception failure){throw new IllegalStateException("Cannot derive per-app Android SSAID",failure);}
+    }
+    private String loadOrCreateDeviceSeed(){
+        String seed=values.get("_seed/android_id");
+        if(seed!=null)return seed;
+        File dir=new File(System.getProperty("saidroid.settings.directory","/home/art/data/settings"));
+        File file=new File(dir,"android-id");
+        File lockFile=new File(dir,"android-id.lock");
+        try{
+            dir.mkdirs();
+            try(java.io.RandomAccessFile raf=new java.io.RandomAccessFile(lockFile,"rw");
+                java.nio.channels.FileLock flock=raf.getChannel().lock()){
+                if(file.isFile()){
+                    try(FileInputStream input=new FileInputStream(file)){
+                        byte[] raw=new byte[16];
+                        int off=0;
+                        while(off<16){
+                            int n=input.read(raw,off,16-off);
+                            if(n<=0)break;
+                            off+=n;
                         }
-                    }
-                    if(current==null){
-                        byte[] random=new byte[8];
-                        new java.security.SecureRandom().nextBytes(random);
-                        StringBuilder text=new StringBuilder();
-                        for(byte b:random)text.append(String.format(java.util.Locale.US,"%02x",b&255));
-                        current=text.toString();
-                        File tmp=new File(dir,"android-id.tmp."+android.os.Process.myPid());
-                        try(FileOutputStream output=new FileOutputStream(tmp)){
-                            output.write(current.getBytes("US-ASCII"));
-                            output.getFD().sync();
-                        }
-                        if(!tmp.renameTo(file)){
-                            try(FileOutputStream output=new FileOutputStream(file)){
-                                output.write(current.getBytes("US-ASCII"));
-                                output.getFD().sync();
-                            }
-                            tmp.delete();
-                        }
+                        if(off==16)seed=new String(raw,"US-ASCII");
                     }
                 }
-                values.put("secure/android_id",current);return current;
-            }catch(java.io.IOException failure){throw new IllegalStateException("Cannot persist Android runtime identity",failure);}
+                if(seed==null){
+                    byte[] random=new byte[8];
+                    new java.security.SecureRandom().nextBytes(random);
+                    StringBuilder text=new StringBuilder();
+                    for(byte b:random)text.append(String.format(java.util.Locale.US,"%02x",b&255));
+                    seed=text.toString();
+                    File tmp=new File(dir,"android-id.tmp."+android.os.Process.myPid());
+                    try(FileOutputStream output=new FileOutputStream(tmp)){
+                        output.write(seed.getBytes("US-ASCII"));
+                        output.getFD().sync();
+                    }
+                    if(!tmp.renameTo(file)){
+                        try(FileOutputStream output=new FileOutputStream(file)){
+                            output.write(seed.getBytes("US-ASCII"));
+                            output.getFD().sync();
+                        }
+                        tmp.delete();
+                    }
+                }
+            }
+            values.put("_seed/android_id",seed);return seed;
+        }catch(java.io.IOException failure){throw new IllegalStateException("Cannot persist Android runtime identity",failure);}
+    }
+    private synchronized String get(String table,String name){
+        ensureDefaults();
+        if(table.equals("secure")&&name.equals("android_id")){
+            String override=values.get("secure/android_id");if(override!=null)return override;
+            String scope=resolveAndroidIdScope();
+            String cacheKey="_ssaid/android_id/"+(scope==null?"":scope);
+            String cached=values.get(cacheKey);if(cached!=null)return cached;
+            String scoped=deriveScopedSsaid(loadOrCreateDeviceSeed(),scope);
+            values.put(cacheKey,scoped);
+            return scoped;
         }
         return values.get(table+"/"+name);
     }

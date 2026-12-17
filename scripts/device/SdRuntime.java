@@ -55,6 +55,10 @@ public final class SdRuntime {
     }
 
     public static void ensureUiHost(){
+        ensureUiHost(false);
+    }
+
+    public static void ensureUiHost(boolean embedded){
         if(SdWindowHost.isStarted())return;
         ensureUiBackends();
         SdAudio.install();
@@ -65,9 +69,11 @@ public final class SdRuntime {
             android.view.ThreadedRenderer.setIsolatedProcess(true);
             System.err.println("SDHWUI=enabled|pipeline=android-hwui-gles-wayland|cpu_readback=0|promoted=service");
         }
+        String proc = SdApkPackage.processName();
+        boolean useEmbedded = embedded && proc != null && !proc.equals(SdApkPackage.NAME);
+        SdWindowHost.setEmbeddedMode(useEmbedded);
         SdWindowHost.install(System.getProperty("saidroid.window.library",System.getenv("ANDROID_ROOT")+"/lib/libsdwindow.so"));
-        SdWindowHost.start(SdApkPackage.NAME,"org.saildroid.app.p"+packageHash());
-        org.saildroid.host.HostApi.activateSelf();
+        SdWindowHost.start(SdApkPackage.NAME,"org.saildroid.app.p"+packageHash(),true);
     }
 
     private static String packageHash(){
@@ -78,15 +84,15 @@ public final class SdRuntime {
     private static void set(Object object,String name,Object value)throws Exception{Field field=object.getClass().getDeclaredField(name);field.setAccessible(true);field.set(object,value);}
 
     private static void preloadJ2V8(ApplicationInfo app, ClassLoader loader) {
-        if (!"com.xingin.xhs".equals(app.packageName) || app.nativeLibraryDir == null ||
+        if (app.nativeLibraryDir == null ||
                 !new java.io.File(app.nativeLibraryDir, "libj2v8.so").isFile()) return;
         try {
             Class<?> v8 = Class.forName("com.eclipsesource.v8.V8", false, loader);
             if (v8.getClassLoader() != loader) return;
             Method flags = v8.getDeclaredMethod("_setFlags", String.class);
             if (!java.lang.reflect.Modifier.isNative(flags.getModifiers())) return;
-            // This app's J2V8 loader can mark the library as loaded after a failed
-            // load. Give ART the bundled provider in the owner's namespace first.
+            // Some J2V8 loaders mark the library as loaded after a failed load.
+            // Give ART the bundled provider in the owner's namespace first.
             Method load = Runtime.class.getDeclaredMethod("loadLibrary0", ClassLoader.class, String.class);
             load.setAccessible(true);
             load.invoke(Runtime.getRuntime(), v8.getClassLoader(), "j2v8");
@@ -94,6 +100,20 @@ public final class SdRuntime {
         } catch (ReflectiveOperationException | LinkageError failure) {
             Throwable cause = failure.getCause() != null ? failure.getCause() : failure;
             System.err.println("SDAPP_NATIVE=unavailable|library=j2v8|error=" + cause);
+        }
+    }
+
+    private static void preloadMmkv(ApplicationInfo app, ClassLoader loader) {
+        if (app.nativeLibraryDir == null ||
+                !new java.io.File(app.nativeLibraryDir, "libmmkv.so").isFile()) return;
+        try {
+            Class<?> mmkv = Class.forName("com.tencent.mmkv.MMKV", false, loader);
+            Method load = Runtime.class.getDeclaredMethod("loadLibrary0", ClassLoader.class, String.class);
+            load.setAccessible(true);
+            load.invoke(Runtime.getRuntime(), mmkv.getClassLoader(), "mmkv");
+        } catch (ReflectiveOperationException | LinkageError failure) {
+            Throwable cause = failure.getCause() != null ? failure.getCause() : failure;
+            System.err.println("SDAPP_NATIVE=unavailable|library=mmkv|error=" + cause);
         }
     }
 
@@ -106,7 +126,9 @@ public final class SdRuntime {
     }
 
     private static void initializeFramework(boolean application,boolean deferUiBackends,boolean deferWebView)throws Exception{
-        System.load(System.getProperty("saidroid.bridge.library","/home/art/lib/libsdbridge.so"));
+        String androidRoot=System.getenv("ANDROID_ROOT");
+        String defaultBridge=(androidRoot!=null&&!androidRoot.isEmpty()?androidRoot:"/home/art/current")+"/lib/libsdbridge.so";
+        System.load(System.getProperty("saidroid.bridge.library",defaultBridge));
         String nativeRuntime=System.getProperty("saidroid.native.runtime",System.getenv("ANDROID_ROOT")+"/android-libs");
         if(!SdBridge.loadBionicLibrary(nativeRuntime+"/libandroid_runtime.so",nativeRuntime))throw new IllegalStateException("Android native bootstrap failed");
         SdCryptoProvider.install();
@@ -152,79 +174,191 @@ public final class SdRuntime {
             Method reg = dalvik.system.VMRuntime.class.getDeclaredMethod(
                     "registerAppInfo", String.class, String[].class);
             reg.setAccessible(true);
-            reg.invoke(null, profilePath, new String[]{app.sourceDir});
+            String[] codePaths;
+            if (app.splitSourceDirs != null && app.splitSourceDirs.length > 0) {
+                codePaths = new String[1 + app.splitSourceDirs.length];
+                codePaths[0] = app.sourceDir;
+                System.arraycopy(app.splitSourceDirs, 0, codePaths, 1, app.splitSourceDirs.length);
+            } else {
+                codePaths = new String[]{app.sourceDir};
+            }
+            reg.invoke(null, profilePath, codePaths);
         } catch (Throwable ignored) {
         }
     }
 
     private static volatile boolean javaPathSandboxInstalled;
 
+    private static void checkPathSandbox(String op, String path, boolean write)
+            throws android.system.ErrnoException {
+        if (path == null) return;
+        int err = SdBridge.pathSandboxErrno(path, write);
+        if (err != 0) throw new android.system.ErrnoException(op, err);
+    }
+
+    /**
+     * Direct subclass of {@link libcore.io.ForwardingOs} so hot fd-based I/O
+     * (read, write, poll, fstat, recvfrom, sendto, close) avoids dynamic-proxy
+     * reflection, varargs allocation, and primitive boxing.
+     */
+    private static final class PathSandboxOs extends libcore.io.ForwardingOs {
+        PathSandboxOs(libcore.io.Os os) {
+            super(os);
+        }
+
+        @Override
+        public java.io.FileDescriptor open(String path, int flags, int mode)
+                throws android.system.ErrnoException {
+            int acc = flags & android.system.OsConstants.O_ACCMODE;
+            boolean write = acc == android.system.OsConstants.O_WRONLY
+                    || acc == android.system.OsConstants.O_RDWR
+                    || (flags & (android.system.OsConstants.O_CREAT
+                    | android.system.OsConstants.O_TRUNC
+                    | android.system.OsConstants.O_APPEND)) != 0;
+            checkPathSandbox("open", path, write);
+            return super.open(path, flags, mode);
+        }
+
+        @Override
+        public boolean access(String path, int mode) throws android.system.ErrnoException {
+            checkPathSandbox("access", path, (mode & android.system.OsConstants.W_OK) != 0);
+            return super.access(path, mode);
+        }
+
+        @Override
+        public void rename(String oldPath, String newPath) throws android.system.ErrnoException {
+            checkPathSandbox("rename", oldPath, true);
+            checkPathSandbox("rename", newPath, true);
+            super.rename(oldPath, newPath);
+        }
+
+        @Override
+        public void symlink(String oldPath, String newPath) throws android.system.ErrnoException {
+            checkPathSandbox("symlink", newPath, true);
+            super.symlink(oldPath, newPath);
+        }
+
+        @Override
+        public void link(String oldPath, String newPath) throws android.system.ErrnoException {
+            checkPathSandbox("link", newPath, true);
+            super.link(oldPath, newPath);
+        }
+
+        @Override
+        public void remove(String path) throws android.system.ErrnoException {
+            checkPathSandbox("remove", path, true);
+            super.remove(path);
+        }
+
+        @Override
+        public void unlink(String pathname) throws android.system.ErrnoException {
+            checkPathSandbox("unlink", pathname, true);
+            super.unlink(pathname);
+        }
+
+        @Override
+        public void mkdir(String path, int mode) throws android.system.ErrnoException {
+            checkPathSandbox("mkdir", path, true);
+            super.mkdir(path, mode);
+        }
+
+        @Override
+        public void mkfifo(String path, int mode) throws android.system.ErrnoException {
+            checkPathSandbox("mkfifo", path, true);
+            super.mkfifo(path, mode);
+        }
+
+        @Override
+        public void chmod(String path, int mode) throws android.system.ErrnoException {
+            checkPathSandbox("chmod", path, true);
+            super.chmod(path, mode);
+        }
+
+        @Override
+        public void chown(String path, int uid, int gid) throws android.system.ErrnoException {
+            checkPathSandbox("chown", path, true);
+            super.chown(path, uid, gid);
+        }
+
+        @Override
+        public void lchown(String path, int uid, int gid) throws android.system.ErrnoException {
+            checkPathSandbox("lchown", path, true);
+            super.lchown(path, uid, gid);
+        }
+
+        @Override
+        public void setxattr(String path, String name, byte[] value, int flags)
+                throws android.system.ErrnoException {
+            checkPathSandbox("setxattr", path, true);
+            super.setxattr(path, name, value, flags);
+        }
+
+        @Override
+        public void removexattr(String path, String name) throws android.system.ErrnoException {
+            checkPathSandbox("removexattr", path, true);
+            super.removexattr(path, name);
+        }
+
+        @Override
+        public android.system.StructStat stat(String path) throws android.system.ErrnoException {
+            checkPathSandbox("stat", path, false);
+            return super.stat(path);
+        }
+
+        @Override
+        public android.system.StructStat lstat(String path) throws android.system.ErrnoException {
+            checkPathSandbox("lstat", path, false);
+            return super.lstat(path);
+        }
+
+        @Override
+        public String readlink(String path) throws android.system.ErrnoException {
+            checkPathSandbox("readlink", path, false);
+            return super.readlink(path);
+        }
+
+        @Override
+        public android.system.StructStatVfs statvfs(String path) throws android.system.ErrnoException {
+            checkPathSandbox("statvfs", path, false);
+            return super.statvfs(path);
+        }
+
+        @Override
+        public byte[] getxattr(String path, String name) throws android.system.ErrnoException {
+            checkPathSandbox("getxattr", path, false);
+            return super.getxattr(path, name);
+        }
+
+        @Override
+        public String[] listxattr(String path) throws android.system.ErrnoException {
+            checkPathSandbox("listxattr", path, false);
+            return super.listxattr(path);
+        }
+
+        @Override
+        public void execv(String filename, String[] argv) throws android.system.ErrnoException {
+            checkPathSandbox("execv", filename, false);
+            super.execv(filename, argv);
+        }
+
+        @Override
+        public void execve(String filename, String[] argv, String[] envp)
+                throws android.system.ErrnoException {
+            checkPathSandbox("execve", filename, false);
+            super.execve(filename, argv, envp);
+        }
+    }
+
     private static void installJavaPathSandbox() {
         if (javaPathSandboxInstalled) return;
         if ("org.saildroid.manager".equals(SdApkPackage.NAME)) return;
         if ("1".equals(System.getenv("SAILDROID_DISABLE_PATH_SANDBOX"))) return;
         try {
-            Class<?> libcoreClass = Class.forName("libcore.io.Libcore");
-            Class<?> osInterface = Class.forName("libcore.io.Os");
-            Field osField = libcoreClass.getField("os");
-            final Object delegate = osField.get(null);
+            libcore.io.Os delegate = libcore.io.Libcore.os;
             if (delegate == null) return;
-            Object guarded = java.lang.reflect.Proxy.newProxyInstance(
-                    osInterface.getClassLoader(),
-                    new Class<?>[]{osInterface},
-                    new java.lang.reflect.InvocationHandler() {
-                        @Override
-                        public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
-                            String name = method.getName();
-                            if (args != null && args.length >= 1 && args[0] instanceof String) {
-                                String p0 = (String) args[0];
-                                if ("open".equals(name) && args.length >= 2 && args[1] instanceof Integer) {
-                                    int flags = ((Integer) args[1]).intValue();
-                                    int acc = flags & android.system.OsConstants.O_ACCMODE;
-                                    boolean write = acc == android.system.OsConstants.O_WRONLY
-                                            || acc == android.system.OsConstants.O_RDWR
-                                            || (flags & (android.system.OsConstants.O_CREAT
-                                            | android.system.OsConstants.O_TRUNC
-                                            | android.system.OsConstants.O_APPEND)) != 0;
-                                    if (!SdBridge.isPathSandboxAllowed(p0, write)) {
-                                        throw new android.system.ErrnoException("open", android.system.OsConstants.EACCES);
-                                    }
-                                } else if ("access".equals(name) && args.length >= 2 && args[1] instanceof Integer) {
-                                    boolean write = (((Integer) args[1]).intValue() & android.system.OsConstants.W_OK) != 0;
-                                    if (!SdBridge.isPathSandboxAllowed(p0, write)) {
-                                        throw new android.system.ErrnoException("access", android.system.OsConstants.EACCES);
-                                    }
-                                } else if ("rename".equals(name) && args.length >= 2 && args[1] instanceof String) {
-                                    if (!SdBridge.isPathSandboxAllowed(p0, true)
-                                            || !SdBridge.isPathSandboxAllowed((String) args[1], true)) {
-                                        throw new android.system.ErrnoException("rename", android.system.OsConstants.EACCES);
-                                    }
-                                } else if ("symlink".equals(name) && args.length >= 2 && args[1] instanceof String) {
-                                    if (!SdBridge.isPathSandboxAllowed((String) args[1], true)) {
-                                        throw new android.system.ErrnoException("symlink", android.system.OsConstants.EACCES);
-                                    }
-                                } else if ("remove".equals(name) || "mkdir".equals(name)
-                                        || "chmod".equals(name) || "chown".equals(name) || "lchown".equals(name)
-                                        || "setxattr".equals(name) || "removexattr".equals(name)) {
-                                    if (!SdBridge.isPathSandboxAllowed(p0, true)) {
-                                        throw new android.system.ErrnoException(name, android.system.OsConstants.EACCES);
-                                    }
-                                } else if ("stat".equals(name) || "lstat".equals(name) || "readlink".equals(name)
-                                        || "statvfs".equals(name) || "getxattr".equals(name) || "listxattr".equals(name)
-                                        || "execv".equals(name) || "execve".equals(name)) {
-                                    if (!SdBridge.isPathSandboxAllowed(p0, false)) {
-                                        throw new android.system.ErrnoException(name, android.system.OsConstants.EACCES);
-                                    }
-                                }
-                            }
-                            try {
-                                return method.invoke(delegate, args);
-                            } catch (java.lang.reflect.InvocationTargetException ite) {
-                                throw ite.getTargetException();
-                            }
-                        }
-                    });
-            osField.set(null, guarded);
+            if (!(delegate instanceof PathSandboxOs)) {
+                libcore.io.Libcore.os = new PathSandboxOs(delegate);
+            }
             javaPathSandboxInstalled = true;
             System.err.println("SDRUNTIME=java_path_sandbox|package=" + SdApkPackage.NAME + "|status=active");
         } catch (Throwable failure) {
@@ -270,7 +404,7 @@ public final class SdRuntime {
             SdStartup.phase("framework_start");initializeFramework(true,headlessBackground,true);SdStartup.phase("framework_ready");
             if(!headlessBackground)SdAudio.install();
             else SdAudio.installCore();
-            SdServices.installAll();Looper.prepareMainLooper();SdStartup.phase("services_ready");
+            SdServices.installAll();SdKeystoreService.installProvider();Looper.prepareMainLooper();SdStartup.phase("services_ready");
             SdStartup.phase("apk_metadata_start");
             ApplicationInfo initialApp=SdApkPackage.applicationInfo();
             int targetSdk=initialApp.targetSdkVersion;
@@ -331,11 +465,7 @@ public final class SdRuntime {
             SdStartup.phase("apk_classloader_start");ClassLoader loader=loaded.getClassLoader();SdStartup.phase("apk_classloader_ready");
             // Preserve the actual loader ownership required by MMKV's JNI registration.
             SdStartup.phase("mmkv_start");
-            if(new java.io.File(app.nativeLibraryDir,"libmmkv.so").isFile()){
-                Class<?> mmkv=Class.forName("com.tencent.mmkv.MMKV",false,loader);
-                Method load=Runtime.class.getDeclaredMethod("loadLibrary0",ClassLoader.class,String.class);load.setAccessible(true);
-                load.invoke(Runtime.getRuntime(),mmkv.getClassLoader(),"mmkv");
-            }
+            preloadMmkv(app, loader);
             SdStartup.phase("mmkv_ready");
             preloadJ2V8(app, loader);
             Class<?> binding=Class.forName("android.app.ActivityThread$AppBindData");
@@ -362,7 +492,10 @@ public final class SdRuntime {
             System.err.println("SDRUNTIME=application_ready|package="+app.packageName);
             if(serviceProcess){org.saildroid.host.HostApi.ready();System.err.println("SDRUNTIME=service_process_ready|process="+SdApkPackage.processName()+"|pid="+android.os.Process.myPid());Looper.loop();return;}
             if(SdInstrumentation.requested()){org.saildroid.host.HostApi.ready();System.err.println("SDINSTRUMENTATION=running|target="+app.packageName);Looper.loop();return;}
-            SdActivityHost.launchMainActivity(app.sourceDir);
+            SdIntentRegistry.refreshIfStaleAsync();
+            if(!SdExternalIntents.consumeEarlyCrossAppIntents()){
+                SdActivityHost.launchMainActivity(app.sourceDir);
+            }
             System.err.println("SDRUNTIME=activity_queued|package="+app.packageName);
             final String capture=System.getProperty("saidroid.capture.path");
             if(capture!=null)new android.os.Handler(Looper.getMainLooper()).postDelayed(new Runnable(){public void run(){

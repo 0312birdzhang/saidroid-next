@@ -18,4 +18,5 @@ public class SdBridge {
     @FastNative
     public static native long lastThawMonoMs();
     public static native boolean isPathSandboxAllowed(String path, boolean writeMode);
+    public static native int pathSandboxErrno(String path, boolean writeMode);
 }

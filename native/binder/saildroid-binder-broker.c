@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
@@ -18,6 +19,7 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 
 /* Kernel ABI layout assertions (LP64 Binder protocol v8). */
@@ -71,6 +73,9 @@ _Static_assert(sizeof(struct binder_fd_object) == 24,
 #define EPOLL_TAG_BINDER            1ULL
 #define EPOLL_TAG_CTRL_LISTEN       2ULL
 #define EPOLL_TAG_CTRL_CLIENT_BASE  0x100ULL
+#define EPOLL_TAG_SENSOR_BASE       0x200ULL
+#define MAX_HOST_SENSORS            8U
+#define SENSORD_SOCK_PATH           "/run/sensord.sock"
 
 #define STATUS_ERROR                (-1)
 #define STATUS_UNKNOWN_TRANSACTION  (-EBADMSG)
@@ -93,6 +98,7 @@ struct sensor_conn {
     pid_t pid;
     int receive_fd;
     int send_fd;
+    uint32_t enabled_mask;
 };
 
 struct ctrl_client {
@@ -159,6 +165,15 @@ static bool pin_read_i32(struct parcel_in *in, int32_t *out) {
     }
     memcpy(out, in->data + in->pos, 4U);
     in->pos += 4U;
+    return true;
+}
+
+static bool pin_read_i64(struct parcel_in *in, int64_t *out) {
+    if (in->pos > in->size || in->size - in->pos < 8U) {
+        return false;
+    }
+    memcpy(out, in->data + in->pos, 8U);
+    in->pos += 8U;
     return true;
 }
 
@@ -575,10 +590,13 @@ static struct service_entry *add_service_slot(void) {
     return slot;
 }
 
+static void sensorfw_sync_active_streams(void);
+
 static void close_sensor_conn_at(size_t idx) {
     if (idx >= g_sensor_conn_count) {
         return;
     }
+    uint32_t had_mask = g_sensor_conns[idx].enabled_mask;
     if (g_sensor_conns[idx].receive_fd >= 0) {
         close(g_sensor_conns[idx].receive_fd);
         g_sensor_conns[idx].receive_fd = -1;
@@ -591,6 +609,9 @@ static void close_sensor_conn_at(size_t idx) {
         g_sensor_conns[idx] = g_sensor_conns[g_sensor_conn_count - 1U];
     }
     g_sensor_conn_count--;
+    if (had_mask != 0U) {
+        sensorfw_sync_active_streams();
+    }
 }
 
 static void close_sensor_conns_for_pid(pid_t pid) {
@@ -654,7 +675,768 @@ static struct sensor_conn *create_sensor_conn(pid_t pid) {
     conn->pid = pid;
     conn->receive_fd = sv[0];
     conn->send_fd = sv[1];
+    conn->enabled_mask = 0U;
     return conn;
+}
+
+/* -------------------- Sailfish sensorfw Live Sensor Bridge -------------------- */
+
+/* Exact API 28 LP64 ASensorEvent layout (104 bytes = 0x68). */
+struct sd_asensor_event {
+    int32_t version;      /* +0x00: 104 */
+    int32_t sensor;       /* +0x04: handle */
+    int32_t type;         /* +0x08: Android SENSOR_TYPE_* */
+    int32_t reserved0;    /* +0x0c: 0 */
+    int64_t timestamp;    /* +0x10: CLOCK_BOOTTIME ns */
+    union {
+        float data[16];
+        struct {
+            float x;
+            float y;
+            float z;
+            int8_t status;
+            uint8_t reserved[3];
+        } vec;
+        struct {
+            int32_t what;
+            int32_t sensor;
+        } meta;
+        uint64_t u64_val[8];
+    } u;                  /* +0x18: 64 bytes */
+    uint32_t flags;       /* +0x58: 0 (bit31 requires ack draining) */
+    int32_t reserved1[3]; /* +0x5c: 0 */
+};
+
+_Static_assert(sizeof(struct sd_asensor_event) == 104,
+               "ASensorEvent must be exactly 104 bytes on LP64");
+
+enum sfw_fmt {
+    SFW_FMT_ACCEL = 1,    /* 24B: u64 ts_us, f32 x,y,z (mG), i32 pad */
+    SFW_FMT_GYRO = 2,     /* 24B: u64 ts_us, f32 x,y,z (mdeg/s), i32 pad */
+    SFW_FMT_MAG = 3,      /* 40B: u64 ts_us, i32 x,y,z (nT), i32 rx,ry,rz, i32 lvl, i32 pad */
+    SFW_FMT_ROT = 4,      /* 24B: u64 ts_us, f32 x,y,z (deg), i32 pad */
+    SFW_FMT_ALS = 5,      /* 16B: u64 ts_us, u32 lux, u32 pad */
+    SFW_FMT_PROX = 6,     /* 16B: u64 ts_us, u32 val, u8 within, u8 pad[3] */
+    SFW_FMT_PRESSURE = 7, /* 16B: u64 ts_us, u32 pressure_pa, u32 pad */
+};
+
+struct host_sensor {
+    int32_t handle;
+    int32_t android_type;
+    const char *plugin;
+    const char *dbus_iface;
+    const char *name;
+    const char *string_type;
+    float max_range;
+    float resolution;
+    float power_ma;
+    int32_t min_delay_us;
+    int32_t max_delay_us;
+    uint32_t flags;
+    enum sfw_fmt fmt;
+    size_t rec_size;
+    /* Live stream state (active when any sensor_conn enables this slot). */
+    int sock_fd;
+    int32_t session_id;
+    int32_t interval_ms;
+    uint8_t rx_buf[512];
+    size_t rx_used;
+    uint32_t rx_remaining;
+    bool rx_in_batch;
+};
+
+/* Minimal dynamic libdbus-1 ABI (keeps DT_NEEDED strictly libc.so.6). */
+struct sd_dbus_error {
+    const char *name;
+    const char *message;
+    uint64_t pad[6];
+};
+struct sd_dbus_iter {
+    void *pad[16];
+};
+
+typedef void (*fn_dbus_error_init)(struct sd_dbus_error *);
+typedef void (*fn_dbus_error_free)(struct sd_dbus_error *);
+typedef uint32_t (*fn_dbus_error_is_set)(const struct sd_dbus_error *);
+typedef void *(*fn_dbus_bus_get)(int, struct sd_dbus_error *);
+typedef void *(*fn_dbus_message_new_method_call)(const char *, const char *,
+                                                 const char *, const char *);
+typedef void (*fn_dbus_message_unref)(void *);
+typedef void (*fn_dbus_message_iter_init_append)(void *, struct sd_dbus_iter *);
+typedef uint32_t (*fn_dbus_message_iter_append_basic)(struct sd_dbus_iter *, int, const void *);
+typedef uint32_t (*fn_dbus_message_iter_init)(void *, struct sd_dbus_iter *);
+typedef int (*fn_dbus_message_iter_get_arg_type)(struct sd_dbus_iter *);
+typedef uint32_t (*fn_dbus_message_iter_next)(struct sd_dbus_iter *);
+typedef void (*fn_dbus_message_iter_recurse)(struct sd_dbus_iter *, struct sd_dbus_iter *);
+typedef void (*fn_dbus_message_iter_get_basic)(struct sd_dbus_iter *, void *);
+typedef void *(*fn_dbus_connection_send_with_reply_and_block)(void *, void *, int,
+                                                              struct sd_dbus_error *);
+typedef void (*fn_dbus_connection_unref)(void *);
+
+struct sd_dbus_api {
+    bool tried;
+    bool ok;
+    void *dl;
+    void *bus;
+    fn_dbus_error_init error_init;
+    fn_dbus_error_free error_free;
+    fn_dbus_error_is_set error_is_set;
+    fn_dbus_bus_get bus_get;
+    fn_dbus_message_new_method_call msg_new_call;
+    fn_dbus_message_unref msg_unref;
+    fn_dbus_message_iter_init_append iter_init_append;
+    fn_dbus_message_iter_append_basic iter_append_basic;
+    fn_dbus_message_iter_init iter_init;
+    fn_dbus_message_iter_get_arg_type iter_get_arg_type;
+    fn_dbus_message_iter_next iter_next;
+    fn_dbus_message_iter_recurse iter_recurse;
+    fn_dbus_message_iter_get_basic iter_get_basic;
+    fn_dbus_connection_send_with_reply_and_block send_and_block;
+    fn_dbus_connection_unref conn_unref;
+};
+
+static struct sd_dbus_api g_dbus;
+static struct host_sensor g_host_sensors[MAX_HOST_SENSORS];
+static size_t g_host_sensor_count = 0;
+static bool g_host_sensors_discovered = false;
+
+static int64_t now_boottime_ns(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_BOOTTIME, &ts) != 0) {
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+    }
+    return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
+}
+
+static bool sd_dbus_ensure(void) {
+    if (g_dbus.tried) {
+        return g_dbus.ok;
+    }
+    g_dbus.tried = true;
+    void *dl = dlopen("libdbus-1.so.3", RTLD_LAZY | RTLD_LOCAL);
+    if (!dl) {
+        return false;
+    }
+    g_dbus.dl = dl;
+    g_dbus.error_init = (fn_dbus_error_init)dlsym(dl, "dbus_error_init");
+    g_dbus.error_free = (fn_dbus_error_free)dlsym(dl, "dbus_error_free");
+    g_dbus.error_is_set = (fn_dbus_error_is_set)dlsym(dl, "dbus_error_is_set");
+    g_dbus.bus_get = (fn_dbus_bus_get)dlsym(dl, "dbus_bus_get");
+    g_dbus.msg_new_call = (fn_dbus_message_new_method_call)dlsym(dl, "dbus_message_new_method_call");
+    g_dbus.msg_unref = (fn_dbus_message_unref)dlsym(dl, "dbus_message_unref");
+    g_dbus.iter_init_append = (fn_dbus_message_iter_init_append)dlsym(dl, "dbus_message_iter_init_append");
+    g_dbus.iter_append_basic = (fn_dbus_message_iter_append_basic)dlsym(dl, "dbus_message_iter_append_basic");
+    g_dbus.iter_init = (fn_dbus_message_iter_init)dlsym(dl, "dbus_message_iter_init");
+    g_dbus.iter_get_arg_type = (fn_dbus_message_iter_get_arg_type)dlsym(dl, "dbus_message_iter_get_arg_type");
+    g_dbus.iter_next = (fn_dbus_message_iter_next)dlsym(dl, "dbus_message_iter_next");
+    g_dbus.iter_recurse = (fn_dbus_message_iter_recurse)dlsym(dl, "dbus_message_iter_recurse");
+    g_dbus.iter_get_basic = (fn_dbus_message_iter_get_basic)dlsym(dl, "dbus_message_iter_get_basic");
+    g_dbus.send_and_block = (fn_dbus_connection_send_with_reply_and_block)dlsym(
+        dl, "dbus_connection_send_with_reply_and_block");
+    g_dbus.conn_unref = (fn_dbus_connection_unref)dlsym(dl, "dbus_connection_unref");
+    if (!g_dbus.error_init || !g_dbus.error_free || !g_dbus.error_is_set ||
+        !g_dbus.bus_get || !g_dbus.msg_new_call || !g_dbus.msg_unref ||
+        !g_dbus.iter_init_append || !g_dbus.iter_append_basic ||
+        !g_dbus.iter_init || !g_dbus.iter_get_arg_type || !g_dbus.iter_next ||
+        !g_dbus.iter_recurse || !g_dbus.iter_get_basic ||
+        !g_dbus.send_and_block || !g_dbus.conn_unref) {
+        return false;
+    }
+    struct sd_dbus_error err;
+    g_dbus.error_init(&err);
+    g_dbus.bus = g_dbus.bus_get(1 /* DBUS_BUS_SYSTEM */, &err);
+    if (!g_dbus.bus || g_dbus.error_is_set(&err)) {
+        g_dbus.error_free(&err);
+        if (g_dbus.bus) {
+            g_dbus.conn_unref(g_dbus.bus);
+            g_dbus.bus = NULL;
+        }
+        return false;
+    }
+    g_dbus.ok = true;
+    return true;
+}
+
+static void *sfw_dbus_call(const char *path, const char *iface, const char *method,
+                           const char *arg_types, const void *const *arg_ptrs) {
+    if (!sd_dbus_ensure()) {
+        return NULL;
+    }
+    void *msg = g_dbus.msg_new_call("com.nokia.SensorService", path, iface, method);
+    if (!msg) {
+        return NULL;
+    }
+    if (arg_types && arg_types[0] != '\0') {
+        struct sd_dbus_iter it;
+        g_dbus.iter_init_append(msg, &it);
+        for (size_t i = 0; arg_types[i] != '\0'; i++) {
+            if (!g_dbus.iter_append_basic(&it, (int)(unsigned char)arg_types[i], arg_ptrs[i])) {
+                g_dbus.msg_unref(msg);
+                return NULL;
+            }
+        }
+    }
+    struct sd_dbus_error err;
+    g_dbus.error_init(&err);
+    void *rep = g_dbus.send_and_block(g_dbus.bus, msg, 1200, &err);
+    g_dbus.msg_unref(msg);
+    if (!rep || g_dbus.error_is_set(&err)) {
+        g_dbus.error_free(&err);
+        if (rep) {
+            g_dbus.msg_unref(rep);
+        }
+        return NULL;
+    }
+    return rep;
+}
+
+static void sfw_add_sensor(const char *plugin) {
+    if (g_host_sensor_count >= MAX_HOST_SENSORS || !plugin) {
+        return;
+    }
+    struct host_sensor s;
+    memset(&s, 0, sizeof(s));
+    s.sock_fd = -1;
+    s.session_id = -1;
+    s.interval_ms = 50;
+
+    if (strcmp(plugin, "accelerometersensor") == 0) {
+        s.handle = 1; s.android_type = 1;
+        s.plugin = "accelerometersensor"; s.dbus_iface = "local.AccelerometerSensor";
+        s.name = "Sailfish Accelerometer"; s.string_type = "android.sensor.accelerometer";
+        s.max_range = 39.24f; s.resolution = 0.001f; s.power_ma = 0.25f;
+        s.min_delay_us = 10000; s.max_delay_us = 1000000; s.flags = 0U;
+        s.fmt = SFW_FMT_ACCEL; s.rec_size = 24U;
+    } else if (strcmp(plugin, "magnetometersensor") == 0) {
+        s.handle = 2; s.android_type = 2;
+        s.plugin = "magnetometersensor"; s.dbus_iface = "local.MagnetometerSensor";
+        s.name = "Sailfish Magnetometer"; s.string_type = "android.sensor.magnetic_field";
+        s.max_range = 4900.0f; s.resolution = 0.1f; s.power_ma = 0.5f;
+        s.min_delay_us = 20000; s.max_delay_us = 1000000; s.flags = 0U;
+        s.fmt = SFW_FMT_MAG; s.rec_size = 40U;
+    } else if (strcmp(plugin, "rotationsensor") == 0) {
+        s.handle = 3; s.android_type = 3;
+        s.plugin = "rotationsensor"; s.dbus_iface = "local.RotationSensor";
+        s.name = "Sailfish Orientation"; s.string_type = "android.sensor.orientation";
+        s.max_range = 360.0f; s.resolution = 0.1f; s.power_ma = 0.5f;
+        s.min_delay_us = 20000; s.max_delay_us = 1000000; s.flags = 0U;
+        s.fmt = SFW_FMT_ROT; s.rec_size = 24U;
+    } else if (strcmp(plugin, "gyroscopesensor") == 0) {
+        s.handle = 4; s.android_type = 4;
+        s.plugin = "gyroscopesensor"; s.dbus_iface = "local.GyroscopeSensor";
+        s.name = "Sailfish Gyroscope"; s.string_type = "android.sensor.gyroscope";
+        s.max_range = 34.906f; s.resolution = 0.001f; s.power_ma = 0.6f;
+        s.min_delay_us = 10000; s.max_delay_us = 1000000; s.flags = 0U;
+        s.fmt = SFW_FMT_GYRO; s.rec_size = 24U;
+    } else if (strcmp(plugin, "alssensor") == 0) {
+        s.handle = 5; s.android_type = 5;
+        s.plugin = "alssensor"; s.dbus_iface = "local.ALSSensor";
+        s.name = "Sailfish Ambient Light"; s.string_type = "android.sensor.light";
+        s.max_range = 65535.0f; s.resolution = 1.0f; s.power_ma = 0.1f;
+        s.min_delay_us = 0; s.max_delay_us = 0; s.flags = 2U; /* ON_CHANGE */
+        s.fmt = SFW_FMT_ALS; s.rec_size = 16U;
+    } else if (strcmp(plugin, "pressuresensor") == 0) {
+        s.handle = 6; s.android_type = 6;
+        s.plugin = "pressuresensor"; s.dbus_iface = "local.PressureSensor";
+        s.name = "Sailfish Pressure"; s.string_type = "android.sensor.pressure";
+        s.max_range = 1100.0f; s.resolution = 0.01f; s.power_ma = 0.2f;
+        s.min_delay_us = 20000; s.max_delay_us = 1000000; s.flags = 0U;
+        s.fmt = SFW_FMT_PRESSURE; s.rec_size = 16U;
+    } else if (strcmp(plugin, "proximitysensor") == 0) {
+        s.handle = 8; s.android_type = 8;
+        s.plugin = "proximitysensor"; s.dbus_iface = "local.ProximitySensor";
+        s.name = "Sailfish Proximity"; s.string_type = "android.sensor.proximity";
+        s.max_range = 5.0f; s.resolution = 5.0f; s.power_ma = 0.2f;
+        s.min_delay_us = 0; s.max_delay_us = 0; s.flags = 3U; /* WAKE_UP | ON_CHANGE */
+        s.fmt = SFW_FMT_PROX; s.rec_size = 16U;
+    } else {
+        return;
+    }
+    for (size_t i = 0; i < g_host_sensor_count; i++) {
+        if (g_host_sensors[i].handle == s.handle) {
+            return;
+        }
+    }
+    g_host_sensors[g_host_sensor_count++] = s;
+}
+
+static void sensorfw_discover_once(void) {
+    if (g_host_sensors_discovered) {
+        return;
+    }
+    g_host_sensors_discovered = true;
+    /* Only probe sensorfwd when /run/sensord.sock exists (keeps VM/CI fast & 0 sensors). */
+    if (access(SENSORD_SOCK_PATH, R_OK | W_OK) != 0) {
+        return;
+    }
+    void *rep = sfw_dbus_call("/SensorManager", "local.SensorManager",
+                              "availableSensorPlugins", NULL, NULL);
+    if (!rep) {
+        return;
+    }
+    struct sd_dbus_iter it, sub;
+    if (g_dbus.iter_init(rep, &it) && g_dbus.iter_get_arg_type(&it) == 'a') {
+        g_dbus.iter_recurse(&it, &sub);
+        while (g_dbus.iter_get_arg_type(&sub) == 's') {
+            const char *name = NULL;
+            g_dbus.iter_get_basic(&sub, &name);
+            sfw_add_sensor(name);
+            g_dbus.iter_next(&sub);
+        }
+    }
+    g_dbus.msg_unref(rep);
+    if (g_host_sensor_count > 0U) {
+        fprintf(stderr, "SDSENSOR=discovered|backend=sensorfw|count=%zu\n",
+                g_host_sensor_count);
+    }
+}
+
+static int find_host_sensor_slot(int32_t handle) {
+    for (size_t i = 0; i < g_host_sensor_count; i++) {
+        if (g_host_sensors[i].handle == handle) {
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
+static void sfw_emit_to_conn(const struct sensor_conn *conn,
+                             const struct sd_asensor_event *ev) {
+    if (conn->send_fd < 0) {
+        return;
+    }
+    (void)sendto(conn->send_fd, ev, sizeof(*ev), MSG_DONTWAIT | MSG_NOSIGNAL,
+                 NULL, 0);
+}
+
+static void sfw_broadcast_event(size_t slot, const struct sd_asensor_event *ev) {
+    uint32_t bit = 1U << slot;
+    for (size_t i = 0; i < g_sensor_conn_count; i++) {
+        if ((g_sensor_conns[i].enabled_mask & bit) != 0U) {
+            sfw_emit_to_conn(&g_sensor_conns[i], ev);
+        }
+    }
+}
+
+static void sfw_push_initial_onchange(size_t slot, const struct sensor_conn *conn) {
+    const struct host_sensor *s = &g_host_sensors[slot];
+    char obj_path[96];
+    snprintf(obj_path, sizeof(obj_path), "/SensorManager/%s", s->plugin);
+    struct sd_asensor_event ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.version = (int32_t)sizeof(ev);
+    ev.sensor = s->handle;
+    ev.type = s->android_type;
+    ev.timestamp = now_boottime_ns();
+
+    if (s->fmt == SFW_FMT_ALS) {
+        void *rep = sfw_dbus_call(obj_path, s->dbus_iface, "lux", NULL, NULL);
+        if (!rep) return;
+        struct sd_dbus_iter it, sub;
+        if (g_dbus.iter_init(rep, &it) && g_dbus.iter_get_arg_type(&it) == 'r') {
+            g_dbus.iter_recurse(&it, &sub);
+            if (g_dbus.iter_get_arg_type(&sub) == 't' && g_dbus.iter_next(&sub) &&
+                g_dbus.iter_get_arg_type(&sub) == 'u') {
+                uint32_t lux = 0;
+                g_dbus.iter_get_basic(&sub, &lux);
+                ev.u.data[0] = (float)lux;
+                sfw_emit_to_conn(conn, &ev);
+            }
+        }
+        g_dbus.msg_unref(rep);
+    } else if (s->fmt == SFW_FMT_PROX) {
+        void *rep = sfw_dbus_call(obj_path, s->dbus_iface, "proximityReflectance", NULL, NULL);
+        if (!rep) return;
+        struct sd_dbus_iter it, sub;
+        if (g_dbus.iter_init(rep, &it) && g_dbus.iter_get_arg_type(&it) == 'r') {
+            g_dbus.iter_recurse(&it, &sub);
+            if (g_dbus.iter_get_arg_type(&sub) == 't' && g_dbus.iter_next(&sub) &&
+                g_dbus.iter_get_arg_type(&sub) == 'u' && g_dbus.iter_next(&sub) &&
+                g_dbus.iter_get_arg_type(&sub) == 'b') {
+                uint32_t within = 0;
+                g_dbus.iter_get_basic(&sub, &within);
+                ev.u.data[0] = within ? 0.0f : 5.0f;
+                sfw_emit_to_conn(conn, &ev);
+            }
+        }
+        g_dbus.msg_unref(rep);
+    } else if (s->fmt == SFW_FMT_PRESSURE) {
+        void *rep = sfw_dbus_call(obj_path, s->dbus_iface, "pressure", NULL, NULL);
+        if (!rep) return;
+        struct sd_dbus_iter it, sub;
+        if (g_dbus.iter_init(rep, &it) && g_dbus.iter_get_arg_type(&it) == 'r') {
+            g_dbus.iter_recurse(&it, &sub);
+            if (g_dbus.iter_get_arg_type(&sub) == 't' && g_dbus.iter_next(&sub) &&
+                g_dbus.iter_get_arg_type(&sub) == 'u') {
+                uint32_t pa = 0;
+                g_dbus.iter_get_basic(&sub, &pa);
+                if (pa > 0U) {
+                    ev.u.data[0] = (float)pa * 0.01f;
+                    sfw_emit_to_conn(conn, &ev);
+                }
+            }
+        }
+        g_dbus.msg_unref(rep);
+    }
+}
+
+static void sfw_stop_stream(size_t slot) {
+    struct host_sensor *s = &g_host_sensors[slot];
+    if (s->sock_fd >= 0) {
+        if (g_epoll_fd >= 0) {
+            (void)epoll_ctl(g_epoll_fd, EPOLL_CTL_DEL, s->sock_fd, NULL);
+        }
+        close(s->sock_fd);
+        s->sock_fd = -1;
+    }
+    if (s->session_id >= 0) {
+        char obj_path[96];
+        snprintf(obj_path, sizeof(obj_path), "/SensorManager/%s", s->plugin);
+        int32_t sid = s->session_id;
+        int64_t pid64 = (int64_t)g_my_pid;
+        const void *stop_args[1] = { &sid };
+        void *r1 = sfw_dbus_call(obj_path, s->dbus_iface, "stop", "i", stop_args);
+        if (r1) g_dbus.msg_unref(r1);
+        const char *pl = s->plugin;
+        const void *rel_args[3] = { &pl, &sid, &pid64 };
+        void *r2 = sfw_dbus_call("/SensorManager", "local.SensorManager",
+                                 "releaseSensor", "six", rel_args);
+        if (r2) g_dbus.msg_unref(r2);
+        s->session_id = -1;
+    }
+    s->rx_used = 0U;
+    s->rx_remaining = 0U;
+    s->rx_in_batch = false;
+}
+
+static bool sfw_start_stream(size_t slot, int32_t interval_ms) {
+    struct host_sensor *s = &g_host_sensors[slot];
+    if (s->sock_fd >= 0 && s->session_id >= 0) {
+        return true;
+    }
+    const char *pl = s->plugin;
+    const void *load_args[1] = { &pl };
+    void *r_load = sfw_dbus_call("/SensorManager", "local.SensorManager",
+                                 "loadPlugin", "s", load_args);
+    if (r_load) g_dbus.msg_unref(r_load);
+
+    int64_t pid64 = (int64_t)g_my_pid;
+    const void *req_args[2] = { &pl, &pid64 };
+    void *r_req = sfw_dbus_call("/SensorManager", "local.SensorManager",
+                                "requestSensor", "sx", req_args);
+    if (!r_req) {
+        return false;
+    }
+    int32_t sid = -1;
+    struct sd_dbus_iter it;
+    if (g_dbus.iter_init(r_req, &it) && g_dbus.iter_get_arg_type(&it) == 'i') {
+        g_dbus.iter_get_basic(&it, &sid);
+    }
+    g_dbus.msg_unref(r_req);
+    if (sid < 0) {
+        return false;
+    }
+    s->session_id = sid;
+
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
+        sfw_stop_stream(slot);
+        return false;
+    }
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", SENSORD_SOCK_PATH);
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        close(fd);
+        sfw_stop_stream(slot);
+        return false;
+    }
+    struct timeval tv;
+    tv.tv_sec = 0;
+    tv.tv_usec = 500000;
+    (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    if (send(fd, &sid, sizeof(sid), MSG_NOSIGNAL) != (ssize_t)sizeof(sid)) {
+        close(fd);
+        sfw_stop_stream(slot);
+        return false;
+    }
+    uint8_t ack = 0;
+    if (recv(fd, &ack, 1, 0) != 1) {
+        close(fd);
+        sfw_stop_stream(slot);
+        return false;
+    }
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl >= 0) {
+        (void)fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+    }
+    s->sock_fd = fd;
+    s->rx_used = 0U;
+    s->rx_remaining = 0U;
+    s->rx_in_batch = false;
+
+    if (g_epoll_fd >= 0) {
+        struct epoll_event ev;
+        memset(&ev, 0, sizeof(ev));
+        ev.events = EPOLLIN;
+        ev.data.u64 = EPOLL_TAG_SENSOR_BASE + (uint64_t)slot;
+        if (epoll_ctl(g_epoll_fd, EPOLL_CTL_ADD, fd, &ev) < 0) {
+            sfw_stop_stream(slot);
+            return false;
+        }
+    }
+
+    char obj_path[96];
+    snprintf(obj_path, sizeof(obj_path), "/SensorManager/%s", s->plugin);
+    uint32_t override_true = 1U;
+    const void *ov_args[2] = { &sid, &override_true };
+    void *r_ov = sfw_dbus_call(obj_path, s->dbus_iface, "setStandbyOverride", "ib", ov_args);
+    if (r_ov) g_dbus.msg_unref(r_ov);
+
+    if (interval_ms < 10) interval_ms = 10;
+    if (interval_ms > 1000) interval_ms = 1000;
+    s->interval_ms = interval_ms;
+    const void *int_args[2] = { &sid, &interval_ms };
+    void *r_int = sfw_dbus_call(obj_path, s->dbus_iface, "setInterval", "ii", int_args);
+    if (r_int) g_dbus.msg_unref(r_int);
+
+    const void *start_args[1] = { &sid };
+    void *r_st = sfw_dbus_call(obj_path, s->dbus_iface, "start", "i", start_args);
+    if (r_st) g_dbus.msg_unref(r_st);
+
+    fprintf(stderr, "SDSENSOR=stream_started|plugin=%s|handle=%d|sid=%d|interval_ms=%d\n",
+            s->plugin, s->handle, sid, interval_ms);
+    return true;
+}
+
+static void sensorfw_sync_active_streams(void) {
+    uint32_t combined = 0U;
+    for (size_t i = 0; i < g_sensor_conn_count; i++) {
+        combined |= g_sensor_conns[i].enabled_mask;
+    }
+    for (size_t slot = 0; slot < g_host_sensor_count; slot++) {
+        bool want = (combined & (1U << slot)) != 0U;
+        if (!want && (g_host_sensors[slot].sock_fd >= 0 || g_host_sensors[slot].session_id >= 0)) {
+            sfw_stop_stream(slot);
+        }
+    }
+}
+
+static void sfw_decode_and_broadcast(size_t slot, const uint8_t *rec) {
+    const struct host_sensor *s = &g_host_sensors[slot];
+    struct sd_asensor_event ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.version = (int32_t)sizeof(ev);
+    ev.sensor = s->handle;
+    ev.type = s->android_type;
+    ev.timestamp = now_boottime_ns();
+
+    if (s->fmt == SFW_FMT_ACCEL) {
+        float x = 0.0f, y = 0.0f, z = 0.0f;
+        memcpy(&x, rec + 8, 4);
+        memcpy(&y, rec + 12, 4);
+        memcpy(&z, rec + 16, 4);
+        /* sensorfw reports milli-g; Android TYPE_ACCELEROMETER expects m/s^2. */
+        const float k = 9.80665f / 1000.0f;
+        ev.u.vec.x = x * k;
+        ev.u.vec.y = y * k;
+        ev.u.vec.z = z * k;
+        ev.u.vec.status = 3;
+    } else if (s->fmt == SFW_FMT_GYRO) {
+        float x = 0.0f, y = 0.0f, z = 0.0f;
+        memcpy(&x, rec + 8, 4);
+        memcpy(&y, rec + 12, 4);
+        memcpy(&z, rec + 16, 4);
+        /* sensorfw reports milli-deg/s; Android TYPE_GYROSCOPE expects rad/s. */
+        const float k = 3.14159265f / 180000.0f;
+        ev.u.vec.x = x * k;
+        ev.u.vec.y = y * k;
+        ev.u.vec.z = z * k;
+        ev.u.vec.status = 3;
+    } else if (s->fmt == SFW_FMT_MAG) {
+        int32_t x = 0, y = 0, z = 0;
+        memcpy(&x, rec + 8, 4);
+        memcpy(&y, rec + 12, 4);
+        memcpy(&z, rec + 16, 4);
+        /* sensorfw reports nT; Android TYPE_MAGNETIC_FIELD expects uT. */
+        ev.u.vec.x = (float)x * 0.001f;
+        ev.u.vec.y = (float)y * 0.001f;
+        ev.u.vec.z = (float)z * 0.001f;
+        ev.u.vec.status = 3;
+    } else if (s->fmt == SFW_FMT_ROT) {
+        float x = 0.0f, y = 0.0f, z = 0.0f;
+        memcpy(&x, rec + 8, 4);
+        memcpy(&y, rec + 12, 4);
+        memcpy(&z, rec + 16, 4);
+        ev.u.vec.x = x;
+        ev.u.vec.y = y;
+        ev.u.vec.z = z;
+        ev.u.vec.status = 3;
+    } else if (s->fmt == SFW_FMT_ALS) {
+        uint32_t lux = 0;
+        memcpy(&lux, rec + 8, 4);
+        ev.u.data[0] = (float)lux;
+    } else if (s->fmt == SFW_FMT_PROX) {
+        uint32_t val = 0;
+        memcpy(&val, rec + 8, 4);
+        uint8_t within = rec[12];
+        ev.u.data[0] = (within != 0U || val == 0U) ? 0.0f : 5.0f;
+    } else if (s->fmt == SFW_FMT_PRESSURE) {
+        uint32_t pa = 0;
+        memcpy(&pa, rec + 8, 4);
+        ev.u.data[0] = (float)pa * 0.01f;
+    }
+    sfw_broadcast_event(slot, &ev);
+}
+
+static void handle_sensor_socket_event(size_t slot) {
+    if (slot >= g_host_sensor_count) {
+        return;
+    }
+    struct host_sensor *s = &g_host_sensors[slot];
+    if (s->sock_fd < 0) {
+        return;
+    }
+    for (;;) {
+        size_t avail = sizeof(s->rx_buf) - s->rx_used;
+        if (avail == 0U) {
+            s->rx_used = 0U;
+            s->rx_in_batch = false;
+            avail = sizeof(s->rx_buf);
+        }
+        ssize_t n = recv(s->sock_fd, s->rx_buf + s->rx_used, avail, MSG_DONTWAIT);
+        if (n < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                break;
+            }
+            if (errno == EINTR) {
+                continue;
+            }
+            sfw_stop_stream(slot);
+            return;
+        }
+        if (n == 0) {
+            sfw_stop_stream(slot);
+            return;
+        }
+        s->rx_used += (size_t)n;
+        size_t off = 0U;
+        for (;;) {
+            if (!s->rx_in_batch) {
+                if (s->rx_used - off < 4U) {
+                    break;
+                }
+                uint32_t cnt = 0U;
+                memcpy(&cnt, s->rx_buf + off, 4U);
+                off += 4U;
+                if (cnt == 0U || cnt > 1024U) {
+                    continue;
+                }
+                s->rx_remaining = cnt;
+                s->rx_in_batch = true;
+            }
+            if (s->rx_used - off < s->rec_size) {
+                break;
+            }
+            sfw_decode_and_broadcast(slot, s->rx_buf + off);
+            off += s->rec_size;
+            s->rx_remaining--;
+            if (s->rx_remaining == 0U) {
+                s->rx_in_batch = false;
+            }
+        }
+        if (off > 0U) {
+            size_t rem = s->rx_used - off;
+            if (rem > 0U) {
+                memmove(s->rx_buf, s->rx_buf + off, rem);
+            }
+            s->rx_used = rem;
+        }
+    }
+}
+
+static bool flat_put_bytes(uint8_t *dst, size_t cap, size_t *pos,
+                           const void *src, size_t len) {
+    if (*pos + len > cap) {
+        return false;
+    }
+    memcpy(dst + *pos, src, len);
+    *pos += len;
+    return true;
+}
+
+static bool flat_put_i32(uint8_t *dst, size_t cap, size_t *pos, int32_t v) {
+    return flat_put_bytes(dst, cap, pos, &v, 4U);
+}
+
+static bool flat_put_u32(uint8_t *dst, size_t cap, size_t *pos, uint32_t v) {
+    return flat_put_bytes(dst, cap, pos, &v, 4U);
+}
+
+static bool flat_put_f32(uint8_t *dst, size_t cap, size_t *pos, float v) {
+    return flat_put_bytes(dst, cap, pos, &v, 4U);
+}
+
+static bool flat_put_str8(uint8_t *dst, size_t cap, size_t *pos, const char *s) {
+    uint32_t len = s ? (uint32_t)strlen(s) : 0U;
+    if (!flat_put_u32(dst, cap, pos, len)) {
+        return false;
+    }
+    if (len > 0U && !flat_put_bytes(dst, cap, pos, s, len)) {
+        return false;
+    }
+    uint32_t pad = (4U - (len & 3U)) & 3U;
+    static const uint8_t zeros[4] = { 0, 0, 0, 0 };
+    if (pad > 0U && !flat_put_bytes(dst, cap, pos, zeros, pad)) {
+        return false;
+    }
+    return true;
+}
+
+static bool pout_write_flattened_sensor(struct parcel_out *reply,
+                                        const struct host_sensor *s) {
+    uint8_t buf[384];
+    size_t pos = 0U;
+    if (!flat_put_str8(buf, sizeof(buf), &pos, s->name) ||
+        !flat_put_str8(buf, sizeof(buf), &pos, "Sailfish OS sensorfw") ||
+        !flat_put_i32(buf, sizeof(buf), &pos, 1) ||          /* mVersion */
+        !flat_put_i32(buf, sizeof(buf), &pos, s->handle) ||  /* mHandle */
+        !flat_put_i32(buf, sizeof(buf), &pos, s->android_type) ||
+        !flat_put_f32(buf, sizeof(buf), &pos, 0.0f) ||       /* mMinValue */
+        !flat_put_f32(buf, sizeof(buf), &pos, s->max_range) ||
+        !flat_put_f32(buf, sizeof(buf), &pos, s->resolution) ||
+        !flat_put_f32(buf, sizeof(buf), &pos, s->power_ma) ||
+        !flat_put_i32(buf, sizeof(buf), &pos, s->min_delay_us) ||
+        !flat_put_u32(buf, sizeof(buf), &pos, 0U) ||         /* fifoReserved */
+        !flat_put_u32(buf, sizeof(buf), &pos, 0U) ||         /* fifoMax */
+        !flat_put_str8(buf, sizeof(buf), &pos, s->string_type) ||
+        !flat_put_str8(buf, sizeof(buf), &pos, "")) {        /* mRequiredPermission */
+        return false;
+    }
+    /* Exact 29-byte (0x1d) unaligned API 28 tail required by libsensor.so:
+     * u8 runtimeOp (0), i32 appOp (-1), i32 maxDelayUs, u32 flags, u8 uuid[16]. */
+    uint8_t runtime_op = 0U;
+    uint8_t uuid[16];
+    memset(uuid, 0, sizeof(uuid));
+    if (!flat_put_bytes(buf, sizeof(buf), &pos, &runtime_op, 1U) ||
+        !flat_put_i32(buf, sizeof(buf), &pos, -1) ||
+        !flat_put_i32(buf, sizeof(buf), &pos, s->max_delay_us) ||
+        !flat_put_u32(buf, sizeof(buf), &pos, s->flags) ||
+        !flat_put_bytes(buf, sizeof(buf), &pos, uuid, sizeof(uuid))) {
+        return false;
+    }
+    if (!pout_write_i32(reply, (int32_t)pos) ||
+        !pout_write_bytes(reply, buf, pos)) {
+        return false;
+    }
+    size_t pad = (4U - (pos & 3U)) & 3U;
+    static const uint8_t zeros[4] = { 0, 0, 0, 0 };
+    if (pad > 0U && !pout_write_bytes(reply, zeros, pad)) {
+        return false;
+    }
+    return true;
 }
 
 /* -------------------- Transaction Handlers -------------------- */
@@ -991,11 +1773,26 @@ static void handle_sensor_server(const struct binder_transaction_data *txn,
             *reply_status = STATUS_ERROR;
             return;
         }
-        if (pout_write_i32(reply, 0)) {
-            *send_parcel = true;
-        } else {
-            *reply_status = STATUS_ERROR;
+        if (txn->code == 4U) {
+            if (pout_write_i32(reply, 0)) {
+                *send_parcel = true;
+            } else {
+                *reply_status = STATUS_ERROR;
+            }
+            return;
         }
+        sensorfw_discover_once();
+        if (!pout_write_i32(reply, (int32_t)g_host_sensor_count)) {
+            *reply_status = STATUS_ERROR;
+            return;
+        }
+        for (size_t i = 0; i < g_host_sensor_count; i++) {
+            if (!pout_write_flattened_sensor(reply, &g_host_sensors[i])) {
+                *reply_status = STATUS_ERROR;
+                return;
+            }
+        }
+        *send_parcel = true;
         return;
     }
     if (txn->code == 2U) {
@@ -1122,7 +1919,107 @@ static void handle_sensor_conn(const struct binder_transaction_data *txn,
         return;
     }
 
-    /* Codes 2..5: advertised inventory is empty, every handle is invalid (-22). */
+    if (txn->code == 2U) {
+        /* ENABLE_DISABLE: int32 handle, int32 enabled, int64 samplingPeriodNs,
+         * int64 maxBatchReportLatencyNs, int32 reservedFlags */
+        sensorfw_discover_once();
+        int32_t handle = 0, enabled = 0, reserved = 0;
+        int64_t sampling_ns = 50000000LL, batch_ns = 0LL;
+        if (!pin_read_i32(in, &handle) || !pin_read_i32(in, &enabled)) {
+            if (pout_write_i32(reply, -22)) *send_parcel = true;
+            else *reply_status = STATUS_ERROR;
+            return;
+        }
+        (void)pin_read_i64(in, &sampling_ns);
+        (void)pin_read_i64(in, &batch_ns);
+        (void)pin_read_i32(in, &reserved);
+        int slot = find_host_sensor_slot(handle);
+        if (slot < 0) {
+            if (pout_write_i32(reply, -22)) *send_parcel = true;
+            else *reply_status = STATUS_ERROR;
+            return;
+        }
+        int32_t rc = 0;
+        if (enabled != 0) {
+            int32_t interval_ms = (sampling_ns > 0LL)
+                ? (int32_t)(sampling_ns / 1000000LL) : 50;
+            if (!sfw_start_stream((size_t)slot, interval_ms)) {
+                rc = -22;
+            } else {
+                g_sensor_conns[idx].enabled_mask |= (1U << (unsigned)slot);
+                sfw_push_initial_onchange((size_t)slot, &g_sensor_conns[idx]);
+            }
+        } else {
+            g_sensor_conns[idx].enabled_mask &= ~(1U << (unsigned)slot);
+            sensorfw_sync_active_streams();
+        }
+        if (pout_write_i32(reply, rc)) *send_parcel = true;
+        else *reply_status = STATUS_ERROR;
+        return;
+    }
+
+    if (txn->code == 3U) {
+        /* SET_EVENT_RATE: int32 handle, int64 samplingPeriodNs */
+        sensorfw_discover_once();
+        int32_t handle = 0;
+        int64_t sampling_ns = 50000000LL;
+        if (!pin_read_i32(in, &handle)) {
+            if (pout_write_i32(reply, -22)) *send_parcel = true;
+            else *reply_status = STATUS_ERROR;
+            return;
+        }
+        (void)pin_read_i64(in, &sampling_ns);
+        int slot = find_host_sensor_slot(handle);
+        if (slot < 0) {
+            if (pout_write_i32(reply, -22)) *send_parcel = true;
+            else *reply_status = STATUS_ERROR;
+            return;
+        }
+        struct host_sensor *s = &g_host_sensors[slot];
+        if (s->session_id >= 0) {
+            int32_t interval_ms = (sampling_ns > 0LL)
+                ? (int32_t)(sampling_ns / 1000000LL) : 50;
+            if (interval_ms < 10) interval_ms = 10;
+            if (interval_ms > 1000) interval_ms = 1000;
+            s->interval_ms = interval_ms;
+            char obj_path[96];
+            snprintf(obj_path, sizeof(obj_path), "/SensorManager/%s", s->plugin);
+            int32_t sid = s->session_id;
+            const void *int_args[2] = { &sid, &interval_ms };
+            void *r = sfw_dbus_call(obj_path, s->dbus_iface, "setInterval", "ii", int_args);
+            if (r) g_dbus.msg_unref(r);
+        }
+        if (pout_write_i32(reply, 0)) *send_parcel = true;
+        else *reply_status = STATUS_ERROR;
+        return;
+    }
+
+    if (txn->code == 4U) {
+        /* FLUSH_SENSOR: emit META_DATA_FLUSH_COMPLETE for each enabled sensor. */
+        uint32_t mask = g_sensor_conns[idx].enabled_mask;
+        if (mask == 0U) {
+            if (pout_write_i32(reply, -22)) *send_parcel = true;
+            else *reply_status = STATUS_ERROR;
+            return;
+        }
+        for (size_t slot = 0; slot < g_host_sensor_count; slot++) {
+            if ((mask & (1U << slot)) == 0U) continue;
+            struct sd_asensor_event ev;
+            memset(&ev, 0, sizeof(ev));
+            ev.version = (int32_t)sizeof(ev);
+            ev.sensor = 0;
+            ev.type = 0; /* SENSOR_TYPE_META_DATA */
+            ev.timestamp = now_boottime_ns();
+            ev.u.meta.what = 0; /* META_DATA_FLUSH_COMPLETE */
+            ev.u.meta.sensor = g_host_sensors[slot].handle;
+            sfw_emit_to_conn(&g_sensor_conns[idx], &ev);
+        }
+        if (pout_write_i32(reply, 0)) *send_parcel = true;
+        else *reply_status = STATUS_ERROR;
+        return;
+    }
+
+    /* Code 5 (CONFIGURE_BUFFER) unsupported: return -22 (-EINVAL). */
     if (pout_write_i32(reply, -22)) {
         *send_parcel = true;
     } else {
@@ -1715,6 +2612,13 @@ static void cleanup_all(void) {
     while (g_sensor_conn_count > 0U) {
         close_sensor_conn_at(g_sensor_conn_count - 1U);
     }
+    for (size_t i = 0; i < g_host_sensor_count; i++) {
+        sfw_stop_stream(i);
+    }
+    if (g_dbus.bus && g_dbus.conn_unref) {
+        g_dbus.conn_unref(g_dbus.bus);
+        g_dbus.bus = NULL;
+    }
     free(g_sensor_conns);
     g_sensor_conns = NULL;
     g_sensor_conn_cap = 0;
@@ -1843,7 +2747,11 @@ int main(void) {
                 process_binder_events();
             } else if (tag == EPOLL_TAG_CTRL_LISTEN) {
                 accept_ctrl_clients();
-            } else if (tag >= EPOLL_TAG_CTRL_CLIENT_BASE) {
+            } else if (tag >= EPOLL_TAG_SENSOR_BASE &&
+                       tag < EPOLL_TAG_SENSOR_BASE + MAX_HOST_SENSORS) {
+                handle_sensor_socket_event((size_t)(tag - EPOLL_TAG_SENSOR_BASE));
+            } else if (tag >= EPOLL_TAG_CTRL_CLIENT_BASE &&
+                       tag < EPOLL_TAG_SENSOR_BASE) {
                 int slot = (int)(tag - EPOLL_TAG_CTRL_CLIENT_BASE);
                 handle_ctrl_client(slot);
             }

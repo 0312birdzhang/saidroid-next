@@ -1,11 +1,12 @@
-// GLES sink for actual process-owned HWUI/Wayland queues. TextureView's real
-// BufferQueue keeps its ANativeWindow lock path; no readback or dummy frame.
+// GLES sink for process-owned HWUI/Wayland queues and TextureView BufferQueues
+// routed through runtime-egl-host (libhybris or Mesa). Falls back to CPU lock
+// in camera-host.cpp if EGL surface creation or draw fails.
 struct GpuApi {
  using P=void*;void *egl=nullptr,*gl=nullptr;
  P(*display)(P)=nullptr;unsigned(*initialize)(P,int*,int*)=nullptr;unsigned(*bind)(unsigned)=nullptr;
  unsigned(*choose)(P,const int*,P*,int,int*)=nullptr;P(*context)(P,P,P,const int*)=nullptr;P(*surface)(P,P,P,const int*)=nullptr;
- unsigned(*make)(P,P,P,P)=nullptr;unsigned(*swap)(P,P)=nullptr;unsigned(*destroySurface)(P,P)=nullptr;unsigned(*destroyContext)(P,P)=nullptr;unsigned(*query)(P,P,int,int*)=nullptr;
- P(*currentDisplay)()=nullptr;P(*currentContext)()=nullptr;P(*currentSurface)(int)=nullptr;int64_t(*frames)(P)=nullptr;
+ unsigned(*make)(P,P,P,P)=nullptr;unsigned(*swap)(P,P)=nullptr;unsigned(*swapInterval)(P,int)=nullptr;unsigned(*destroySurface)(P,P)=nullptr;unsigned(*destroyContext)(P,P)=nullptr;unsigned(*query)(P,P,int,int*)=nullptr;
+ P(*currentDisplay)()=nullptr;P(*currentContext)()=nullptr;P(*currentSurface)(int)=nullptr;int64_t(*frames)(P)=nullptr;int(*identify)(P)=nullptr;
  void(*clearColor)(float,float,float,float)=nullptr;void(*clear)(unsigned)=nullptr;void(*viewport)(int,int,int,int)=nullptr;
  unsigned(*createShader)(unsigned)=nullptr;void(*shaderSource)(unsigned,int,const char*const*,const int*)=nullptr;void(*compileShader)(unsigned)=nullptr;void(*shaderiv)(unsigned,unsigned,int*)=nullptr;
  unsigned(*createProgram)()=nullptr;void(*attachShader)(unsigned,unsigned)=nullptr;void(*linkProgram)(unsigned)=nullptr;void(*programiv)(unsigned,unsigned,int*)=nullptr;void(*useProgram)(unsigned)=nullptr;
@@ -19,8 +20,10 @@ struct GpuApi {
  bool ready=false;
  GpuApi(){egl=dlopen("libEGL.so.1",RTLD_NOW|RTLD_LOCAL);gl=dlopen("libGLESv2.so.2",RTLD_NOW|RTLD_LOCAL);if(!egl||!gl)return;
 #define LOAD(field,lib,name) field=(decltype(field))dlsym(lib,name);if(!field)return
- LOAD(display,RTLD_DEFAULT,"bionic_eglGetDisplay");LOAD(surface,RTLD_DEFAULT,"bionic_eglCreateWindowSurface");LOAD(swap,RTLD_DEFAULT,"bionic_eglSwapBuffers");LOAD(destroySurface,RTLD_DEFAULT,"bionic_eglDestroySurface");LOAD(frames,RTLD_DEFAULT,"sd_hwui_submitted_frames");
- LOAD(initialize,egl,"eglInitialize");LOAD(bind,egl,"eglBindAPI");LOAD(choose,egl,"eglChooseConfig");LOAD(context,egl,"eglCreateContext");LOAD(make,egl,"eglMakeCurrent");LOAD(destroyContext,egl,"eglDestroyContext");LOAD(query,egl,"eglQuerySurface");LOAD(currentDisplay,egl,"eglGetCurrentDisplay");LOAD(currentContext,egl,"eglGetCurrentContext");LOAD(currentSurface,egl,"eglGetCurrentSurface");
+ LOAD(display,RTLD_DEFAULT,"bionic_eglGetDisplay");LOAD(initialize,RTLD_DEFAULT,"bionic_eglInitialize");LOAD(choose,RTLD_DEFAULT,"bionic_eglChooseConfig");LOAD(surface,RTLD_DEFAULT,"bionic_eglCreateWindowSurface");LOAD(make,RTLD_DEFAULT,"bionic_eglMakeCurrent");LOAD(swap,RTLD_DEFAULT,"bionic_eglSwapBuffers");LOAD(destroySurface,RTLD_DEFAULT,"bionic_eglDestroySurface");LOAD(destroyContext,RTLD_DEFAULT,"bionic_eglDestroyContext");LOAD(query,RTLD_DEFAULT,"bionic_eglQuerySurface");LOAD(currentSurface,RTLD_DEFAULT,"bionic_eglGetCurrentSurface");LOAD(frames,RTLD_DEFAULT,"sd_hwui_submitted_frames");
+ swapInterval=(decltype(swapInterval))dlsym(RTLD_DEFAULT,"bionic_eglSwapInterval");
+ identify=(decltype(identify))dlsym(RTLD_DEFAULT,"sd_hwui_identify_window");
+ LOAD(bind,egl,"eglBindAPI");LOAD(context,egl,"eglCreateContext");LOAD(currentDisplay,egl,"eglGetCurrentDisplay");LOAD(currentContext,egl,"eglGetCurrentContext");
  LOAD(clearColor,gl,"glClearColor");LOAD(clear,gl,"glClear");LOAD(viewport,gl,"glViewport");LOAD(createShader,gl,"glCreateShader");LOAD(shaderSource,gl,"glShaderSource");LOAD(compileShader,gl,"glCompileShader");LOAD(shaderiv,gl,"glGetShaderiv");LOAD(createProgram,gl,"glCreateProgram");LOAD(attachShader,gl,"glAttachShader");LOAD(linkProgram,gl,"glLinkProgram");LOAD(programiv,gl,"glGetProgramiv");LOAD(useProgram,gl,"glUseProgram");
  LOAD(attrib,gl,"glGetAttribLocation");LOAD(uniform,gl,"glGetUniformLocation");LOAD(uniform1i,gl,"glUniform1i");
  LOAD(vertex,gl,"glVertexAttribPointer");LOAD(enableAttrib,gl,"glEnableVertexAttribArray");LOAD(draw,gl,"glDrawArrays");
@@ -36,9 +39,18 @@ struct GpuSurface {
  GpuApi&a;void *window,*display=nullptr,*surface=nullptr,*context=nullptr;
  unsigned program=0,texture=0;int tex_w=0,tex_h=0;int pos_loc=-1,uv_loc=-1;
  unsigned yuv_program=0,yuv_tex[2]={0,0};int yuv_w=0,yuv_h=0;int yuv_pos_loc=-1,yuv_uv_loc=-1,y_sampler_loc=-1,vu_sampler_loc=-1;
- bool ready=false;
- struct Current {GpuApi&a;void*d,*c,*draw,*read;Current(GpuApi&api):a(api),d(api.currentDisplay()),c(api.currentContext()),draw(api.currentSurface(0x3059)),read(api.currentSurface(0x305a)){}void restore(void*fallback){a.make(d?d:fallback,draw,read,c);}};
- explicit GpuSurface(void*w):a(gpu_api()),window(w){if(!a.ready)return;Current old(a);display=a.display(nullptr);int major,minor,count=0;void*config=nullptr;int attrs[]={0x3033,4,0x3040,4,0x3024,8,0x3023,8,0x3022,8,0x3021,8,0x3038};int ctx[]={0x3098,2,0x3038};if(display&&a.initialize(display,&major,&minor)&&a.bind(0x30a0)&&a.choose(display,attrs,&config,1,&count)&&count==1){context=a.context(display,config,nullptr,ctx);surface=a.surface(display,config,window,nullptr);ready=context&&surface;}old.restore(display);}
+ bool ready=false,is_texture=false,interval_set=false;int geom_w=0,geom_h=0;
+ struct Current {GpuApi&a;void*d,*c,*draw,*read;Current(GpuApi&api):a(api),d(api.currentDisplay()),c(api.currentContext()),draw(api.currentSurface(0x3059)),read(api.currentSurface(0x305a)){}void restore(void*fallback){if(d||fallback)a.make(d?d:fallback,draw,read,c);}};
+ explicit GpuSurface(void*w,int gw=0,int gh=0):a(gpu_api()),window(w),geom_w(gw),geom_h(gh){if(!a.ready)return;is_texture=a.identify?(a.identify(w)==0):(a.frames(w)<0);Current old(a);display=a.display(nullptr);int major,minor,count=0;void*config=nullptr;int attrs[]={0x3033,4,0x3040,4,0x3024,8,0x3023,8,0x3022,8,0x3021,8,0x3038};int ctx[]={0x3098,2,0x3038};if(display&&a.initialize(display,&major,&minor)&&a.bind(0x30a0)&&a.choose(display,attrs,&config,1,&count)&&count==1){context=a.context(display,config,nullptr,ctx);surface=a.surface(display,config,window,nullptr);ready=context&&surface;}old.restore(display);}
+ static void map_display_quad_corners(int disp_rot,float (&cx)[4],float (&cy)[4]){
+  if(disp_rot==1){
+   cx[0]=1.0f;cy[0]=1.0f; cx[1]=1.0f;cy[1]=0.0f; cx[2]=0.0f;cy[2]=1.0f; cx[3]=0.0f;cy[3]=0.0f;
+  }else if(disp_rot==3){
+   cx[0]=0.0f;cy[0]=0.0f; cx[1]=0.0f;cy[1]=1.0f; cx[2]=1.0f;cy[2]=0.0f; cx[3]=1.0f;cy[3]=1.0f;
+  }else{
+   cx[0]=0.0f;cy[0]=1.0f; cx[1]=1.0f;cy[1]=1.0f; cx[2]=0.0f;cy[2]=0.0f; cx[3]=1.0f;cy[3]=0.0f;
+  }
+ }
  static void map_uv(float nx,float ny,int angle,bool mirror,float &u,float &v){
   float dx=mirror?(1.0f-nx):nx;
   if(angle==90){u=ny;v=1.0f-dx;}
@@ -47,7 +59,7 @@ struct GpuSurface {
   else{u=dx;v=ny;}
  }
  bool color(float r,float g,float b){if(!ready)return false;Current old(a);if(!a.make(display,surface,surface,context))return false;a.clearColor(r,g,b,1);a.clear(0x4000);bool ok=a.error()==0&&a.swap(display,surface);old.restore(display);return ok;}
- bool pixels(const void*bytes,int width,int height){if(!ready)return false;Current old(a);if(!a.make(display,surface,surface,context))return false;bool ok=true;
+ bool pixels(const void*bytes,int width,int height){if(!ready)return false;Current old(a);if(!a.make(display,surface,surface,context))return false;if(a.swapInterval&&!interval_set){a.swapInterval(display,0);interval_set=true;}bool ok=true;
  if(!program){
   const char*vs="attribute vec2 a;attribute vec2 t;varying vec2 uv;void main(){uv=t;gl_Position=vec4(a,0.,1.);}";
   const char*fs="precision mediump float;varying vec2 uv;uniform sampler2D image;void main(){gl_FragColor=texture2D(image,uv);}";
@@ -56,7 +68,8 @@ struct GpuSurface {
   if(ok){pos_loc=a.attrib(program,"a");uv_loc=a.attrib(program,"t");a.genTextures(1,&texture);a.activeTexture(0x84c0);a.bindTexture(0x0de1,texture);a.textureParameter(0x0de1,0x2801,0x2601);a.textureParameter(0x0de1,0x2800,0x2601);a.textureParameter(0x0de1,0x2802,0x812f);a.textureParameter(0x0de1,0x2803,0x812f);}
  }
  if(ok){
-  int w=0,h=0;ok=a.query(display,surface,0x3057,&w)&&a.query(display,surface,0x3056,&h);
+  int w=0,h=0;if(!a.query(display,surface,0x3057,&w)||!a.query(display,surface,0x3056,&h)||w<1||h<1){w=geom_w>0?geom_w:width;h=geom_h>0?geom_h:height;}
+  ok=w>0&&h>0;
   a.viewport(0,0,w,h);a.useProgram(program);a.activeTexture(0x84c0);a.bindTexture(0x0de1,texture);a.pixelStorei(0x0cf5,4);
   if(tex_w!=width||tex_h!=height){
    a.textureImage(0x0de1,0,0x1908,width,height,0,0x1908,0x1401,bytes);
@@ -64,7 +77,11 @@ struct GpuSurface {
   }else{
    a.textureSubImage(0x0de1,0,0,0,width,height,0x1908,0x1401,bytes);
   }
-  float vertices[]={-1,-1,0,1,1,-1,1,1,-1,1,0,0,1,1,1,0};
+  // bionic_eglMakeCurrent/SwapBuffers handles display rotation for SurfaceView
+  // via rot_blit_before_swap; TextureView BufferQueues expect upright frames.
+  float cx[4],cy[4];
+  map_display_quad_corners(0,cx,cy);
+  float vertices[]={-1,-1,cx[0],cy[0], 1,-1,cx[1],cy[1], -1,1,cx[2],cy[2], 1,1,cx[3],cy[3]};
   ok=ok&&pos_loc>=0&&uv_loc>=0;
   if(ok){a.vertex(pos_loc,2,0x1406,0,4*sizeof(float),vertices);a.enableAttrib(pos_loc);a.vertex(uv_loc,2,0x1406,0,4*sizeof(float),vertices+2);a.enableAttrib(uv_loc);a.draw(0x0005,0,4);ok=a.error()==0&&a.swap(display,surface);}
  }
@@ -73,6 +90,7 @@ struct GpuSurface {
  bool nv21(const unsigned char*bytes,int src_w,int src_h,int angle,bool mirror){
   if(!ready)return false;
   Current old(a);if(!a.make(display,surface,surface,context))return false;
+  if(a.swapInterval&&!interval_set){a.swapInterval(display,0);interval_set=true;}
   bool ok=true;
   if(!yuv_program){
    const char*vs="attribute vec2 a;attribute vec2 t;varying vec2 uv;void main(){uv=t;gl_Position=vec4(a,0.,1.);}";
@@ -94,7 +112,8 @@ struct GpuSurface {
    }
   }
   if(ok){
-   int w=0,h=0;ok=a.query(display,surface,0x3057,&w)&&a.query(display,surface,0x3056,&h);
+   int w=0,h=0;if(!a.query(display,surface,0x3057,&w)||!a.query(display,surface,0x3056,&h)||w<1||h<1){w=geom_w>0?geom_w:(angle%180?src_h:src_w);h=geom_h>0?geom_h:(angle%180?src_w:src_h);}
+   ok=w>0&&h>0;
    a.viewport(0,0,w,h);a.useProgram(yuv_program);a.pixelStorei(0x0cf5,1);
    const unsigned char*vu_plane=bytes+size_t(src_w)*src_h;
    if(yuv_w!=src_w||yuv_h!=src_h){
@@ -112,11 +131,13 @@ struct GpuSurface {
    a.activeTexture(0x84c0);
    if(y_sampler_loc>=0)a.uniform1i(y_sampler_loc,0);
    if(vu_sampler_loc>=0)a.uniform1i(vu_sampler_loc,1);
+   float cx[4],cy[4];
+   map_display_quad_corners(0,cx,cy);
    float u0,v0,u1,v1,u2,v2,u3,v3;
-   map_uv(0.0f,1.0f,angle,mirror,u0,v0);
-   map_uv(1.0f,1.0f,angle,mirror,u1,v1);
-   map_uv(0.0f,0.0f,angle,mirror,u2,v2);
-   map_uv(1.0f,0.0f,angle,mirror,u3,v3);
+   map_uv(cx[0],cy[0],angle,mirror,u0,v0);
+   map_uv(cx[1],cy[1],angle,mirror,u1,v1);
+   map_uv(cx[2],cy[2],angle,mirror,u2,v2);
+   map_uv(cx[3],cy[3],angle,mirror,u3,v3);
    float vertices[]={-1,-1,u0,v0, 1,-1,u1,v1, -1,1,u2,v2, 1,1,u3,v3};
    ok=ok&&yuv_pos_loc>=0&&yuv_uv_loc>=0;
    if(ok){

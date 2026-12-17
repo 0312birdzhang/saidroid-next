@@ -136,6 +136,9 @@ POST_CALL_HOOKS = {
         "    }\n"
     ),
 }
+RETURN_FILTER_HOOKS = {
+    "glGetString": "sd_normalize_mesa_gl_string(a0, ret_val, fn)",
+}
 
 
 def parse_headers(headers: list[Path]) -> dict[str, tuple[str, str]]:
@@ -243,6 +246,14 @@ def main() -> None:
                 f"}}"
             )
         else:
+            rfilter = RETURN_FILTER_HOOKS.get(name, "")
+            if rfilter:
+                ret_stmt = (
+                    f"    {ret} ret_val = fn({call_args});\n"
+                    f"    return {rfilter};\n"
+                )
+            else:
+                ret_stmt = f"    return fn({call_args});\n"
             lines.append(
                 f"{ret} bionic_{name}({decl_params}) {{\n"
                 f"    if (__builtin_expect(!gl_has_current_context(), 0)) {{\n"
@@ -258,7 +269,7 @@ def main() -> None:
                 f"        if (!fn) {{ gl_error = 0x0502; return {dret}; }}\n"
                 f"        __atomic_store_n(&cached, fn, __ATOMIC_RELEASE);\n"
                 f"    }}\n"
-                f"    return fn({call_args});\n"
+                f"{ret_stmt}"
                 f"}}"
             )
 

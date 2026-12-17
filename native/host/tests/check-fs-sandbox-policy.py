@@ -176,25 +176,103 @@ int main(int argc, char **argv) {
     require(compat != nullptr, "dlopen libsdcompat.so");
 
     auto allowed_fn = (int (*)(const char *))dlsym(compat, "sd_path_sandbox_allowed");
+    auto check_fn = (int (*)(const char *, int))dlsym(compat, "sd_path_sandbox_check");
+    auto exec_allowed_fn = (int (*)(const char *))dlsym(compat, "sd_path_sandbox_exec_allowed");
     auto configure_fn = (void (*)(const char *, const char *))dlsym(compat, "sd_path_sandbox_configure");
     auto openat_fn = (int (*)(int, const char *, int, ...))dlsym(compat, "bionic_openat");
+    auto access_fn = (int (*)(const char *, int))dlsym(compat, "bionic_access");
+    auto stat_fn = (int (*)(const char *, void *))dlsym(compat, "bionic_stat");
+    auto readlink_fn = (ssize_t (*)(const char *, char *, size_t))dlsym(compat, "bionic_readlink");
+    auto bsyscall_fn = (long (*)(long, ...))dlsym(compat, "bionic_syscall");
     auto opendir_fn = (DIR *(*)(const char *))dlsym(compat, "bionic_opendir");
     auto unlink_fn = (int (*)(const char *))dlsym(compat, "bionic_unlink");
     auto rename_fn = (int (*)(const char *, const char *))dlsym(compat, "bionic_rename");
     auto mkdir_fn = (int (*)(const char *, mode_t))dlsym(compat, "bionic_mkdir");
     auto rmdir_fn = (int (*)(const char *))dlsym(compat, "bionic_rmdir");
     auto symlink_fn = (int (*)(const char *, const char *))dlsym(compat, "bionic_symlink");
-    require(allowed_fn && configure_fn && openat_fn && opendir_fn &&
+    require(allowed_fn && check_fn && exec_allowed_fn && configure_fn && openat_fn &&
+            access_fn && stat_fn && readlink_fn && bsyscall_fn && opendir_fn &&
             unlink_fn && rename_fn && mkdir_fn && rmdir_fn && symlink_fn, "sandbox path symbols missing");
+
+    // Simulate Zygote pre-fork probe caching enabled=0 before configure_fn is called
+    unsetenv("SAILDROID_SANDBOX_PACKAGE");
+    unsetenv("SAILDROID_PACKAGE");
+    require(allowed_fn(ssh_key.c_str()) == 1, "Tier2: unconfigured Zygote-like probe allows");
+    setenv("SAILDROID_SANDBOX_PACKAGE", "com.example.a", 1);
+    require(allowed_fn(ssh_key.c_str()) == 1, "Tier2: stale cache stays disabled before configure");
 
     configure_fn("com.example.a", app_a_data.c_str());
     require(allowed_fn(own_file.c_str()) == 1, "Tier2: own file allowed");
     require(allowed_fn(pic_file.c_str()) == 1, "Tier2: Pictures allowed");
     require(allowed_fn(ssh_key.c_str()) == 0, "Tier2: .ssh denied");
+    require(check_fn(ssh_key.c_str(), 0) == 0, "Tier2: .ssh check EACCES");
     require(allowed_fn(gnupg_key.c_str()) == 0, "Tier2: .gnupg denied");
+    std::string commhistory = home_dir + "/.local/share/commhistory/db";
+    require(allowed_fn(commhistory.c_str()) == 0 && check_fn(commhistory.c_str(), 0) == 0,
+            "Tier2: commhistory denied with EACCES");
     require(allowed_fn((pic_dir + "/../.ssh/id_rsa").c_str()) == 0, "Tier2: .. traversal to .ssh denied");
     require(allowed_fn(symlink_escape.c_str()) == 0, "Tier2: symlink to .ssh denied");
     require(allowed_fn(foreign_file.c_str()) == 0, "Tier2: foreign app data denied");
+
+    // Privileged bootstrap helper hidden with ENOENT
+    const char *helper_path = "/opt/saildroid/releases/0.4.4/libexec/saildroid-app";
+    require(allowed_fn(helper_path) == 0 && check_fn(helper_path, 0) == -1,
+            "Tier2: saildroid-app hidden with ENOENT");
+    require(exec_allowed_fn(helper_path) == -ENOENT, "Tier2: exec saildroid-app -ENOENT");
+    errno = 0;
+    require(access_fn(helper_path, F_OK) == -1 && errno == ENOENT, "Tier2: bionic_access saildroid-app ENOENT");
+    struct stat st_buf;
+    errno = 0;
+    require(stat_fn(helper_path, &st_buf) == -1 && errno == ENOENT, "Tier2: bionic_stat saildroid-app ENOENT");
+    char rl_buf[128];
+    errno = 0;
+    require(readlink_fn(helper_path, rl_buf, sizeof(rl_buf)) == -1 && errno == ENOENT,
+            "Tier2: bionic_readlink saildroid-app ENOENT");
+    errno = 0;
+    require(bsyscall_fn(SYS_openat, AT_FDCWD, ssh_key.c_str(), O_RDONLY, 0) == -1 && errno == EACCES,
+            "Tier2: bionic_syscall openat .ssh EACCES");
+    errno = 0;
+    require(bsyscall_fn(SYS_faccessat, AT_FDCWD, helper_path, F_OK, 0) == -1 && errno == ENOENT,
+            "Tier2: bionic_syscall faccessat saildroid-app ENOENT");
+    errno = 0;
+    require(bsyscall_fn(SYS_newfstatat, AT_FDCWD, helper_path, &st_buf, 0) == -1 && errno == ENOENT,
+            "Tier2: bionic_syscall newfstatat saildroid-app ENOENT");
+
+    // Host setuid/setgid executables hidden with ENOENT; non-exec setgid & regular exec allowed
+    std::string reg_exec = app_a_data + "/reg_exec";
+    write_file(reg_exec, "#!/bin/sh\n");
+    require(chmod(reg_exec.c_str(), 0755) == 0, "chmod reg_exec");
+    require(allowed_fn(reg_exec.c_str()) == 1 && exec_allowed_fn(reg_exec.c_str()) == 0,
+            "Tier2: regular 0755 exec allowed");
+    std::string sgid_nonexec = app_a_data + "/sgid_data";
+    write_file(sgid_nonexec, "d");
+    (void)chmod(sgid_nonexec.c_str(), 02644);
+    require(allowed_fn(sgid_nonexec.c_str()) == 1, "Tier2: non-exec setgid file allowed");
+    std::string suid_bin = app_a_data + "/fake_suid";
+    write_file(suid_bin, "#!/bin/sh\n");
+    if (chmod(suid_bin.c_str(), 04755) == 0 && stat(suid_bin.c_str(), &st_buf) == 0 && (st_buf.st_mode & S_ISUID)) {
+      require(allowed_fn(suid_bin.c_str()) == 0 && check_fn(suid_bin.c_str(), 0) == -1,
+              "Tier2: setuid file hidden with ENOENT");
+      require(exec_allowed_fn(suid_bin.c_str()) == -ENOENT, "Tier2: exec setuid -ENOENT");
+      std::string suid_link = app_a_data + "/fake_suid_link";
+      require(symlink(suid_bin.c_str(), suid_link.c_str()) == 0, "symlink fake_suid");
+      errno = 0;
+      require(stat_fn(suid_link.c_str(), &st_buf) == -1 && errno == ENOENT,
+              "Tier2: symlink to setuid hidden with ENOENT");
+      require(exec_allowed_fn(suid_link.c_str()) == -ENOENT,
+              "Tier2: exec symlink to setuid -ENOENT");
+      unlink(suid_link.c_str());
+    }
+    const char *su_candidates[] = {"/usr/bin/su", "/bin/su", nullptr};
+    for (int si = 0; su_candidates[si]; ++si) {
+      if (stat(su_candidates[si], &st_buf) == 0 && (st_buf.st_mode & S_ISUID)) {
+        errno = 0;
+        require(access_fn(su_candidates[si], F_OK) == -1 && errno == ENOENT,
+                "Tier2: host su hidden with ENOENT");
+        require(exec_allowed_fn(su_candidates[si]) == -ENOENT,
+                "Tier2: exec host su -ENOENT");
+      }
+    }
 
     errno = 0;
     require(openat_fn(AT_FDCWD, ssh_key.c_str(), O_RDONLY) == -1 && errno == EACCES,

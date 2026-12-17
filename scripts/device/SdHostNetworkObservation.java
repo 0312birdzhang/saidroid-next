@@ -24,7 +24,7 @@ final class SdHostNetworkObservation {
     private volatile SdConnectivitySnapshot cached;
     private volatile long sampledAt;
     private volatile long checkedAt;
-    private String lastFingerprint;
+    private volatile String lastFingerprint;
     private boolean refreshRunning;
 
     private void appendSmallFile(StringBuilder out, String path) {
@@ -76,6 +76,12 @@ final class SdHostNetworkObservation {
         worker.start();
     }
 
+    public void invalidate() {
+        checkedAt = 0L;
+        sampledAt = 0L;
+        lastFingerprint = null;
+    }
+
     public SdConnectivitySnapshot read() throws IOException {
         SdConnectivitySnapshot current = cached;
         long now = SystemClock.elapsedRealtime();
@@ -119,7 +125,8 @@ final class SdHostNetworkObservation {
             JSONObject services = root.getJSONObject("services");
             JSONArray values = services.getJSONArray("values");
             boolean servicesRead = "read".equals(services.getString("status"));
-            boolean resolverReady = "configured".equals(snapshot.resolverStatus);
+            boolean resolverReady = "configured".equals(snapshot.resolverStatus)
+                    || "read".equals(snapshot.resolverStatus);
             for (SdConnectivitySnapshot.Link observed : snapshot.links.values()) {
                 // Retain the existing Wi-Fi/ethernet metering policy when
                 // ConnMan provides no metering field.

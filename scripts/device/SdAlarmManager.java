@@ -72,6 +72,30 @@ public final class SdAlarmManager implements InvocationHandler {
 
     public static IBinder binder() { return INSTANCE.binder; }
 
+    /** Re-arms pending alarms against elapsedRealtime() after deep sleep or process thaw. */
+    public static void resync() { INSTANCE.resyncAlarms(); }
+
+    void resyncAlarms() {
+        int count = 0;
+        int overdue = 0;
+        synchronized (lock) {
+            if (alarms.isEmpty()) return;
+            Handler handler = ensureHandlerLocked();
+            long now = SystemClock.elapsedRealtime();
+            for (ScheduledAlarm alarm : alarms) {
+                if (alarm.canceled) continue;
+                handler.removeCallbacks(alarm);
+                long delay = alarm.triggerElapsed <= now ? 0L : alarm.triggerElapsed - now;
+                if (delay == 0L) overdue++;
+                handler.postDelayed(alarm, delay);
+                count++;
+            }
+        }
+        if (overdue > 0) {
+            System.err.println("SDALARM=resynced|count=" + count + "|overdue=" + overdue);
+        }
+    }
+
     private Handler ensureHandlerLocked() {
         if (workerHandler == null) {
             workerThread = new HandlerThread("SailDroid-alarm-manager");

@@ -165,17 +165,27 @@ public final class CompatStatusProbe {
         boolean compilerOk = dex2oat.isFile() && dex2oat.canExecute();
         int totalApps = installedApps == null ? 0 : installedApps.size();
         int aotReady = 0;
+        int aotStale = 0;
         if (installedApps != null) {
             for (JSONObject app : installedApps) {
-                if (isAppAotReady(app)) aotReady++;
+                int st = appAotState(app);
+                if (st == AOT_STATE_READY) aotReady++;
+                else if (st == AOT_STATE_STALE) aotStale++;
             }
+        }
+        String aotDetail;
+        if (!compilerOk) {
+            aotDetail = "compiler/bin/dex2oat 不可执行";
+        } else if (aotStale > 0 && aotReady < totalApps) {
+            aotDetail = "dex2oat (arm64) 在线 · 已就绪 " + aotReady + "/" + totalApps
+                    + " 个（" + aotStale + " 个缓存对应旧版运行时，可正常使用或按需重编）";
+        } else {
+            aotDetail = "dex2oat (arm64) 在线 · 已编译缓存应用 " + aotReady + "/" + totalApps + " 个";
         }
         runtimeItems.add(new StatusItem(
                 "安装器本地 AOT 编译链",
                 compilerOk ? ("已就绪 " + aotReady + "/" + totalApps) : "编译器缺失",
-                compilerOk
-                        ? ("dex2oat (arm64) 在线 · 已编译缓存应用 " + aotReady + "/" + totalApps + " 个")
-                        : "compiler/bin/dex2oat 不可执行",
+                aotDetail,
                 !compilerOk ? LEVEL_ERR : (aotReady == totalApps ? LEVEL_OK : LEVEL_WARN)));
         sections.add(new StatusSection("一、运行时与 ART 编译基座", runtimeItems));
 
@@ -196,18 +206,17 @@ public final class CompatStatusProbe {
                 hwAccel ? LEVEL_OK : LEVEL_WARN));
 
         boolean hasMesaDrm = new File("/dev/dri/renderD128").exists();
-        boolean hasMarbleGpu = new File("/marble-gpu/lib/libEGL.so.1").isFile()
-                && new File("/marble-gpu/lib/libGLESv2.so.2").isFile();
+        boolean hasCustomEgl = hasStandaloneHostEgl();
         boolean hasHybris = new File("/usr/lib64/libhybris-common.so.1").isFile()
-                && !hasMarbleGpu;
-        boolean hostEgl = hasMarbleGpu || (new File("/usr/lib64/libEGL.so.1").isFile()
+                && !hasCustomEgl;
+        boolean hostEgl = hasCustomEgl || (new File("/usr/lib64/libEGL.so.1").isFile()
                 && new File("/usr/lib64/libGLESv2.so.2").isFile());
         File textureHost = new File(root, "lib/libsdtexture-host.so");
         boolean zeroCopyBuf = textureHost.isFile() || new File(root, "lib/libsdwindow.so").isFile();
         gfxItems.add(new StatusItem(
                 hasHybris ? "EGL / libhybris / Gralloc 桥接" : "EGL / Mesa GBM / DMA-BUF 桥接",
                 hostEgl && zeroCopyBuf ? "正常" : "受限",
-                (hasHybris ? "Wayland EGL (hybris): " : (hasMesaDrm ? "Wayland EGL (Mesa Zink/Turnip): " : "Wayland EGL: "))
+                (hasHybris ? "Wayland EGL (hybris): " : (hasMesaDrm ? "Wayland EGL (Mesa/DRM): " : "Wayland EGL: "))
                         + (hostEgl ? "在线" : "缺失")
                         + " · GraphicBuffer/ANativeWindow: "
                         + (textureHost.isFile() ? (hasHybris ? "零拷贝映射" : "DMA-BUF 零拷贝桥接") : "标准窗口桥接"),
@@ -289,7 +298,7 @@ public final class CompatStatusProbe {
                            + " · 示例: " + sampleList(codecs.hwDecoders, 3))
                         : (hasLiveSwVideo
                            ? ("格式: " + joinSet(codecs.swDecodeFormats) + " · 节点: " + codecs.hwNodeNote
-                              + " · 内核未启用 V4L2 VIDC，已启用多线程 NEON/GStreamer 解码 ("
+                              + " · 内核未启用硬件视频解码节点，已启用多线程 NEON/GStreamer 解码 ("
                               + sampleList(codecs.swDecoders, 3) + ")")
                            : "未发现硬件或软件视频解码组件"),
                 hasHwVideo ? LEVEL_OK : (hasLiveSwVideo ? LEVEL_OK : LEVEL_WARN)));
@@ -316,7 +325,7 @@ public final class CompatStatusProbe {
                         + " (" + codecs.gstPluginNote + ")"
                         + liveCodecNote
                         + " · 实时视频解码 (" + codecs.swDecoders.size() + " 项)"
-                        + (redPlayerCompat ? " · RedPlayer/ijkplayer 桥接已启用" : ""),
+                        + (redPlayerCompat ? " · 第三方播放器兼容桥接已启用" : ""),
                 gstBridge ? LEVEL_OK : LEVEL_ERR));
 
         boolean paBridge = new File(root, "lib/libsdhostapi.so").isFile();
@@ -324,12 +333,12 @@ public final class CompatStatusProbe {
         boolean paLive = audioSnap != null && !audioSnap.isEmpty();
         boolean camBridge = new File(root, "lib/libsdcamera-host.so").isFile()
                 && new File(root, "libexec/sdcamera-helper").canExecute();
-        boolean marbleCamRestricted = new File("/usr/share/jolla-camera/marble.sock").exists();
+        boolean camRestricted = hasRestrictedCameraSocket();
         mediaItems.add(new StatusItem(
                 "PulseAudio 音频与相机 HAL",
                 (paBridge && camBridge) ? "正常" : "受限",
                 "PulseAudio 低延迟音频: " + (paLive ? "实时连通" : (paBridge ? "库已就绪" : "缺失"))
-                        + " · 相机 HAL: " + (camBridge ? (marbleCamRestricted ? "桥已就绪 (宿主 Camera3 仅授权原生相机)" : "DroidMedia 就绪") : "不可用")
+                        + " · 相机 HAL: " + (camBridge ? (camRestricted ? "桥已就绪 (宿主 Camera3 仅授权原生相机)" : "DroidMedia 就绪") : "不可用")
                         + " · VoIP/RTP: " + (new File(root, "lib/libsdvoip.so").isFile() ? "就绪" : "缺失"),
                 (paBridge && camBridge) ? LEVEL_OK : LEVEL_WARN));
         String codecSummary = (hasHwVideo ? ("硬解 " + joinSet(codecs.hwDecodeFormats))
@@ -472,58 +481,116 @@ public final class CompatStatusProbe {
                 gpuSummary, codecSummary, permissionSummary, sections);
     }
 
-    private static volatile String cachedRuntimeRootPath;
+    private static final int AOT_STATE_MISSING = 0;
+    private static final int AOT_STATE_STALE = 1;
+    private static final int AOT_STATE_READY = 2;
+
+    private static volatile String cachedRuntimeStamp;
     private static volatile String cachedRuntimeJarSha;
     private static volatile String cachedBootArtSha;
+
+    private static boolean hasStandaloneHostEgl() {
+        String explicit = System.getenv("SAILDROID_HOST_EGL_DIR");
+        if (dirHasEglPair(explicit)) return true;
+        String dri = System.getenv("LIBGL_DRIVERS_PATH");
+        if (dri != null && !dri.isEmpty()) {
+            String first = dri.split(":")[0];
+            while (first.length() > 1 && first.endsWith("/")) first = first.substring(0, first.length() - 1);
+            if (first.endsWith("/dri")) first = first.substring(0, first.length() - 4);
+            if (!isStandardLibDir(first) && dirHasEglPair(first)) return true;
+        }
+        File confDir = new File("/etc/ld.so.conf.d");
+        File[] files = confDir.isDirectory() ? confDir.listFiles() : null;
+        if (files == null) return false;
+        for (File f : files) {
+            if (!f.isFile() || !f.getName().endsWith(".conf")) continue;
+            try (java.io.BufferedReader br = new java.io.BufferedReader(new java.io.FileReader(f))) {
+                String line;
+                while ((line = br.readLine()) != null) {
+                    String s = line.trim();
+                    if (s.startsWith("/") && !isStandardLibDir(s) && dirHasEglPair(s)) return true;
+                }
+            } catch (Throwable ignored) {}
+        }
+        return false;
+    }
+
+    private static boolean isStandardLibDir(String dir) {
+        return dir == null || dir.startsWith("/usr/lib") || dir.startsWith("/lib")
+                || dir.startsWith("/opt/saildroid") || dir.startsWith("/home/art");
+    }
+
+    private static boolean dirHasEglPair(String dir) {
+        if (dir == null || !dir.startsWith("/")) return false;
+        File d = new File(dir);
+        return new File(d, "libEGL.so.1").isFile() && new File(d, "libGLESv2.so.2").isFile();
+    }
+
+    private static boolean hasRestrictedCameraSocket() {
+        File dir = new File("/usr/share/jolla-camera");
+        File[] files = dir.isDirectory() ? dir.listFiles() : null;
+        if (files == null) return false;
+        for (File f : files) {
+            if (f.getName().endsWith(".sock") && f.exists()) return true;
+        }
+        return false;
+    }
 
     private static void ensureCurrentRuntimeHashes() {
         String rootEnv = System.getenv("ANDROID_ROOT");
         File root = safeCanonical(rootEnv != null && !rootEnv.isEmpty()
                 ? new File(rootEnv) : new File("/home/art/current"));
-        String path = root.getAbsolutePath();
-        if (path.equals(cachedRuntimeRootPath)) return;
+        File rt = new File(root, "lib/runtime.jar");
+        File boot = new File(root, "system/framework/arm64/boot.art");
+        if (!boot.isFile()) boot = new File(root, "framework/arm64/boot.art");
+        File seal = new File(root, "share/packaging/activation-manifest.json");
+        String stamp = root.getAbsolutePath()
+                + "|" + (rt.isFile() ? (rt.length() + ":" + rt.lastModified()) : "-")
+                + "|" + (boot.isFile() ? (boot.length() + ":" + boot.lastModified()) : "-")
+                + "|" + (seal.isFile() ? (seal.length() + ":" + seal.lastModified()) : "-");
+        if (stamp.equals(cachedRuntimeStamp)) return;
         synchronized (CompatStatusProbe.class) {
-            if (path.equals(cachedRuntimeRootPath)) return;
+            if (stamp.equals(cachedRuntimeStamp)) return;
             String rtSha = "";
             String bootSha = "";
             try {
-                File seal = new File(root, "share/packaging/activation-manifest.json");
-                if (seal.isFile()) {
+                // Hash live files first so hot-patched runtimes never disagree with
+                // rebuild_app_oat_caches.sh / InstallAot; fall back to sealed manifest.
+                if (rt.isFile()) rtSha = SdAppRegistry.sha(rt);
+                if (boot.isFile()) bootSha = SdAppRegistry.sha(boot);
+                if ((rtSha.isEmpty() || bootSha.isEmpty()) && seal.isFile()) {
                     JSONObject files = readJsonSafe(seal).optJSONObject("files");
                     if (files != null) {
-                        JSONObject rtObj = files.optJSONObject("lib/runtime.jar");
-                        if (rtObj != null) rtSha = rtObj.optString("sha256", "");
-                        JSONObject bootObj = files.optJSONObject("framework/arm64/boot.art");
-                        if (bootObj != null) bootSha = bootObj.optString("sha256", "");
+                        if (rtSha.isEmpty()) {
+                            JSONObject rtObj = files.optJSONObject("lib/runtime.jar");
+                            if (rtObj != null) rtSha = rtObj.optString("sha256", "");
+                        }
+                        if (bootSha.isEmpty()) {
+                            JSONObject bootObj = files.optJSONObject("system/framework/arm64/boot.art");
+                            if (bootObj == null) bootObj = files.optJSONObject("framework/arm64/boot.art");
+                            if (bootObj != null) bootSha = bootObj.optString("sha256", "");
+                        }
                     }
-                }
-                if (rtSha.isEmpty()) {
-                    File rt = new File(root, "lib/runtime.jar");
-                    if (rt.isFile()) rtSha = SdAppRegistry.sha(rt);
-                }
-                if (bootSha.isEmpty()) {
-                    File boot = new File(root, "framework/arm64/boot.art");
-                    if (boot.isFile()) bootSha = SdAppRegistry.sha(boot);
                 }
             } catch (Throwable ignored) {
             }
             cachedRuntimeJarSha = rtSha;
             cachedBootArtSha = bootSha;
-            cachedRuntimeRootPath = path;
+            cachedRuntimeStamp = stamp;
         }
     }
 
-    public static boolean isAppAotReady(JSONObject app) {
-        if (app == null) return false;
+    private static int appAotState(JSONObject app) {
+        if (app == null) return AOT_STATE_MISSING;
         String apkPath = app.optString("apk", null);
-        if (apkPath == null || apkPath.isEmpty()) return false;
+        if (apkPath == null || apkPath.isEmpty()) return AOT_STATE_MISSING;
         File versionDir = new File(apkPath).getParentFile();
-        if (versionDir == null) return false;
+        if (versionDir == null) return AOT_STATE_MISSING;
         File oatDir = new File(versionDir, "oat/arm64");
         File odex = new File(oatDir, "base.odex");
         File vdex = new File(oatDir, "base.vdex");
         File manifestFile = new File(oatDir, "saidroid-cache-manifest.json");
-        if (!odex.isFile() || !vdex.isFile() || !manifestFile.isFile()) return false;
+        if (!odex.isFile() || !vdex.isFile() || !manifestFile.isFile()) return AOT_STATE_MISSING;
 
         // Verify AOT cache manifest matches the currently active runtime.jar & boot.art (P1-17).
         ensureCurrentRuntimeHashes();
@@ -532,22 +599,32 @@ public final class CompatStatusProbe {
         if ((curRt != null && !curRt.isEmpty()) || (curBoot != null && !curBoot.isEmpty())) {
             JSONObject manifest = readJsonSafe(manifestFile);
             JSONObject pre = manifest.optJSONObject("install_preconditions");
-            if (pre == null) return false;
+            if (pre == null) return AOT_STATE_STALE;
             if (curRt != null && !curRt.isEmpty()) {
                 String mRt = pre.optString("runtime_sha256", "");
-                if (!mRt.isEmpty() && !curRt.equalsIgnoreCase(mRt)) return false;
+                if (!mRt.isEmpty() && !curRt.equalsIgnoreCase(mRt)) return AOT_STATE_STALE;
             }
             if (curBoot != null && !curBoot.isEmpty()) {
                 JSONObject inputs = pre.optJSONObject("runtime_inputs");
-                String mBoot = inputs != null ? inputs.optString("framework/arm64/boot.art", "") : "";
-                if (!mBoot.isEmpty() && !curBoot.equalsIgnoreCase(mBoot)) return false;
+                String mBoot = "";
+                if (inputs != null) {
+                    mBoot = inputs.optString("system/framework/arm64/boot.art", "");
+                    if (mBoot.isEmpty()) mBoot = inputs.optString("framework/arm64/boot.art", "");
+                }
+                if (!mBoot.isEmpty() && !curBoot.equalsIgnoreCase(mBoot)) return AOT_STATE_STALE;
             }
         }
-        return true;
+        return AOT_STATE_READY;
+    }
+
+    public static boolean isAppAotReady(JSONObject app) {
+        return appAotState(app) == AOT_STATE_READY;
     }
 
     public static String appAotBadge(JSONObject app) {
-        if (!isAppAotReady(app)) return "AOT 待生成";
+        int st = appAotState(app);
+        if (st == AOT_STATE_STALE) return "AOT 需重编";
+        if (st != AOT_STATE_READY) return "AOT 待生成";
         JSONObject aot = app.optJSONObject("installAot");
         if (aot != null && "ready".equals(aot.optString("status"))) {
             return "AOT · " + aot.optString("filter", "ready");
@@ -637,7 +714,7 @@ public final class CompatStatusProbe {
         }
 
         List<String> nodes = new ArrayList<String>();
-        if (hasDevicePrefix("/dev", "vidc") || hasDevicePrefix("/dev", "video")) nodes.add("V4L2/vidc");
+        if (hasDevicePrefix("/dev", "vidc") || hasDevicePrefix("/dev", "video")) nodes.add("V4L2");
         if (new File("/dev/ion").exists() || new File("/dev/dma_heap").exists()) nodes.add("ION/DMA-BUF");
         if (new File("/usr/libexec/droid-hybris/system/lib64/libstagefright.so").isFile()
                 || new File("/usr/lib64/libdroidmedia.so").isFile()

@@ -69,6 +69,7 @@ def verify_native_builds(
         'libsdpermissions.so',
         'libsdhostapi.so',
         'libsdvoip.so',
+        'libsdkeystore.so',
         'saildroid-host',
         'sdcamera-helper',
         'libsdcamera-host.so',
@@ -183,6 +184,7 @@ def main() -> None:
             ('bionic-compat', [sys.executable, 'native/compat/tests/check-bionic-compat-vm.py']),
             ('seccomp-bionic-compat', seccomp_cmd),
             ('gles-no-context-guard', gles_guard_cmd),
+            ('mesa-board-compat', [sys.executable, 'native/compat/tests/check-mesa-board-compat.py']),
             ('shared-props', [sys.executable, 'native/compat/tests/check-shared-props.py']),
             ('kernel-caps-matrix', [sys.executable, 'native/host/tests/check-kernel-caps-matrix.py']),
             ('fs-sandbox-policy', fs_sandbox_cmd),
@@ -201,6 +203,7 @@ def main() -> None:
             ]),
             ('pulseaudio-live', pa_cmd),
             ('wayland-headless', wl_cmd),
+            ('wayland-embed-proxy', [sys.executable, 'native/window/tests/test-wl-proxy.py']),
             ('audio-output-registration', [sys.executable, 'scripts/api28/tests/check-audio-output-registration.py', '--jni-include', str(jni_include)]),
             ('audio-sink-metadata', [sys.executable, 'scripts/api28/tests/check-audio-sink-metadata.py', '--jni-include', str(jni_include)]),
             ('basedex-inmemory-ctor', [sys.executable, 'scripts/api28/tests/check-basedex-inmemory-ctor.py', '--framework', str(framework)]),
@@ -247,11 +250,14 @@ def main() -> None:
             'check-connectivity-snapshot.py',
             'check-coolapk-compat-and-exec.py',
             'check-cover-snapshot.py',
+            'check-status-bar.py',
             'check-foreign-broadcast.py',
+            'check-running-app-processes.py',
             'check-full-stack-audit-regressions.py',
             'check-hardware-bridges.py',
             'check-ime-insets-pan.py',
             'check-input-method-finish.py',
+            'check-keystore-contracts.py',
             'check-manager-progress-and-lifecycle.py',
             'check-package-safe-mode.py',
             'check-text-services.py',
@@ -272,6 +278,8 @@ def main() -> None:
             cmd = [sys.executable, str(script.relative_to(REPO))]
             if script.name in device_tests_with_classes:
                 cmd.extend(['--framework', str(framework), '--classes', str(classes_dir)])
+                if script.name == 'check-keystore-contracts.py' and native_out and (native_out / 'libsdkeystore.so').is_file():
+                    cmd.extend(['--keystore-so', str(native_out / 'libsdkeystore.so')])
             elif script.name in device_tests_framework_only:
                 cmd.extend(['--framework', str(framework)])
             run_step(f'device-{script.name}', cmd, env=env)

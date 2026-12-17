@@ -156,15 +156,123 @@ public final class SdAppRegistry {
             if(held==null){file.close();throw new IOException("请先关闭应用，再更新或卸载。");}lock=held;}
         public void close()throws IOException{lock.release();file.close();}
     }
+    public static boolean isSplitBundleName(String name){
+        if(name==null)return false;
+        String lower=name.toLowerCase(Locale.US);
+        return lower.endsWith(".apks")||lower.endsWith(".xapk")||lower.endsWith(".apkm");
+    }
+    public static boolean isInstallableFileName(String name){
+        if(name==null)return false;
+        String lower=name.toLowerCase(Locale.US);
+        return lower.endsWith(".apk")||isSplitBundleName(lower);
+    }
+    private static boolean isForeignAbiSplit(String splitName){
+        if(splitName==null)return false;
+        String lower=splitName.toLowerCase(Locale.US);
+        if(lower.contains("arm64")||lower.contains("aarch64"))return false;
+        return lower.contains("armeabi")||lower.contains("x86")||lower.contains("mips")||lower.endsWith(".v7a")||lower.endsWith("_v7a");
+    }
+    private static boolean hasZipMagic(File f){
+        if(f==null||!f.isFile()||f.length()<64)return false;
+        try(InputStream in=new FileInputStream(f)){
+            byte[] m=new byte[4];
+            return in.read(m)==4&&m[0]==0x50&&m[1]==0x4b&&m[2]==0x03&&m[3]==0x04;
+        }catch(IOException ignored){return false;}
+    }
+    private static String safeSplitFileName(String splitName,int idx){
+        String raw=(splitName==null||splitName.isEmpty())?("part"+idx):splitName;
+        String cleaned=raw.replaceAll("[^A-Za-z0-9._-]","_");
+        if(cleaned.startsWith(".")||cleaned.contains(".."))cleaned="part"+idx;
+        return "split_"+cleaned+".apk";
+    }
     public static synchronized JSONObject install(File source,Progress progress)throws Exception{
-        if(!source.isFile()||source.length()==0)throw new IOException("找不到 APK 文件");directory(APPS);
+        if(source==null||(!source.isFile()&&!source.isDirectory()))throw new IOException("找不到 APK 文件");
+        if(source.isFile()&&source.length()==0)throw new IOException("找不到 APK 文件");
+        directory(APPS);
         long startNs=System.nanoTime();
         File stage=child(APPS,".install-"+android.os.Process.myPid()+"-"+System.nanoTime());if(!stage.mkdir())throw new IOException("无法创建安装目录");
         try{
-            emitProgress(progress,"copy","正在读取安装包…",String.format(Locale.US,"%.1f MB",source.length()/(1024.0*1024.0)),2,false,0);
-            File apk=new File(stage,"base.apk");try(InputStream in=new FileInputStream(source)){copyWithProgress(in,apk,source.length(),progress,2,12,startNs);}
+            ArrayList<File> stagedApks=new ArrayList<File>();
+            ArrayList<String> stagedSplitNames=new ArrayList<String>();
+            ArrayList<File> stagedSplitFiles=new ArrayList<File>();
+            File apk=new File(stage,"base.apk");
+            boolean isMulti=source.isDirectory()||isSplitBundleName(source.getName());
+            if(!isMulti){
+                emitProgress(progress,"copy","正在读取安装包…",String.format(Locale.US,"%.1f MB",source.length()/(1024.0*1024.0)),2,false,0);
+                try(InputStream in=new FileInputStream(source)){copyWithProgress(in,apk,source.length(),progress,2,12,startNs);}
+                stagedApks.add(apk);
+            }else{
+                emitProgress(progress,"copy","正在解包多 APK / Split 安装包…",source.getName(),2,false,0);
+                File rawDir=new File(stage,".raw-splits");if(!rawDir.mkdir())throw new IOException("无法创建分包临时目录");
+                ArrayList<File> candidates=new ArrayList<File>();
+                if(source.isDirectory()){
+                    File[] listed=source.listFiles();
+                    if(listed!=null){
+                        Arrays.sort(listed,new Comparator<File>(){public int compare(File a,File b){return a.getName().compareTo(b.getName());}});
+                        for(File f:listed){
+                            if(!Files.isSymbolicLink(f.toPath())&&hasZipMagic(f)){
+                                File copied=new File(rawDir,"cand_"+candidates.size()+".apk");
+                                try(InputStream in=new FileInputStream(f)){copy(in,copied);}
+                                candidates.add(copied);
+                            }
+                        }
+                    }
+                }else{
+                    try(ZipFile bundle=new ZipFile(source)){
+                        Enumeration<? extends ZipEntry> entries=bundle.entries();
+                        while(entries.hasMoreElements()){
+                            ZipEntry entry=entries.nextElement();
+                            if(entry.isDirectory())continue;
+                            String en=entry.getName();
+                            if(!en.toLowerCase(Locale.US).endsWith(".apk"))continue;
+                            if(en.contains(".."))continue;
+                            File extracted=new File(rawDir,"cand_"+candidates.size()+".apk");
+                            try(InputStream in=bundle.getInputStream(entry)){copy(in,extracted);}
+                            if(hasZipMagic(extracted))candidates.add(extracted);
+                            else extracted.delete();
+                        }
+                    }
+                }
+                if(candidates.isEmpty())throw new IOException("分包中未找到有效 APK 文件");
+                emitProgress(progress,"copy","正在筛选 arm64 分包…",candidates.size()+" 个分包",10,false,TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-startNs));
+                File baseCandidate=null;String expectedPkg=null;
+                boolean sawAbiSplit=false,sawArm64Split=false;
+                ArrayList<File> splitCandidates=new ArrayList<File>();
+                ArrayList<String> splitCandidateNames=new ArrayList<String>();
+                HashSet<String> seenSplitNames=new HashSet<String>();
+                for(File cand:candidates){
+                    PackageParser.ApkLite lite=PackageParser.parseApkLite(cand,0);
+                    if(expectedPkg==null)expectedPkg=lite.packageName;
+                    else if(!expectedPkg.equals(lite.packageName))throw new SecurityException("分包中包含不匹配的软件包名: "+lite.packageName);
+                    if(lite.splitName==null||lite.splitName.isEmpty()){
+                        if(baseCandidate!=null)throw new IOException("分包中包含多个 base APK");
+                        baseCandidate=cand;
+                    }else{
+                        String sn=lite.splitName;
+                        String sl=sn.toLowerCase(Locale.US);
+                        if(sl.contains("arm64")||sl.contains("aarch64")){sawAbiSplit=true;sawArm64Split=true;}
+                        else if(isForeignAbiSplit(sn)){sawAbiSplit=true;continue;}
+                        if(!seenSplitNames.add(sn))throw new SecurityException("分包中包含重复的 splitName: "+sn);
+                        splitCandidates.add(cand);
+                        splitCandidateNames.add(sn);
+                    }
+                }
+                if(baseCandidate==null)throw new IOException("分包中缺少基础 base.apk");
+                if(sawAbiSplit&&!sawArm64Split)throw new IllegalArgumentException("此 Split 安装包不包含 arm64-v8a 组件");
+                if(!baseCandidate.renameTo(apk))throw new IOException("无法暂存 base.apk");
+                stagedApks.add(apk);
+                for(int i=0;i<splitCandidates.size();i++){
+                    File destSplit=new File(stage,safeSplitFileName(splitCandidateNames.get(i),i));
+                    if(!splitCandidates.get(i).renameTo(destSplit))throw new IOException("无法暂存分包 "+splitCandidateNames.get(i));
+                    stagedApks.add(destSplit);
+                    stagedSplitFiles.add(destSplit);
+                    stagedSplitNames.add(splitCandidateNames.get(i));
+                }
+                deleteTree(rawDir);
+            }
             emitProgress(progress,"parse","正在解析安装包清单…","",14,false,TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-startNs));
-            PackageParser parser=new PackageParser();PackageParser.Package metadata=parser.parsePackage(apk,0);
+            PackageParser parser=new PackageParser();
+            PackageParser.Package metadata=parser.parsePackage(stagedSplitFiles.isEmpty()?apk:stage,0);
             if(!validName(metadata.packageName))throw new SecurityException("此软件包名称不能安装");
             emitProgress(progress,"verify","正在验证安装包签名…",metadata.packageName,17,false,TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-startNs));
             PackageParser.collectCertificates(metadata,false);
@@ -174,22 +282,25 @@ public final class SdAppRegistry {
                 if(previous!=null){JSONArray saved=new JSONObject(new String(previous,"UTF-8")).getJSONArray("signers");ArrayList<String> old=new ArrayList<String>();for(int i=0;i<saved.length();i++)old.add(saved.getString(i));Collections.sort(old);if(!old.equals(identities))throw new SecurityException("此更新的签名与已安装应用不同");}
                 emitProgress(progress,"extract","正在提取 arm64 原生组件…",metadata.packageName,22,false,TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-startNs));
                 File libraries=new File(stage,"lib");directory(libraries);boolean nativeCode=false,arm64=false;HashSet<String> names=new HashSet<String>();
-                try(ZipFile zip=new ZipFile(apk)){
-                    ArrayList<ZipEntry> arm64Entries=new ArrayList<ZipEntry>();
-                    Enumeration<? extends ZipEntry> entries=zip.entries();
-                    while(entries.hasMoreElements()){
-                        ZipEntry entry=entries.nextElement();String name=entry.getName();
-                        if(name.startsWith("lib/")&&name.endsWith(".so")&&!entry.isDirectory())nativeCode=true;
-                        if(name.startsWith("lib/arm64-v8a/")&&!entry.isDirectory())arm64Entries.add(entry);
-                    }
-                    int totalLibs=arm64Entries.size();
-                    for(int i=0;i<totalLibs;i++){
-                        ZipEntry entry=arm64Entries.get(i);String name=entry.getName();
-                        String basename=name.substring(14);if(!basename.matches("[A-Za-z0-9_+$.-]+\\.so(?:\\.[0-9]+)*")||basename.contains("..")||basename.contains("_bio.so")||!names.add(basename))throw new SecurityException("安装包包含无效或重复的组件路径");
-                        File destination=new File(libraries,basename);try(InputStream in=zip.getInputStream(entry)){copy(in,destination);}
-                        arm64=true;
-                        int pct=22+(int)Math.round(14.0*(i+1)/Math.max(1,totalLibs));
-                        emitProgress(progress,"extract","正在提取 arm64 原生组件…",basename+" ("+(i+1)+"/"+totalLibs+")",pct,false,TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-startNs));
+                int extractedSoCount=0;
+                for(File srcApk:stagedApks){
+                    try(ZipFile zip=new ZipFile(srcApk)){
+                        ArrayList<ZipEntry> arm64Entries=new ArrayList<ZipEntry>();
+                        Enumeration<? extends ZipEntry> entries=zip.entries();
+                        while(entries.hasMoreElements()){
+                            ZipEntry entry=entries.nextElement();String name=entry.getName();
+                            if(name.startsWith("lib/")&&name.endsWith(".so")&&!entry.isDirectory())nativeCode=true;
+                            if(name.startsWith("lib/arm64-v8a/")&&!entry.isDirectory())arm64Entries.add(entry);
+                        }
+                        int totalLibs=arm64Entries.size();
+                        for(int i=0;i<totalLibs;i++){
+                            ZipEntry entry=arm64Entries.get(i);String name=entry.getName();
+                            String basename=name.substring(14);if(!basename.matches("[A-Za-z0-9_+$.-]+\\.so(?:\\.[0-9]+)*")||basename.contains("..")||basename.contains("_bio.so")||!names.add(basename))throw new SecurityException("安装包包含无效或重复的组件路径");
+                            File destination=new File(libraries,basename);try(InputStream in=zip.getInputStream(entry)){copy(in,destination);}
+                            arm64=true;extractedSoCount++;
+                            int pct=22+(int)Math.round(14.0*(i+1)/Math.max(1,totalLibs));
+                            emitProgress(progress,"extract","正在提取 arm64 原生组件…",basename+" ("+extractedSoCount+")",pct,false,TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-startNs));
+                        }
                     }
                 }
                 if(nativeCode&&!arm64)throw new IllegalArgumentException("此安装包没有 arm64 组件，请选择 arm64-v8a 或纯 Java 安装包");
@@ -199,6 +310,7 @@ public final class SdAppRegistry {
                 AssetManager assets=new AssetManager();
                 try{
                     if(assets.addAssetPath(apk.getAbsolutePath())==0)throw new IOException("无法读取应用资源");
+                    for(File sp:stagedSplitFiles){assets.addAssetPath(sp.getAbsolutePath());}
                     Resources sys=Resources.getSystem();
                     Resources resources=new Resources(assets,sys.getDisplayMetrics(),sys.getConfiguration());
                     if(metadata.applicationInfo.labelRes!=0)label=resources.getText(metadata.applicationInfo.labelRes).toString();
@@ -224,9 +336,22 @@ public final class SdAppRegistry {
                 JSONArray declPerms=new JSONArray();
                 if(metadata.permissions!=null){for(PackageParser.Permission p:metadata.permissions)if(p!=null&&p.info!=null&&p.info.name!=null&&!p.info.name.isEmpty())declPerms.put(p.info.name);}
                 record.put("declaredPermissions",declPerms);
+                JSONArray splitShas=new JSONArray();
+                for(File sp:stagedSplitFiles)splitShas.put(sha(sp));
                 directory(app);File versions=child(app,"versions");directory(versions);File destination=child(versions,record.getString("apkSha256")+"-"+Long.toHexString(System.nanoTime()));
                 if(destination.exists()||!stage.renameTo(destination))throw new IOException("无法保存安装包");File data=child(app,"data");directory(data);
                 record.put("apk",new File(destination,"base.apk").getAbsolutePath());record.put("native",new File(destination,"lib").getAbsolutePath());record.put("icon",new File(destination,"icon.png").getAbsolutePath());record.put("data",data.getAbsolutePath());
+                if(!stagedSplitFiles.isEmpty()){
+                    JSONArray splitNamesArr=new JSONArray();
+                    JSONArray splitApksArr=new JSONArray();
+                    for(int i=0;i<stagedSplitFiles.size();i++){
+                        splitNamesArr.put(stagedSplitNames.get(i));
+                        splitApksArr.put(new File(destination,stagedSplitFiles.get(i).getName()).getAbsolutePath());
+                    }
+                    record.put("splitNames",splitNamesArr);
+                    record.put("splitApks",splitApksArr);
+                    record.put("splitSha256s",splitShas);
+                }
                 emitProgress(progress,"aot","正在启动本机 AOT 编译…",label,42,false,TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-startNs));
                 record.put("installAot",InstallAot.build(metadata,destination,record,scaledProgress(progress,42,92,startNs,"")));
                 emitProgress(progress,"publish","正在注册应用与桌面启动入口…",label,94,false,TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-startNs));
@@ -291,7 +416,8 @@ public final class SdAppRegistry {
             }
             emitProgress(progress,"parse","正在解析应用 APK…",label,3,false,0);
             PackageParser parser=new PackageParser();
-            PackageParser.Package metadata=parser.parsePackage(apk,0);
+            JSONArray splitArr=record.optJSONArray("splitApks");
+            PackageParser.Package metadata=parser.parsePackage((splitArr!=null&&splitArr.length()>0)?versionDir:apk,0);
             JSONObject aot=InstallAot.build(metadata,versionDir,record,scaledProgress(progress,5,97,startNs,""));
             record.put("installAot",aot);
             write(recordFile,record);

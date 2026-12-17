@@ -216,8 +216,18 @@ public final class SdPackageInstaller {
                         if ("commit".equals(n)) {
                             final IntentSender statusReceiver = (IntentSender) args[0];
                             rec.sealed = true;
+                            File[] dirFiles = rec.dir.listFiles();
+                            ArrayList<File> validApks = new ArrayList<File>();
+                            if (dirFiles != null) {
+                                for (File f : dirFiles) {
+                                    if (f.isFile() && f.length() >= 64) {
+                                        f.setReadable(true, false);
+                                        validApks.add(f);
+                                    }
+                                }
+                            }
                             final File apk = pickPrimaryApk(rec.dir);
-                            if (apk == null) {
+                            if (apk == null || validApks.isEmpty()) {
                                 System.err.println("SDPACKAGE_INSTALLER=commit_empty|session=" + rec.sessionId);
                                 if (statusReceiver != null) {
                                     try {
@@ -232,14 +242,17 @@ public final class SdPackageInstaller {
                                 }
                                 return null;
                             }
-                            apk.setReadable(true, false);
-                            final String apkPath = apk.getAbsolutePath();
-                            System.err.println("SDPACKAGE_INSTALLER=commit|session=" + rec.sessionId + "|apk=" + apkPath);
+                            rec.dir.setReadable(true, false);
+                            rec.dir.setExecutable(true, false);
+                            final String installPath = validApks.size() > 1
+                                    ? rec.dir.getAbsolutePath() : apk.getAbsolutePath();
+                            System.err.println("SDPACKAGE_INSTALLER=commit|session=" + rec.sessionId
+                                    + "|count=" + validApks.size() + "|path=" + installPath);
                             Thread worker = new Thread(new Runnable() {
                                 @Override
                                 public void run() {
                                     try {
-                                        org.saildroid.host.HostApi.openInstaller(apkPath);
+                                        org.saildroid.host.HostApi.openInstaller(installPath);
                                     } catch (Throwable failure) {
                                         System.err.println("SDPACKAGE_INSTALLER=open_failed|session=" + rec.sessionId
                                                 + "|error=" + failure.getClass().getSimpleName() + ":" + failure.getMessage());

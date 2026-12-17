@@ -25,7 +25,9 @@ import android.os.Bundle;
 import android.os.IBinder;
 import android.os.IVibratorService;
 import android.os.VibrationEffect;
+import android.telephony.TelephonyManager;
 import com.android.internal.location.ProviderProperties;
+import com.android.internal.telephony.ITelephony;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -44,7 +46,8 @@ public final class HardwareBridgesProbe {
         testVibrator();
         testBluetooth();
         testSensors();
-        System.out.println("HARDWARE_BRIDGES=PASS|geoclue=true|ngfd=true|bluez=true|sensorfw=true");
+        testTelephony();
+        System.out.println("HARDWARE_BRIDGES=PASS|geoclue=true|ngfd=true|bluez=true|sensorfw=true|telephony=true");
     }
 
     private static void testLocation() throws Exception {
@@ -184,6 +187,13 @@ public final class HardwareBridgesProbe {
     private static void testBluetooth() throws Exception {
         IBluetoothManager mgr = IBluetoothManager.Stub.asInterface(SdBluetoothService.binder());
         require(!mgr.isEnabled(), "Default BT should be disabled without host BlueZ");
+        IBluetooth offlineAdapter = mgr.registerAdapter(null);
+        require(offlineAdapter != null, "registerAdapter should return offline adapter when BlueZ unavailable");
+        require(!offlineAdapter.isEnabled(), "Offline adapter must report disabled");
+        require(offlineAdapter.getState() == BluetoothAdapter.STATE_OFF, "Offline adapter state should be STATE_OFF");
+        require(offlineAdapter.getName() != null && !offlineAdapter.getName().isEmpty()
+                && !"Sailfish".equals(offlineAdapter.getName()),
+                "Offline adapter name should fall back to device model, got: " + offlineAdapter.getName());
 
         SdBluetoothService.setBackendForTesting(new SdBluetoothService.BluetoothBackend() {
             @Override public String snapshotJson() {
@@ -213,6 +223,15 @@ public final class HardwareBridgesProbe {
             require(adapter.getConnectionState(bonded[0]) == BluetoothAdapter.STATE_CONNECTED, "Connection state mismatch");
             require(adapter.getProfileConnectionState(2) == BluetoothAdapter.STATE_CONNECTED, "A2DP profile connected");
             require(SdBluetoothService.summaryStatus().contains("配对 1 / 已连 1"), "Summary status mismatch");
+
+            SdBluetoothService.setBackendForTesting(new SdBluetoothService.BluetoothBackend() {
+                @Override public String snapshotJson() {
+                    return "{\"available\":true,\"powered\":false,\"discovering\":false,"
+                            + "\"address\":\"FF:DD:AA:D7:88:18\",\"name\":\"BlueZ 5.87\",\"devices\":[]}";
+                }
+            });
+            require(!"BlueZ 5.87".equals(mgr.getName()) && !mgr.getName().isEmpty(),
+                    "Default BlueZ alias should fall back to device model, got: " + mgr.getName());
         } finally {
             SdBluetoothService.setBackendForTesting(null);
         }
@@ -231,6 +250,38 @@ public final class HardwareBridgesProbe {
                     "Sensor plugins mismatch: " + plugins);
         } finally {
             SdSensorService.setBackendForTesting(null);
+        }
+    }
+
+    private static void testTelephony() throws Exception {
+        ITelephony phone = ITelephony.Stub.asInterface(SdTelephonyService.phoneBinder());
+        SdTelephonyService.setBackendForTesting(new SdTelephonyService.TelephonyBackend() {
+            @Override public String snapshotJson() {
+                return "{\"available\":true,\"online\":true,\"simPresent\":true,\"simReady\":true,"
+                        + "\"status\":\"registered\",\"technology\":\"nr\",\"mcc\":\"460\",\"mnc\":\"01\","
+                        + "\"operatorName\":\"China Unicom\",\"roaming\":false,\"callState\":0}";
+            }
+        });
+        try {
+            require(phone.isUserDataEnabled(1), "isUserDataEnabled should be true when cellular online");
+            require(phone.getDataEnabled(1), "getDataEnabled should be true when cellular online");
+            require(phone.isDataEnabled(1), "isDataEnabled should be true when cellular online");
+            require(phone.isDataConnectivityPossible(1), "isDataConnectivityPossible should be true when cellular online");
+            require(phone.getDataState() == TelephonyManager.DATA_CONNECTED, "getDataState should be DATA_CONNECTED");
+            require(phone.getDataActivationState(1, "com.test") == TelephonyManager.SIM_ACTIVATION_STATE_ACTIVATED,
+                    "getDataActivationState should be ACTIVATED");
+            require(phone.getDefaultSim() == 0, "getDefaultSim should be 0 when SIM present");
+            SdTelephonyService.setBackendForTesting(new SdTelephonyService.TelephonyBackend() {
+                @Override public String snapshotJson() {
+                    return "{\"available\":false,\"online\":false,\"simPresent\":false}";
+                }
+            });
+            require(!phone.isUserDataEnabled(1), "isUserDataEnabled should be false when offline");
+            require(!phone.getDataEnabled(1), "getDataEnabled should be false when offline");
+            require(phone.getDataState() == TelephonyManager.DATA_DISCONNECTED, "getDataState should be DATA_DISCONNECTED");
+            require(phone.getDefaultSim() == -1, "getDefaultSim should be -1 without SIM");
+        } finally {
+            SdTelephonyService.setBackendForTesting(null);
         }
     }
 }

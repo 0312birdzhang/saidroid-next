@@ -338,6 +338,9 @@ Json collect_connman_services() {
 
         gboolean metered_val = FALSE;
         bool metered_known = g_variant_lookup(props, "Metered", "b", &metered_val) == TRUE;
+        guint8 strength_val = 0;
+        int strength = g_variant_lookup(props, "Strength", "y", &strength_val) == TRUE
+                ? static_cast<int>(strength_val) : -1;
 
         Json ns_arr = Json::array();
         GVariant *ns = g_variant_lookup_value(props, "Nameservers", G_VARIANT_TYPE("as"));
@@ -365,12 +368,18 @@ Json collect_connman_services() {
             g_variant_unref(doms);
         }
 
+        // Opaque per-service digest so switching between distinct networks on the
+        // same interface (e.g. Wi-Fi A -> Wi-Fi B while frozen) rotates Android netId
+        // without exposing raw SSID/MAC/IMSI tokens in the connectivity snapshot.
+        std::string service_id = (path && path[0]) ? sha(path).substr(0, 16) : "";
         values.push_back({
+            {"serviceId", std::move(service_id)},
             {"type", type ? type : ""},
             {"state", state ? state : ""},
             {"interface", ifname},
             {"meteredKnown", metered_known},
             {"metered", metered_known ? (metered_val != FALSE) : false},
+            {"strength", strength},
             {"nameservers", std::move(ns_arr)},
             {"domains", std::move(dom_arr)},
         });

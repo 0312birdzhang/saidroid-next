@@ -14,6 +14,7 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
+#include <limits.h>
 #include <sys/mman.h>
 
 /* Opt-in failure evidence only. No allocation, unwinder, or signal suppression:
@@ -27,9 +28,9 @@ static void number(uintptr_t value){
     for(int i=0;i<16;i++)hex[17-i]="0123456789abcdef"[(value>>(i*4))&15];
     write_stderr(hex,18);
 }
-static void frames(const char *kind,uintptr_t pc,uintptr_t fp,uintptr_t sp){
+static void frames(const char *kind,uintptr_t pc,uintptr_t lr,uintptr_t fp,uintptr_t sp){
     if(atomic_flag_test_and_set(&printing))return;
-    literal("\nSDNATIVE_FAILURE=begin|kind=");literal(kind);literal("|tid=");number((uintptr_t)syscall(SYS_gettid));literal("|pc=");number(pc);literal("\n");
+    literal("\nSDNATIVE_FAILURE=begin|kind=");literal(kind);literal("|tid=");number((uintptr_t)syscall(SYS_gettid));literal("|pc=");number(pc);literal("|lr=");number(lr);literal("\n");
     for(unsigned i=0;i<48;i++){
         if((fp&15)||fp<sp||fp-sp>8*1024*1024)break;
         uintptr_t pair[2];struct iovec local={pair,sizeof(pair)},remote={(void*)fp,sizeof(pair)};
@@ -46,34 +47,55 @@ static void frames(const char *kind,uintptr_t pc,uintptr_t fp,uintptr_t sp){
 static bool fatal_signal(int signal,siginfo_t *info,void *context){
     literal("SDNATIVE_FAULT=address|");number((uintptr_t)info->si_addr);literal("|code=");number((uintptr_t)info->si_code);literal("\n");
 #if defined(__aarch64__)
-    ucontext_t *state=context;frames(signal==SIGABRT?"SIGABRT":signal==SIGTRAP?"SIGTRAP":"SIGSEGV",state->uc_mcontext.pc,state->uc_mcontext.regs[29],state->uc_mcontext.sp);
+    ucontext_t *state=context;frames(signal==SIGABRT?"SIGABRT":signal==SIGTRAP?"SIGTRAP":"SIGSEGV",state->uc_mcontext.pc,state->uc_mcontext.regs[30],state->uc_mcontext.regs[29],state->uc_mcontext.sp);
 #else
     (void)context;
 #endif
     return false;
 }
-void sd_failure_diagnostics_install(void){
-    static int installed;if(installed)return;
-    struct action {bool(*handler)(int,siginfo_t*,void*);sigset_t mask;uint64_t flags;};
-    void(*add)(int,struct action*)=dlsym(RTLD_DEFAULT,"AddSpecialSignalHandlerFn");
+struct sd_sigchain_action {bool(*handler)(int,siginfo_t*,void*);sigset_t mask;uint64_t flags;};
+static void(*resolve_sigchain_add(void))(int,struct sd_sigchain_action*){
+    void(*add)(int,struct sd_sigchain_action*)=dlsym(RTLD_DEFAULT,"AddSpecialSignalHandlerFn");
     if(!add){
         /* JniInvocation deliberately keeps ART and its signal chain local.
          * Resolve that already loaded instance without changing its scope. */
         void *art=dlopen("libart.so",RTLD_NOW|RTLD_NOLOAD);
         if(art)add=dlsym(art,"AddSpecialSignalHandlerFn");
     }
+    return add;
+}
+static atomic_int sd_abort_handler_installed=0;
+void sd_abort_diagnostics_install(void){
+    if(atomic_exchange(&sd_abort_handler_installed,1))return;
+    void(*add)(int,struct sd_sigchain_action*)=resolve_sigchain_add();
+    if(!add){atomic_store(&sd_abort_handler_installed,0);return;}
+    /* Capture async-signal-safe SIGABRT frames before guest crash handlers run,
+     * since Android 9 crash SDKs scanning for /system/lib64/libc.so can fault
+     * before finishing their dump and mask the original abort stack. */
+    struct sd_sigchain_action action={.handler=fatal_signal};sigfillset(&action.mask);
+    add(SIGABRT,&action);
+}
+void sd_failure_diagnostics_install(void){
+    static int installed;if(installed)return;
+    void(*add)(int,struct sd_sigchain_action*)=resolve_sigchain_add();
     if(!add){literal("SDNATIVE_DIAGNOSTICS=unavailable\n");return;}
-    struct action action={.handler=fatal_signal};sigfillset(&action.mask);add(SIGABRT,&action);
+    struct sd_sigchain_action action={.handler=fatal_signal};sigfillset(&action.mask);
+    if(!atomic_exchange(&sd_abort_handler_installed,1))add(SIGABRT,&action);
     // ART's existing first special handler gets managed null checks first.
     // Only unhandled native faults reach this later diagnostic handler.
     add(SIGSEGV,&action);add(SIGTRAP,&action);installed=1;
     literal("SDNATIVE_DIAGNOSTICS=installed|signal=SIGABRT,SIGSEGV,SIGTRAP|policy=continue-existing-chain\n");
 }
-static void termination(int signal){
-    const char *enabled=getenv("SAILDROID_ANDROID_LOG_STDERR");if(!enabled||*enabled!='1'||(signal!=SIGKILL&&signal!=SIGABRT&&signal!=SIGTERM))return;
+static void termination(int signal,int self){
+    const char *enabled=getenv("SAILDROID_ANDROID_LOG_STDERR");
+    int verbose=enabled&&*enabled=='1';
+    if(signal!=SIGKILL&&signal!=SIGABRT&&signal!=SIGTERM)return;
+    if(!verbose&&!(self&&(signal==SIGKILL||signal==SIGABRT)))return;
     uintptr_t fp=(uintptr_t)__builtin_frame_address(0);
-    literal("SDNATIVE_TERMINATION=signal|");number((uintptr_t)signal);literal("\n");
-    frames("termination-call",(uintptr_t)__builtin_return_address(0),fp,fp);
+    uintptr_t lr=(uintptr_t)__builtin_return_address(0);
+    literal("SDNATIVE_TERMINATION=signal|");number((uintptr_t)signal);
+    literal(self?"|self=1\n":"|self=0\n");
+    if(verbose)frames("termination-call",lr,lr,fp,fp);
 }
 #include <stdarg.h>
 static int remap_bionic_signal(int signal){
@@ -138,10 +160,15 @@ int bionic_mprotect(void *addr,size_t len,int prot){
     }
     return mprotect(addr,len,prot);
 }
-int bionic_kill(pid_t pid,int signal){signal=remap_bionic_signal(signal);termination(signal);return (int)syscall(SYS_kill,pid,signal);}
-int bionic_tgkill(pid_t pid,pid_t tid,int signal){signal=remap_bionic_signal(signal);termination(signal);return (int)syscall(SYS_tgkill,pid,tid,signal);}
-int bionic_tkill(pid_t tid,int signal){signal=remap_bionic_signal(signal);termination(signal);return (int)syscall(SYS_tkill,tid,signal);}
+int bionic_kill(pid_t pid,int signal){signal=remap_bionic_signal(signal);termination(signal,pid==getpid());return (int)syscall(SYS_kill,pid,signal);}
+int bionic_tgkill(pid_t pid,pid_t tid,int signal){signal=remap_bionic_signal(signal);termination(signal,pid==getpid());return (int)syscall(SYS_tgkill,pid,tid,signal);}
+int bionic_tkill(pid_t tid,int signal){signal=remap_bionic_signal(signal);termination(signal,1);return (int)syscall(SYS_tkill,tid,signal);}
 extern int sd_maybe_filter_proc_maps_openat(int dirfd, const char *path, int flags, int orig_fd) __attribute__((weak));
+extern const char *sd_compat_remap_binder_path(const char *path) __attribute__((weak));
+extern const char *sd_compat_remap_android_path(const char *path, char *buf, size_t buf_sz) __attribute__((weak));
+extern int sd_maybe_open_runtime_build_prop(const char *orig_path, int flags) __attribute__((weak));
+extern int sd_path_sandbox_check_at(int dirfd, const char *pathname, int is_write) __attribute__((weak));
+extern int sd_path_sandbox_exec_allowed(const char *path) __attribute__((weak));
 
 long bionic_syscall(long number,...){
     va_list ap;
@@ -162,12 +189,88 @@ long bionic_syscall(long number,...){
         return -1;
     }
 #ifdef SYS_openat
-    else if(number==SYS_openat&&sd_maybe_filter_proc_maps_openat){
+    else if(number==SYS_openat&&(sd_maybe_filter_proc_maps_openat||sd_compat_remap_android_path||sd_compat_remap_binder_path||sd_maybe_open_runtime_build_prop||sd_path_sandbox_check_at)){
+        const char *open_path=(const char*)(uintptr_t)a2;
+        char remap_buf[PATH_MAX];
+        if(open_path&&((int)a1==AT_FDCWD||open_path[0]=='/')){
+            if(sd_maybe_open_runtime_build_prop){
+                int bfd=sd_maybe_open_runtime_build_prop(open_path,(int)a3);
+                if(bfd>=0)return (long)bfd;
+            }
+            if(sd_compat_remap_android_path){
+                open_path=sd_compat_remap_android_path(open_path,remap_buf,sizeof(remap_buf));
+                a2=(long)(uintptr_t)open_path;
+            }else if(sd_compat_remap_binder_path){
+                open_path=sd_compat_remap_binder_path(open_path);
+                a2=(long)(uintptr_t)open_path;
+            }
+        }
+        if(sd_path_sandbox_check_at&&open_path){
+            int acc=(int)a3&O_ACCMODE;
+            int is_write=(acc==O_WRONLY||acc==O_RDWR||((int)a3&(O_CREAT|O_TRUNC|O_APPEND))!=0);
+            int verdict=sd_path_sandbox_check_at((int)a1,open_path,is_write);
+            if(verdict<=0){errno=(verdict==-1)?ENOENT:EACCES;return -1;}
+        }
         long fd=syscall(number,a1,a2,a3,a4,a5,a6);
-        if(fd>=0){
-            fd=(long)sd_maybe_filter_proc_maps_openat((int)a1,(const char*)(uintptr_t)a2,(int)a3,(int)fd);
+        if(fd>=0&&sd_maybe_filter_proc_maps_openat){
+            fd=(long)sd_maybe_filter_proc_maps_openat((int)a1,open_path,(int)a3,(int)fd);
         }
         return fd;
+    }
+#endif
+#ifdef SYS_faccessat
+    else if(number==SYS_faccessat&&(sd_compat_remap_android_path||sd_path_sandbox_check_at)){
+        const char *acc_path=(const char*)(uintptr_t)a2;
+        char remap_buf[PATH_MAX];
+        if(sd_compat_remap_android_path&&acc_path&&((int)a1==AT_FDCWD||acc_path[0]=='/')){
+            acc_path=sd_compat_remap_android_path(acc_path,remap_buf,sizeof(remap_buf));
+            a2=(long)(uintptr_t)acc_path;
+        }
+        if(sd_path_sandbox_check_at&&acc_path){
+            int verdict=sd_path_sandbox_check_at((int)a1,acc_path,((int)a3&W_OK)!=0);
+            if(verdict<=0){errno=(verdict==-1)?ENOENT:EACCES;return -1;}
+        }
+        return syscall(number,a1,a2,a3,a4,a5,a6);
+    }
+#endif
+#ifdef SYS_newfstatat
+    else if(number==SYS_newfstatat&&(sd_compat_remap_android_path||sd_path_sandbox_check_at)){
+        const char *st_path=(const char*)(uintptr_t)a2;
+        char remap_buf[PATH_MAX];
+        if(sd_compat_remap_android_path&&st_path&&((int)a1==AT_FDCWD||st_path[0]=='/')){
+            st_path=sd_compat_remap_android_path(st_path,remap_buf,sizeof(remap_buf));
+            a2=(long)(uintptr_t)st_path;
+        }
+        if(sd_path_sandbox_check_at&&st_path){
+            int verdict=sd_path_sandbox_check_at((int)a1,st_path,0);
+            if(verdict<=0){errno=(verdict==-1)?ENOENT:EACCES;return -1;}
+        }
+        return syscall(number,a1,a2,a3,a4,a5,a6);
+    }
+#endif
+#ifdef SYS_readlinkat
+    else if(number==SYS_readlinkat&&(sd_compat_remap_android_path||sd_path_sandbox_check_at)){
+        const char *rl_path=(const char*)(uintptr_t)a2;
+        char remap_buf[PATH_MAX];
+        if(sd_compat_remap_android_path&&rl_path&&((int)a1==AT_FDCWD||rl_path[0]=='/')){
+            rl_path=sd_compat_remap_android_path(rl_path,remap_buf,sizeof(remap_buf));
+            a2=(long)(uintptr_t)rl_path;
+        }
+        if(sd_path_sandbox_check_at&&rl_path){
+            int verdict=sd_path_sandbox_check_at((int)a1,rl_path,0);
+            if(verdict<=0){errno=(verdict==-1)?ENOENT:EACCES;return -1;}
+        }
+        return syscall(number,a1,a2,a3,a4,a5,a6);
+    }
+#endif
+#ifdef SYS_execve
+    else if(number==SYS_execve&&sd_path_sandbox_exec_allowed){
+        const char *exec_path=(const char*)(uintptr_t)a1;
+        if(exec_path){
+            int rc=sd_path_sandbox_exec_allowed(exec_path);
+            if(rc<0){errno=-rc;return -1;}
+        }
+        return syscall(number,a1,a2,a3,a4,a5,a6);
     }
 #endif
     return syscall(number,a1,a2,a3,a4,a5,a6);

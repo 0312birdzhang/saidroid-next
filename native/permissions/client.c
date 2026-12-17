@@ -2,6 +2,32 @@
 #include <gio/gio.h>
 #include <stdlib.h>
 
+G_LOCK_DEFINE_STATIC(system_bus);
+static GDBusConnection *g_cached_system_bus = NULL;
+
+static GDBusConnection *acquire_system_bus(GError **error) {
+    GDBusConnection *conn = NULL;
+    G_LOCK(system_bus);
+    if (g_cached_system_bus && !g_dbus_connection_is_closed(g_cached_system_bus)) {
+        conn = (GDBusConnection *)g_object_ref(g_cached_system_bus);
+        G_UNLOCK(system_bus);
+        return conn;
+    }
+    g_clear_object(&g_cached_system_bus);
+    G_UNLOCK(system_bus);
+
+    GDBusConnection *fresh = g_bus_get_sync(G_BUS_TYPE_SYSTEM, NULL, error);
+    if (!fresh) return NULL;
+
+    G_LOCK(system_bus);
+    if (!g_cached_system_bus || g_dbus_connection_is_closed(g_cached_system_bus)) {
+        g_clear_object(&g_cached_system_bus);
+        g_cached_system_bus = (GDBusConnection *)g_object_ref(fresh);
+    }
+    G_UNLOCK(system_bus);
+    return fresh;
+}
+
 static char **jstring_array_to_strv(JNIEnv *env, jobjectArray array, jsize *out_len) {
     if (!array) return NULL;
     jsize len = (*env)->GetArrayLength(env, array);
@@ -46,7 +72,7 @@ static gboolean call_set_permissions(JNIEnv *env, jstring package, jobjectArray 
         return FALSE;
     }
     GError *error = NULL;
-    GDBusConnection *connection = g_bus_get_sync(G_BUS_TYPE_SYSTEM, NULL, &error);
+    GDBusConnection *connection = acquire_system_bus(&error);
     GVariant *reply = connection ? g_dbus_connection_call_sync(
         connection, "org.saildroid.Permissions", "/org/saildroid/Permissions",
         "org.saildroid.Permissions", "SetPermissions",
@@ -77,7 +103,7 @@ JNIEXPORT jboolean JNICALL Java_SdPermissionController_nativeDecision(
         return JNI_FALSE;
     }
     GError *error = NULL;
-    GDBusConnection *connection = g_bus_get_sync(G_BUS_TYPE_SYSTEM, NULL, &error);
+    GDBusConnection *connection = acquire_system_bus(&error);
     GVariant *reply = connection ? g_dbus_connection_call_sync(
         connection, "org.saildroid.Permissions", "/org/saildroid/Permissions",
         "org.saildroid.Permissions", "Request", g_variant_new("(ss)", app, name),
@@ -110,7 +136,7 @@ JNIEXPORT jint JNICALL Java_SdPermissionController_nativePromptBatch(
         return -1;
     }
     GError *error = NULL;
-    GDBusConnection *connection = g_bus_get_sync(G_BUS_TYPE_SYSTEM, NULL, &error);
+    GDBusConnection *connection = acquire_system_bus(&error);
     GVariant *reply = connection ? g_dbus_connection_call_sync(
         connection, "org.saildroid.Permissions", "/org/saildroid/Permissions",
         "org.saildroid.Permissions", "PromptBatch",
@@ -147,7 +173,7 @@ JNIEXPORT jboolean JNICALL Java_org_saildroid_manager_AppPermissionManager_nativ
     const char *app = (*env)->GetStringUTFChars(env, package, NULL);
     if (!app) return JNI_FALSE;
     GError *error = NULL;
-    GDBusConnection *connection = g_bus_get_sync(G_BUS_TYPE_SYSTEM, NULL, &error);
+    GDBusConnection *connection = acquire_system_bus(&error);
     GVariant *reply = connection ? g_dbus_connection_call_sync(
         connection, "org.saildroid.Permissions", "/org/saildroid/Permissions",
         "org.saildroid.Permissions", "ClearPermissions",
@@ -169,7 +195,7 @@ JNIEXPORT jboolean JNICALL Java_org_saildroid_manager_AppPermissionManager_nativ
     (void)env;
     (void)type;
     GError *error = NULL;
-    GDBusConnection *connection = g_bus_get_sync(G_BUS_TYPE_SYSTEM, NULL, &error);
+    GDBusConnection *connection = acquire_system_bus(&error);
     if (!connection) {
         g_clear_error(&error);
         return JNI_FALSE;

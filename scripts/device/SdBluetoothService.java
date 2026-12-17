@@ -27,7 +27,19 @@ public final class SdBluetoothService {
 
     private static final long SNAPSHOT_TTL_NS = 1_500_000_000L;
     private static final String EMPTY_JSON =
-            "{\"available\":false,\"powered\":false,\"discovering\":false,\"address\":\"\",\"name\":\"Sailfish\",\"devices\":[]}";
+            "{\"available\":false,\"powered\":false,\"discovering\":false,\"address\":\"\",\"name\":\"\",\"devices\":[]}";
+
+    private static String defaultAdapterName() {
+        try {
+            String model = android.os.Build.MODEL;
+            if (model != null) {
+                model = model.trim();
+                if (!model.isEmpty() && !"unknown".equalsIgnoreCase(model)) return model;
+            }
+        } catch (Throwable ignored) {
+        }
+        return "Android";
+    }
 
     private static final BluetoothBackend DEFAULT_BACKEND = new BluetoothBackend() {
         @Override public String snapshotJson() {
@@ -134,8 +146,9 @@ public final class SdBluetoothService {
 
     private static Snapshot parseSnapshot(String raw) {
         Map<String, DeviceInfo> devices = new LinkedHashMap<String, DeviceInfo>();
+        String fallbackName = defaultAdapterName();
         if (raw == null || raw.isEmpty()) {
-            return new Snapshot(false, false, false, "", "Sailfish", devices);
+            return new Snapshot(false, false, false, "", fallbackName, devices);
         }
         try {
             JSONObject obj = new JSONObject(raw);
@@ -143,7 +156,13 @@ public final class SdBluetoothService {
             boolean powered = obj.optBoolean("powered", false);
             boolean discovering = obj.optBoolean("discovering", false);
             String address = obj.optString("address", "");
-            String name = obj.optString("name", "Sailfish");
+            String name = obj.optString("name", "").trim();
+            if (name.isEmpty()
+                    || (!avail && "Sailfish".equals(name))
+                    || "BlueZ".equals(name)
+                    || name.startsWith("BlueZ ")) {
+                name = fallbackName;
+            }
             JSONArray arr = obj.optJSONArray("devices");
             if (arr != null) {
                 for (int i = 0; i < arr.length(); i++) {
@@ -160,7 +179,7 @@ public final class SdBluetoothService {
             }
             return new Snapshot(avail, powered, discovering, address, name, devices);
         } catch (Throwable ignored) {
-            return new Snapshot(false, false, false, "", "Sailfish", devices);
+            return new Snapshot(false, false, false, "", fallbackName, devices);
         }
     }
 
@@ -228,7 +247,7 @@ public final class SdBluetoothService {
 
             Snapshot s = snapshot();
             if ("registerAdapter".equals(n)) {
-                return s.available ? adapterProxy : null;
+                return adapterProxy;
             }
             if ("unregisterAdapter".equals(n)
                     || "registerStateChangeCallback".equals(n)

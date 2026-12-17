@@ -13,25 +13,25 @@ repo=Path(__file__).resolve().parents[2]
 def copy(source,relative):
  target=root/relative;target.parent.mkdir(parents=True,exist_ok=True);shutil.copyfile(source,target);target.chmod(0o644);return target
 # Current-process glibc helpers are kept separate from Android ELF libraries.
-for name in ['runtime.jar','libsdbridge.so','libsdwindow.so','libsdcompat.so','libsdmediaresources.so','libsdmaliit.so','libsdhostapi.so','libsdvoip.so']:copy(a.product/name,'lib/'+name)
+for name in ['runtime.jar','libsdbridge.so','libsdwindow.so','libsdcompat.so','libsdmediaresources.so','libsdmaliit.so','libsdhostapi.so','libsdvoip.so','libsdkeystore.so']:copy(a.product/name,'lib/'+name)
 for opt_lib in ['libsdmediaplayer-host.so','libsdcamera-host.so','libsdtexture-host.so']:
  if (a.product/opt_lib).is_file():copy(a.product/opt_lib,'lib/'+opt_lib)
 for name in ['saildroid-app','saildroid-host','saildroid-binder-broker']:copy(a.product/name,'libexec/'+name).chmod(0o755)
 if (a.product/'sdcamera-helper').is_file():copy(a.product/'sdcamera-helper','libexec/sdcamera-helper').chmod(0o755)
 for name in ['sdwebviewd','sdwebview-host','webview-engine.qml','webview-host-env.json']:
  copy(a.product/'webview-host'/name,'libexec/'+name).chmod(0o644 if name.endswith(('.qml','.json')) else 0o755)
+copy(a.linker/'libdl_bio.so.0','lib/linker/libdl_bio.so.0')
 copy(a.linker/'libdl_bio.so.0','lib/libdl_bio.so.0')
 if (a.product/'libpthread_bio.so.0').is_file():copy(a.product/'libpthread_bio.so.0','lib/libpthread_bio.so.0')
 if (a.product/'libsdpermissions.so').is_file():copy(a.product/'libsdpermissions.so','lib/libsdpermissions.so')
 if (a.product/'saildroid-permission-broker').is_file():copy(a.product/'saildroid-permission-broker','libexec/saildroid-permission-broker').chmod(0o755)
 copy(repo/'native/permissions/install-service.sh','bin/saildroid-permission-service').chmod(0o755)
-copy(repo/'scripts/runtime/qq-list-prefetch.py','bin/qq-list-prefetch').chmod(0o755)
-copy(repo/'scripts/runtime/qq-list-prefetch.json','share/qq-list-prefetch.json')
 for perm_name in ['PermissionPrompt.qml','org.saildroid.Permissions.conf','saildroid-permissions.unit']:copy(repo/'native/permissions'/perm_name,'share/permissions/'+perm_name)
 copy(a.manager/'manager.apk','share/manager.apk')
 (root/'libexec/saildroid-open').symlink_to('saildroid-app')
 subprocess.run(['gcc','-O2','-Wall','-o',str(root/'libexec/saildroid-launch'),str(repo/'native/launcher/saildroid-launch.c')],check=True);(root/'libexec/saildroid-launch').chmod(0o755)
 (root/'empty-libs').mkdir()
+(root/'mntroot').mkdir()
 (root/'linker-config').mkdir();(root/'linker-config/runtime.cfg').write_text('libc.so libc_bio.so.0\nlibstdc++.so libstdc++_bio.so.0\nlibm.so libm.so.6\nlibdl.so libdl.so.2\nlibEGL.so libEGL.so.1\nlibGLESv2.so libGLESv2.so.2\nlibGLESv3.so libGLESv2.so.2\nlibGLESv1_CM.so libGLESv2.so.2\n')
 if (a.product/'libsdhwui-native.so').is_file():
  copy(a.product/'libsdhwui-native.so','android-libs/libsdhwui-native.so')

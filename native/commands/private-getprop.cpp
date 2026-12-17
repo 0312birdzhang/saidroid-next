@@ -12,6 +12,7 @@
 #include <vector>
 namespace fs=std::filesystem;
 extern "C" int sd_import_host_product_properties(void *private_libc);
+extern "C" int sd_import_host_board_properties(void *private_libc);
 extern "C" int sd_import_host_timezone_properties(void *private_libc, char timezone[92]);
 struct prop_info;
 static void require(bool value,const char* message){if(!value)throw std::runtime_error(message);}
@@ -60,6 +61,7 @@ int main(int argc,char**argv){try{
  }
  void* handle=dlopen(library.c_str(),RTLD_NOW|RTLD_LOCAL);require(handle!=nullptr,dlerror());
  require(sd_import_host_product_properties(handle)>=0,"Host product property import failed");
+ sd_import_host_board_properties(handle);
  char timezone[92]{};
  require(sd_import_host_timezone_properties(handle,timezone)>=0,"Host timezone import failed");
  auto get=reinterpret_cast<int(*)(const char*,char*)>(dlsym(handle,"bionic___system_property_get"));

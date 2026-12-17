@@ -166,12 +166,35 @@ public final class SdWebEngine {
             }
         }
     }
+    private static volatile boolean staleShmSwept;
+    private static void sweepStaleShmFiles(File parent) {
+        if (parent == null || !parent.isDirectory()) return;
+        File[] entries = parent.listFiles();
+        if (entries == null) return;
+        int myPid = android.os.Process.myPid();
+        for (File entry : entries) {
+            String name = entry.getName();
+            if (!name.startsWith("webview-shm-") || !name.endsWith(".bin")) continue;
+            int dash = name.indexOf('-', 12);
+            if (dash <= 12) continue;
+            try {
+                int pid = Integer.parseInt(name.substring(12, dash));
+                if (pid > 1 && pid != myPid && !new File("/proc/" + pid).exists()) {
+                    entry.delete();
+                }
+            } catch (Throwable ignored) {}
+        }
+    }
     private void initSharedBuffers(File fallbackDir) {
         if (System.getenv("SAILDROID_NO_WEBVIEW_SHM") != null) return;
         File runtimeDir = new File("/run/user/" + android.os.Process.myUid() + "/saildroid");
         File[] parents = (runtimeDir.isDirectory() && runtimeDir.canWrite())
                 ? new File[]{runtimeDir, fallbackDir}
                 : new File[]{fallbackDir};
+        if (!staleShmSwept) {
+            staleShmSwept = true;
+            for (File parent : parents) sweepStaleShmFiles(parent);
+        }
         Throwable lastFailure = null;
         for (File parent : parents) {
             if (parent == null || (!parent.isDirectory() && !parent.mkdirs())) continue;

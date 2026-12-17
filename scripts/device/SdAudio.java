@@ -9,8 +9,162 @@ public final class SdAudio implements InvocationHandler {
     private final Binder binder=new Binder();
     private final IAudioService service;
     private static final SdAudio instance=new SdAudio();
-    private static JSONObject snapshot;private static boolean snapshotValid;private static long sampled;private static String lastSnapshotRaw;private static int lastLoggedVolume=-1;private static int lastLoggedBluetoothSco=-1;private static Boolean cachedBluetoothSco;private static volatile int portGeneration=1;
+    private static JSONObject snapshot;private static boolean snapshotValid;private static long sampled;private static String lastSnapshotRaw;private static int lastLoggedVolume=-1;private static int lastLoggedBluetoothSco=-1;private static int lastLoggedSpeakerphone=-1;private static volatile boolean speakerphoneRequested;private static Boolean cachedBluetoothSco;private static volatile int portGeneration=1;
     private static native void nativeInstall(Class<?> channelOwner);
+    private static final class FocusOwner implements IBinder.DeathRecipient {
+        final String clientId;
+        final IBinder token;
+        final IAudioFocusDispatcher dispatcher;
+        final int durationHint;
+        FocusOwner(String clientId, IBinder token, IAudioFocusDispatcher dispatcher, int durationHint) {
+            this.clientId = clientId;
+            this.token = token;
+            this.dispatcher = dispatcher;
+            this.durationHint = durationHint;
+        }
+        @Override public void binderDied() {
+            removeFocusOwner(clientId, true);
+        }
+    }
+    private static final List<FocusOwner> focusStack = new ArrayList<FocusOwner>();
+    private static final Set<String> unsupportedAudioMethods = new HashSet<String>();
+
+    private static void dispatchFocusSafe(FocusOwner owner, int change) {
+        if (owner == null || owner.dispatcher == null) return;
+        try {
+            owner.dispatcher.dispatchAudioFocusChange(change, owner.clientId);
+        } catch (Throwable ignored) {}
+    }
+
+    private static boolean hostFocusAcquire(int usage) {
+        try {
+            return org.saildroid.host.HostApi.audioFocusAcquire(usage);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static void hostFocusRelease() {
+        try {
+            org.saildroid.host.HostApi.audioFocusRelease();
+        } catch (Throwable ignored) {}
+    }
+
+    private static boolean hostSetEarpiece(boolean earpiece) {
+        try {
+            return org.saildroid.host.HostApi.setAudioEarpiece(earpiece);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static synchronized boolean syncCommunicationRoute() {
+        boolean wantEarpiece = (appliedMode() == AudioManager.MODE_IN_COMMUNICATION) && !speakerphoneRequested;
+        return hostSetEarpiece(wantEarpiece);
+    }
+
+    public static void onHostAudioFocusChanged(int change) {
+        FocusOwner top;
+        synchronized (focusStack) {
+            top = focusStack.isEmpty() ? null : focusStack.get(focusStack.size() - 1);
+        }
+        if (top != null) {
+            System.err.println("SDAUDIO=host_focus_event|change=" + change + "|client=" + top.clientId);
+            dispatchFocusSafe(top, change);
+        }
+    }
+
+    private static int requestFocus(Object[] args) {
+        AudioAttributes aa = (args[0] instanceof AudioAttributes) ? (AudioAttributes) args[0] : null;
+        int durationHint = (args[1] instanceof Integer) ? ((Integer) args[1]).intValue() : AudioManager.AUDIOFOCUS_GAIN;
+        IBinder token = (args[2] instanceof IBinder) ? (IBinder) args[2] : null;
+        IAudioFocusDispatcher dispatcher = (args[3] instanceof IAudioFocusDispatcher) ? (IAudioFocusDispatcher) args[3] : null;
+        String clientId = (args[4] instanceof String) ? (String) args[4] : "";
+        int usage = (aa != null) ? aa.getUsage() : AudioAttributes.USAGE_MEDIA;
+
+        boolean hostGranted = hostFocusAcquire(usage);
+        if (!hostGranted) {
+            System.err.println("SDAUDIO=focus_request|owners=0|host_focus=unchanged|result=0|reason=android-focus-unavailable");
+            return AudioManager.AUDIOFOCUS_REQUEST_FAILED;
+        }
+
+        FocusOwner displaced = null;
+        int lossCode = AudioManager.AUDIOFOCUS_LOSS;
+        if (durationHint == AudioManager.AUDIOFOCUS_GAIN_TRANSIENT
+                || durationHint == AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE) {
+            lossCode = AudioManager.AUDIOFOCUS_LOSS_TRANSIENT;
+        } else if (durationHint == AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK) {
+            lossCode = AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK;
+        }
+        int count;
+        synchronized (focusStack) {
+            for (int i = focusStack.size() - 1; i >= 0; i--) {
+                FocusOwner existing = focusStack.get(i);
+                if (existing.clientId.equals(clientId)) {
+                    if (existing.token != null) {
+                        try { existing.token.unlinkToDeath(existing, 0); } catch (Throwable ignored) {}
+                    }
+                    focusStack.remove(i);
+                }
+            }
+            if (!focusStack.isEmpty()) {
+                displaced = focusStack.get(focusStack.size() - 1);
+            }
+            FocusOwner owner = new FocusOwner(clientId, token, dispatcher, durationHint);
+            if (token != null) {
+                try { token.linkToDeath(owner, 0); } catch (Throwable ignored) {}
+            }
+            focusStack.add(owner);
+            count = focusStack.size();
+        }
+        if (displaced != null) {
+            dispatchFocusSafe(displaced, lossCode);
+        }
+        System.err.println("SDAUDIO=focus_request|owners=" + count + "|host_focus=granted|result=1|usage=" + usage + "|client=" + clientId);
+        return AudioManager.AUDIOFOCUS_REQUEST_GRANTED;
+    }
+
+    private static int removeFocusOwner(String clientId, boolean fromDeath) {
+        FocusOwner restored = null;
+        boolean wasEmpty;
+        boolean nowEmpty;
+        boolean removed = false;
+        int count;
+        synchronized (focusStack) {
+            wasEmpty = focusStack.isEmpty();
+            boolean wasTop = !wasEmpty && focusStack.get(focusStack.size() - 1).clientId.equals(clientId);
+            for (int i = focusStack.size() - 1; i >= 0; i--) {
+                FocusOwner existing = focusStack.get(i);
+                if (existing.clientId.equals(clientId)) {
+                    if (!fromDeath && existing.token != null) {
+                        try { existing.token.unlinkToDeath(existing, 0); } catch (Throwable ignored) {}
+                    }
+                    focusStack.remove(i);
+                    removed = true;
+                }
+            }
+            nowEmpty = focusStack.isEmpty();
+            count = focusStack.size();
+            if (wasTop && !nowEmpty) {
+                restored = focusStack.get(focusStack.size() - 1);
+            }
+        }
+        if (wasEmpty || !removed) {
+            System.err.println("SDAUDIO=focus_abandon|owners=" + count + "|host_focus=unchanged|result=1");
+            return AudioManager.AUDIOFOCUS_REQUEST_GRANTED;
+        }
+        if (nowEmpty) {
+            hostFocusRelease();
+            System.err.println("SDAUDIO=focus_abandon|owners=0|host_focus=released|result=1");
+        } else {
+            if (restored != null) {
+                dispatchFocusSafe(restored, AudioManager.AUDIOFOCUS_GAIN);
+            }
+            System.err.println("SDAUDIO=focus_abandon|owners=" + count + "|host_focus=retained|result=1");
+        }
+        return AudioManager.AUDIOFOCUS_REQUEST_GRANTED;
+    }
+
     private SdAudio(){service=(IAudioService)Proxy.newProxyInstance(IAudioService.class.getClassLoader(),new Class<?>[]{IAudioService.class},this);binder.attachInterface(service,"android.media.IAudioService");}
     public static IBinder binder(){return instance.binder;}
     private static volatile boolean coreInstalled;
@@ -213,6 +367,10 @@ public final class SdAudio implements InvocationHandler {
         if (!modePermissions.holds("android.permission.MODIFY_AUDIO_SETTINGS")) throw new SecurityException("Audio settings permission required");
         if (token == null) throw new IllegalArgumentException("Audio mode owner token required");
         if (mode != AudioManager.MODE_NORMAL && mode != AudioManager.MODE_IN_COMMUNICATION) {
+            if (mode == AudioManager.MODE_RINGTONE || mode == AudioManager.MODE_IN_CALL) {
+                System.err.println("SDAUDIO=mode_ignored|requested=" + mode + "|applied=" + appliedMode());
+                return;
+            }
             throw new UnsupportedOperationException("Audio mode requires an unavailable host call policy");
         }
         if (mode == AudioManager.MODE_NORMAL) {
@@ -220,12 +378,18 @@ public final class SdAudio implements InvocationHandler {
             if (recipient != null) token.unlinkToDeath(recipient, 0);
         } else if (!communicationOwners.containsKey(token)) {
             IBinder.DeathRecipient recipient = new IBinder.DeathRecipient() {
-                public void binderDied() { synchronized (SdAudio.class) { communicationOwners.remove(token); } }
+                public void binderDied() {
+                    synchronized (SdAudio.class) {
+                        communicationOwners.remove(token);
+                        syncCommunicationRoute();
+                    }
+                }
             };
             token.linkToDeath(recipient, 0);
             communicationOwners.put(token, recipient);
         }
-        System.err.println("SDAUDIO=mode_applied|mode=" + appliedMode() + "|backend=pulseaudio-voip-role");
+        boolean portApplied = syncCommunicationRoute();
+        System.err.println("SDAUDIO=mode_applied|mode=" + appliedMode() + "|speakerphone=" + speakerphoneRequested + "|port_applied=" + portApplied + "|backend=pulseaudio-voip-role");
     }
     @Override public Object invoke(Object proxy,Method method,Object[] args)throws Throwable{
         String name=method.getName();if(name.equals("asBinder"))return binder;if(name.equals("toString"))return "PulseAudio read-only Android audio service";if(name.equals("hashCode"))return System.identityHashCode(proxy);if(name.equals("equals"))return proxy==args[0];
@@ -237,11 +401,30 @@ public final class SdAudio implements InvocationHandler {
             setMode((Integer) args[0], (IBinder) args[1], (String) args[2]);
             return null;
         }
+        if (name.equals("setSpeakerphoneOn") && method.getDeclaringClass() == IAudioService.class
+                && method.getReturnType() == Void.TYPE && method.getParameterTypes().length == 1
+                && method.getParameterTypes()[0] == Boolean.TYPE) {
+            boolean on = Boolean.TRUE.equals(args[0]);
+            boolean portApplied;
+            int mode;
+            synchronized (SdAudio.class) {
+                speakerphoneRequested = on;
+                mode = appliedMode();
+                portApplied = syncCommunicationRoute();
+            }
+            System.err.println("SDAUDIO=speakerphone_set|on=" + on + "|mode=" + mode + "|port_applied=" + portApplied);
+            return null;
+        }
         if(name.equals("isSpeakerphoneOn")&&method.getDeclaringClass()==IAudioService.class
                 &&method.getReturnType()==Boolean.TYPE&&method.getParameterTypes().length==0){
             // Android queries the applied communication force-use override.
-            System.err.println("SDAUDIO=speakerphone|on=false|source=android-applied-communication-policy|supported_transitions=none");
-            return false;
+            boolean on = speakerphoneRequested;
+            int state = on ? 1 : 0;
+            if (state != lastLoggedSpeakerphone) {
+                lastLoggedSpeakerphone = state;
+                System.err.println("SDAUDIO=speakerphone|on=" + on + "|mode=" + appliedMode() + "|source=android-applied-communication-policy");
+            }
+            return on;
         }
         if(name.equals("getStreamVolume")||name.equals("getLastAudibleStreamVolume")){int value=volume();if(value!=lastLoggedVolume){lastLoggedVolume=value;System.err.println("SDAUDIO=volume|index="+value+"|source=pulseaudio|range=0-100");}return value;}
         if(name.equals("getStreamMaxVolume"))return 100;
@@ -265,19 +448,34 @@ public final class SdAudio implements InvocationHandler {
         }
         if(name.equals("requestAudioFocus")){
             if(args==null||args.length!=9||!SdApkPackage.NAME.equals(args[5]))throw new SecurityException("Audio focus caller differs from application");
-            // PulseAudio playback does not implement Android's focus arbitration.
-            // Return a real denial, never claim that host audio focus was acquired.
-            System.err.println("SDAUDIO=focus_request|owners=0|host_focus=unchanged|result=0|reason=android-focus-unavailable");
-            return AudioManager.AUDIOFOCUS_REQUEST_FAILED;
+            return requestFocus(args);
         }
         if(name.equals("abandonAudioFocus")){
             if(args==null||args.length!=4||!SdApkPackage.NAME.equals(args[3]))throw new SecurityException("Audio focus caller differs from application");
-            // This backend cannot grant Android focus requests, so there is
-            // no accepted Android owner to remove. Match Android's successful
-            // abandon of an absent client; do not acquire/change host focus.
-            System.err.println("SDAUDIO=focus_abandon|owners=0|host_focus=unchanged|result=1");
-            return AudioManager.AUDIOFOCUS_REQUEST_GRANTED;
+            String clientId=(args[1] instanceof String)?(String)args[1]:"";
+            return removeFocusOwner(clientId,false);
         }
+        if(name.equals("unregisterAudioFocusClient")){
+            String clientId=(args!=null&&args.length>0&&args[0] instanceof String)?(String)args[0]:"";
+            removeFocusOwner(clientId,false);
+            return null;
+        }
+        if(name.equals("getCurrentAudioFocus")){
+            synchronized(focusStack){
+                return focusStack.isEmpty()?AudioManager.AUDIOFOCUS_NONE:focusStack.get(focusStack.size()-1).durationHint;
+            }
+        }
+        if(name.equals("isAudioServerRunning"))return Boolean.TRUE;
+        if(name.equals("isValidRingerMode")){
+            int r=(args!=null&&args.length>0&&args[0] instanceof Integer)?((Integer)args[0]).intValue():-1;
+            return Boolean.valueOf(r>=AudioManager.RINGER_MODE_SILENT&&r<=AudioManager.RINGER_MODE_NORMAL);
+        }
+        if(name.equals("getUiSoundsStreamType"))return Integer.valueOf(AudioManager.STREAM_SYSTEM);
+        if(name.equals("isStreamAffectedByRingerMode")){
+            int s=(args!=null&&args.length>0&&args[0] instanceof Integer)?((Integer)args[0]).intValue():-1;
+            return Boolean.valueOf(s==AudioManager.STREAM_RING||s==AudioManager.STREAM_NOTIFICATION||s==AudioManager.STREAM_SYSTEM);
+        }
+        if(name.equals("isStreamAffectedByMute"))return Boolean.TRUE;
         if(name.equals("registerPlaybackCallback")){registerCallbackBinder(playbackCallbacks,(IPlaybackConfigDispatcher)args[0]);return null;}
         if(name.equals("unregisterPlaybackCallback")){unregisterCallbackBinder(playbackCallbacks,(IPlaybackConfigDispatcher)args[0]);return null;}
         if(name.equals("registerRecordingCallback")){registerCallbackBinder(recordingCallbacks,(IRecordingConfigDispatcher)args[0]);return null;}
@@ -285,15 +483,24 @@ public final class SdAudio implements InvocationHandler {
         if(name.equals("getActiveRecordingConfigurations"))return Collections.<AudioRecordingConfiguration>emptyList();
         if(name.equals("getRingtonePlayer"))return null;
         if(name.equals("setStreamVolume")||name.equals("adjustStreamVolume")||name.equals("adjustSuggestedStreamVolume")
-                ||name.equals("setMasterMute")||name.equals("setRingerModeExternal")||name.equals("setRingerModeInternal")
-                ||name.equals("startBluetoothSco")||name.equals("stopBluetoothSco")||name.equals("stopBluetoothScoVirtualCall")
-                ||name.equals("setBluetoothA2dpOn")
+                ||name.equals("setMasterMute")||name.equals("setMicrophoneMute")
+                ||name.equals("setRingerModeExternal")||name.equals("setRingerModeInternal")
+                ||name.equals("startBluetoothSco")||name.equals("startBluetoothScoVirtualCall")
+                ||name.equals("stopBluetoothSco")||name.equals("stopBluetoothScoVirtualCall")
+                ||name.equals("setBluetoothScoOn")||name.equals("setBluetoothA2dpOn")
+                ||name.equals("forceVolumeControlStream")||name.equals("reloadAudioSettings")
+                ||name.equals("playerHasOpPlayAudio")||name.equals("setVibrateSetting")
                 ||name.equals("playSoundEffect")||name.equals("playSoundEffectVolume")
                 ||name.equals("loadSoundEffects")||name.equals("unloadSoundEffects")
                 ||name.equals("avrcpSupportsAbsoluteVolume")||name.equals("disableSafeMediaVolume")){
             return method.getReturnType()==Boolean.TYPE?Boolean.FALSE:method.getReturnType()==Integer.TYPE?Integer.valueOf(0):null;
         }
         if(name.equals("trackPlayer")||name.equals("playerAttributes")||name.equals("playerEvent")||name.equals("releasePlayer")||name.equals("getActivePlaybackConfigurations"))return SdMediaPlayerAudio.invoke(name,args);
+        synchronized (unsupportedAudioMethods) {
+            if (unsupportedAudioMethods.add(name)) {
+                System.err.println("SDAUDIO=unsupported|method=" + name);
+            }
+        }
         throw SdRuntimeDiagnostics.unsupported("Host audio service",method);
     }
 }

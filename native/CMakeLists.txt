@@ -70,6 +70,7 @@ pkg_check_modules(GIO REQUIRED IMPORTED_TARGET gio-2.0)
 pkg_check_modules(GIO_UNIX REQUIRED IMPORTED_TARGET gio-2.0 gio-unix-2.0)
 pkg_check_modules(LIBPULSE REQUIRED IMPORTED_TARGET libpulse)
 pkg_check_modules(GSTREAMER REQUIRED IMPORTED_TARGET gstreamer-1.0 gstreamer-app-1.0 gstreamer-video-1.0)
+pkg_check_modules(LIBCRYPTO REQUIRED IMPORTED_TARGET libcrypto)
 
 find_program(WAYLAND_SCANNER wayland-scanner REQUIRED)
 pkg_get_variable(WAYLAND_PROTOCOLS_DATADIR wayland-protocols pkgdatadir)
@@ -80,6 +81,14 @@ else()
 endif()
 if(NOT EXISTS "${SD_XDG_SHELL_XML}")
   message(FATAL_ERROR "xdg-shell.xml not found (checked '${SD_XDG_SHELL_XML}'). Install wayland-protocols.")
+endif()
+if(WAYLAND_PROTOCOLS_DATADIR AND EXISTS "${WAYLAND_PROTOCOLS_DATADIR}/stable/viewporter/viewporter.xml")
+  set(SD_VIEWPORTER_XML "${WAYLAND_PROTOCOLS_DATADIR}/stable/viewporter/viewporter.xml")
+else()
+  set(SD_VIEWPORTER_XML "/usr/share/wayland-protocols/stable/viewporter/viewporter.xml")
+endif()
+if(NOT EXISTS "${SD_VIEWPORTER_XML}")
+  message(FATAL_ERROR "viewporter.xml not found (checked '${SD_VIEWPORTER_XML}'). Install wayland-protocols.")
 endif()
 
 # ---------------------------------------------------------------------------
@@ -133,6 +142,8 @@ target_link_libraries(sdbridge PRIVATE ${CMAKE_DL_LIBS} Threads::Threads)
 # ---------------------------------------------------------------------------
 set(SD_XDG_HEADER "${SD_GENERATED_DIR}/xdg-shell-client-protocol.h")
 set(SD_XDG_CODE "${SD_GENERATED_DIR}/xdg-shell-protocol.c")
+set(SD_VP_HEADER "${SD_GENERATED_DIR}/viewporter-client-protocol.h")
+set(SD_VP_CODE "${SD_GENERATED_DIR}/viewporter-protocol.c")
 set(SD_SURF_XML "${CMAKE_CURRENT_SOURCE_DIR}/window/surface-extension.xml")
 set(SD_SURF_HEADER "${SD_GENERATED_DIR}/surface-extension-client-protocol.h")
 set(SD_SURF_CODE "${SD_GENERATED_DIR}/surface-extension-protocol.c")
@@ -149,6 +160,20 @@ add_custom_command(
   COMMAND "${WAYLAND_SCANNER}" private-code "${SD_XDG_SHELL_XML}" "${SD_XDG_CODE}"
   DEPENDS "${SD_XDG_SHELL_XML}"
   COMMENT "Generating xdg-shell-protocol.c"
+  VERBATIM
+)
+add_custom_command(
+  OUTPUT "${SD_VP_HEADER}"
+  COMMAND "${WAYLAND_SCANNER}" client-header "${SD_VIEWPORTER_XML}" "${SD_VP_HEADER}"
+  DEPENDS "${SD_VIEWPORTER_XML}"
+  COMMENT "Generating viewporter-client-protocol.h"
+  VERBATIM
+)
+add_custom_command(
+  OUTPUT "${SD_VP_CODE}"
+  COMMAND "${WAYLAND_SCANNER}" private-code "${SD_VIEWPORTER_XML}" "${SD_VP_CODE}"
+  DEPENDS "${SD_VIEWPORTER_XML}"
+  COMMENT "Generating viewporter-protocol.c"
   VERBATIM
 )
 add_custom_command(
@@ -175,9 +200,12 @@ add_library(sdwindow SHARED
   "${CMAKE_CURRENT_SOURCE_DIR}/hwui/sd-hwui-background.c"
   "${CMAKE_CURRENT_SOURCE_DIR}/window/sdcontrol.c"
   "${CMAKE_CURRENT_SOURCE_DIR}/window/sdactivate.c"
+  "${CMAKE_CURRENT_SOURCE_DIR}/window/sdwlproxy.c"
   "${SD_XDG_CODE}"
+  "${SD_VP_CODE}"
   "${SD_SURF_CODE}"
   "${SD_XDG_HEADER}"
+  "${SD_VP_HEADER}"
   "${SD_SURF_HEADER}"
 )
 set_target_properties(sdwindow PROPERTIES OUTPUT_NAME "sdwindow")
@@ -345,6 +373,24 @@ target_link_libraries(sdvoip PRIVATE
   Threads::Threads
 )
 
+add_library(sdkeystore SHARED
+  "${CMAKE_CURRENT_SOURCE_DIR}/keystore/prod/sdkeystore-jni.cpp"
+)
+set_target_properties(sdkeystore PROPERTIES
+  CXX_STANDARD 17
+  CXX_STANDARD_REQUIRED ON
+  CXX_EXTENSIONS OFF
+  OUTPUT_NAME "sdkeystore"
+)
+target_include_directories(sdkeystore PRIVATE ${SD_JNI_INCLUDE_DIRS})
+target_compile_options(sdkeystore PRIVATE -O2 -Wall -Wextra)
+target_link_options(sdkeystore PRIVATE -Wl,-z,defs)
+target_link_libraries(sdkeystore PRIVATE
+  PkgConfig::LIBCRYPTO
+  ${CMAKE_DL_LIBS}
+  Threads::Threads
+)
+
 # ---------------------------------------------------------------------------
 # 11. saildroid-host (links real libnativehelper.so or build-time stub)
 # ---------------------------------------------------------------------------
@@ -454,6 +500,7 @@ add_library(sdmediaplayer-host SHARED
   "${CMAKE_CURRENT_SOURCE_DIR}/media/gstreamer-player/player-host.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/media/codec-host/codec-host.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/media/codec-host/ndk-extractor.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/media/codec-host/media-extras-jni.cpp"
 )
 set_target_properties(sdmediaplayer-host PROPERTIES
   CXX_STANDARD 17
@@ -532,8 +579,9 @@ if(SD_BUILD_QT_HELPERS)
     add_custom_command(
       OUTPUT "${SD_DECISION_MOC}"
       COMMAND "${QT5_MOC}" "${SD_DECISION_HDR}" -o "${SD_DECISION_MOC}"
+      COMMAND sed -i "s/^       8,       \\/\\/ revision/       7,       \\/\\/ revision/" "${SD_DECISION_MOC}"
       DEPENDS "${SD_DECISION_HDR}"
-      COMMENT "Generating moc-decision.cpp"
+      COMMENT "Generating Qt 5.6-compatible moc-decision.cpp"
       VERBATIM
     )
     add_executable(saildroid-permission-broker

@@ -8,6 +8,7 @@ import java.util.concurrent.*;
 /** Read-only view of host Linux links and routes. */
 public final class SdConnectivity implements InvocationHandler {
     interface HostProvider { List<Link> read() throws IOException; }
+    interface BroadcastDispatcher { void send(android.content.Intent intent); }
 
     private static final SdConnectivity INSTANCE = new SdConnectivity();
     private static final long POLL_MS = 1000;
@@ -18,10 +19,16 @@ public final class SdConnectivity implements InvocationHandler {
     private static final long IPV6_FAIL_TTL_MS = 30_000L;
     private static final int IPV6_PROBE_TIMEOUT_MS = 350;
     private static volatile int[] publishedIds = new int[0];
+    private static volatile String lastPublishedDns1 = "";
+    private static volatile String lastPublishedDns2 = "";
+    private static volatile Method cachedSysPropSetMethod;
+    private static volatile boolean sysPropSetResolved;
     private static volatile long ipv6ProbeAtMs;
     private static volatile int ipv6ProbeNetId = -1;
     private static volatile int ipv6ProbeState; // 0 = unknown, 1 = reachable, -1 = unreachable
     private static volatile Field cachedAiFamilyField;
+    private static volatile Method cachedNotifyConnMethod;
+    private static volatile boolean notifyConnResolved;
     private static boolean resolverInstalled;
     private final Binder binder = new Binder();
     private final IConnectivityManager service;
@@ -29,14 +36,22 @@ public final class SdConnectivity implements InvocationHandler {
     private final Object state = new Object();
     private final Map<Integer, Subscription> registrations = new LinkedHashMap<Integer, Subscription>();
     private volatile List<Link> lastObservedLinks = Collections.emptyList();
+    volatile BroadcastDispatcher broadcastDispatcher;
     private ScheduledThreadPoolExecutor worker;
     private ScheduledFuture<?> nextPoll;
+    private boolean broadcastListening;
+    private boolean hasBroadcastBaseline;
+    private String lastActiveIdentity;
+    private int lastActiveType = ConnectivityManager.TYPE_NONE;
+    private boolean lastActiveConnected;
+    private LinkProperties lastActiveProps;
     private int nextRequest = 1;
 
     private static final class LinuxLinks implements HostProvider {
         private final SdHostNetworkObservation host = new SdHostNetworkObservation();
         private SdConnectivitySnapshot cachedSnapshot;
         private List<Link> cachedLinks;
+        void invalidate() { host.invalidate(); }
         public synchronized List<Link> read() throws IOException {
             SdConnectivitySnapshot snapshot = host.read();
             if (snapshot == cachedSnapshot && cachedLinks != null) {
@@ -89,6 +104,71 @@ public final class SdConnectivity implements InvocationHandler {
 
     public static IBinder binder() { return INSTANCE.binder; }
 
+    public static void setBroadcastListening(boolean active) {
+        INSTANCE.updateBroadcastListening(active);
+    }
+
+    public static void refreshNow() {
+        INSTANCE.triggerRefresh();
+    }
+
+    void updateBroadcastListening(boolean active) {
+        synchronized (state) {
+            if (broadcastListening == active) return;
+            broadcastListening = active;
+            if (active) {
+                if (worker == null) {
+                    worker = new ScheduledThreadPoolExecutor(1, new NetworkThreads());
+                    worker.setRemoveOnCancelPolicy(true);
+                    hasBroadcastBaseline = false;
+                }
+                scheduleLocked(0);
+            } else if (registrations.isEmpty() && worker != null) {
+                if (nextPoll != null) nextPoll.cancel(false);
+                nextPoll = null;
+                worker.shutdown();
+                worker = null;
+                hasBroadcastBaseline = false;
+            }
+        }
+    }
+
+    void triggerRefresh() {
+        if (provider instanceof LinuxLinks) {
+            ((LinuxLinks) provider).invalidate();
+        }
+        synchronized (state) {
+            if (worker != null && (!registrations.isEmpty() || broadcastListening)) {
+                scheduleLocked(0);
+            }
+        }
+    }
+
+    private static boolean linkAddressesEqual(LinkProperties a, LinkProperties b) {
+        if (a == b) return true;
+        if (a == null || b == null) return false;
+        return a.getLinkAddresses().equals(b.getLinkAddresses());
+    }
+
+    private void dispatchConnectivityBroadcast(android.content.Intent intent) {
+        if (intent == null) return;
+        BroadcastDispatcher custom = broadcastDispatcher;
+        if (custom != null) {
+            custom.send(intent);
+            return;
+        }
+        try {
+            Method m = cachedNotifyConnMethod;
+            if (!notifyConnResolved) {
+                notifyConnResolved = true;
+                m = Class.forName("SdServices").getMethod("notifyConnectivityChanged", android.content.Intent.class);
+                cachedNotifyConnMethod = m;
+            }
+            if (m != null) m.invoke(null, intent);
+        } catch (Throwable ignored) {
+        }
+    }
+
     public static Network activeNetwork() {
         try {
             Link selected = active(INSTANCE.provider.read());
@@ -126,6 +206,7 @@ public final class SdConnectivity implements InvocationHandler {
             for (Integer id : others) next[idx++] = id;
         }
         synchronized (PUBLISH_LOCK) {
+            syncDnsSystemPropertiesLocked(selected);
             if (Arrays.equals(publishedIds, next)) return;
             publishedIds = next;
             ipv6ProbeState = 0;
@@ -135,6 +216,62 @@ public final class SdConnectivity implements InvocationHandler {
             } catch (Throwable ignored) {
                 // Isolated unit tests without SdBridge native library retain Java-side tracking.
             }
+        }
+    }
+
+    private static void setSysPropSafe(String key, String value) {
+        if (!sysPropSetResolved) {
+            try {
+                Class<?> sp = Class.forName("android.os.SystemProperties");
+                cachedSysPropSetMethod = sp.getMethod("set", String.class, String.class);
+            } catch (Throwable ignored) {
+                cachedSysPropSetMethod = null;
+            }
+            sysPropSetResolved = true;
+        }
+        Method setMethod = cachedSysPropSetMethod;
+        if (setMethod == null) return;
+        try {
+            setMethod.invoke(null, key, value);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void syncDnsSystemPropertiesLocked(Link selected) {
+        String dns1 = "";
+        String dns2 = "";
+        if (selected != null) {
+            LinkProperties lp = selected.properties();
+            List<java.net.InetAddress> servers = lp != null ? lp.getDnsServers() : null;
+            if (servers != null && !servers.isEmpty()) {
+                List<String> v4 = new ArrayList<String>();
+                List<String> v6 = new ArrayList<String>();
+                for (java.net.InetAddress addr : servers) {
+                    if (addr == null || addr.isAnyLocalAddress() || addr.isLoopbackAddress()) continue;
+                    String host = addr.getHostAddress();
+                    if (host == null || host.isEmpty()) continue;
+                    int zone = host.indexOf('%');
+                    if (zone > 0) host = host.substring(0, zone);
+                    if (addr instanceof java.net.Inet4Address) {
+                        if (!v4.contains(host)) v4.add(host);
+                    } else if (!v6.contains(host)) {
+                        v6.add(host);
+                    }
+                }
+                List<String> ordered = new ArrayList<String>(v4.size() + v6.size());
+                ordered.addAll(v4);
+                ordered.addAll(v6);
+                if (ordered.size() > 0) dns1 = ordered.get(0);
+                if (ordered.size() > 1) dns2 = ordered.get(1);
+            }
+        }
+        if (!dns1.equals(lastPublishedDns1)) {
+            lastPublishedDns1 = dns1;
+            setSysPropSafe("net.dns1", dns1);
+        }
+        if (!dns2.equals(lastPublishedDns2)) {
+            lastPublishedDns2 = dns2;
+            setSysPropSafe("net.dns2", dns2);
         }
     }
 
@@ -393,6 +530,23 @@ public final class SdConnectivity implements InvocationHandler {
         return null;
     }
 
+    private static NetworkInfo disconnectedInfo(int type) {
+        String typeName;
+        if (type == ConnectivityManager.TYPE_WIFI) {
+            typeName = "WIFI";
+        } else if (type == ConnectivityManager.TYPE_MOBILE) {
+            typeName = "MOBILE";
+        } else if (type == ConnectivityManager.TYPE_ETHERNET) {
+            typeName = "ETHERNET";
+        } else {
+            return null;
+        }
+        NetworkInfo result = new NetworkInfo(type, 0, typeName, "");
+        result.setIsAvailable(false);
+        result.setDetailedState(NetworkInfo.DetailedState.DISCONNECTED, null, null);
+        return result;
+    }
+
     private final class Subscription implements IBinder.DeathRecipient {
         final NetworkRequest request;
         final Messenger messenger;
@@ -453,7 +607,7 @@ public final class SdConnectivity implements InvocationHandler {
     }
 
     private void scheduleLocked(long delay) {
-        if (worker == null || registrations.isEmpty()) return;
+        if (worker == null || (registrations.isEmpty() && !broadcastListening)) return;
         if (nextPoll != null) {
             if (delay != 0) return;
             nextPoll.cancel(false);
@@ -471,11 +625,12 @@ public final class SdConnectivity implements InvocationHandler {
                 registration.linked = false;
                 try { registration.token.unlinkToDeath(registration, 0); } catch (NoSuchElementException ignored) { }
             }
-            if (registrations.isEmpty() && worker != null) {
+            if (registrations.isEmpty() && !broadcastListening && worker != null) {
                 if (nextPoll != null) nextPoll.cancel(false);
                 nextPoll = null;
                 worker.shutdown();
                 worker = null;
+                hasBroadcastBaseline = false;
             }
         }
     }
@@ -512,14 +667,51 @@ public final class SdConnectivity implements InvocationHandler {
 
     private void tick(ScheduledThreadPoolExecutor owner) {
         synchronized (state) {
-            if (worker != owner || registrations.isEmpty()) return;
+            if (worker != owner || (registrations.isEmpty() && !broadcastListening)) return;
             nextPoll = null;
         }
         List<Link> observed = null;
-        try { observed = provider.read(); publishNativeNetworks(observed); }
+        try { observed = provider.read(); lastObservedLinks = observed; publishNativeNetworks(observed); }
         catch (IOException failure) { System.err.println("SDCONNECTIVITY=sample_failed|error=" + failure); }
+        android.content.Intent pendingBroadcast = null;
+        boolean broadcastConnected = false;
+        int broadcastType = ConnectivityManager.TYPE_NONE;
+        String broadcastNetwork = "none";
         synchronized (state) {
             if (worker != owner) return;
+            if (observed != null) {
+                Link selected = active(observed);
+                boolean nextConnected = selected != null;
+                String nextIdentity = selected == null ? null : selected.identity();
+                int nextType = selected == null ? ConnectivityManager.TYPE_NONE : selected.type;
+                LinkProperties nextProps = selected == null ? null : selected.properties();
+                if (!hasBroadcastBaseline) {
+                    hasBroadcastBaseline = true;
+                } else if (lastActiveConnected != nextConnected
+                        || !Objects.equals(lastActiveIdentity, nextIdentity)
+                        || lastActiveType != nextType
+                        || !linkAddressesEqual(lastActiveProps, nextProps)) {
+                    if (broadcastListening) {
+                        int reportedType = nextConnected ? nextType : lastActiveType;
+                        NetworkInfo info = nextConnected ? selected.info() : disconnectedInfo(reportedType);
+                        pendingBroadcast = new android.content.Intent(ConnectivityManager.CONNECTIVITY_ACTION);
+                        if (info != null) {
+                            pendingBroadcast.putExtra(ConnectivityManager.EXTRA_NETWORK_INFO, info);
+                        }
+                        if (reportedType != ConnectivityManager.TYPE_NONE) {
+                            pendingBroadcast.putExtra(ConnectivityManager.EXTRA_NETWORK_TYPE, reportedType);
+                        }
+                        pendingBroadcast.putExtra(ConnectivityManager.EXTRA_NO_CONNECTIVITY, !nextConnected);
+                        broadcastConnected = nextConnected;
+                        broadcastType = reportedType;
+                        broadcastNetwork = selected == null ? "none" : String.valueOf(selected.networkId);
+                    }
+                }
+                lastActiveConnected = nextConnected;
+                lastActiveIdentity = nextIdentity;
+                lastActiveType = nextType;
+                lastActiveProps = nextProps;
+            }
             long delay = POLL_MS;
             for (Subscription registration : new ArrayList<Subscription>(registrations.values())) {
                 if (observed != null) {
@@ -550,6 +742,11 @@ public final class SdConnectivity implements InvocationHandler {
                 }
             }
             scheduleLocked(delay);
+        }
+        if (pendingBroadcast != null) {
+            System.err.println("SDCONNECTIVITY=broadcast|connected=" + broadcastConnected
+                    + "|type=" + broadcastType + "|network=" + broadcastNetwork);
+            dispatchConnectivityBroadcast(pendingBroadcast);
         }
     }
 
@@ -630,9 +827,10 @@ public final class SdConnectivity implements InvocationHandler {
             return result;
         }
         if (name.equals("getNetworkInfo") || name.equals("getNetworkForType") || name.equals("getLinkPropertiesForType")) {
-            for (Link link : links) if (link.type == (Integer) args[0])
+            int requestedType = (Integer) args[0];
+            for (Link link : links) if (link.type == requestedType)
                 return name.equals("getNetworkInfo") ? link.info() : name.equals("getNetworkForType") ? link.network() : link.properties();
-            return null;
+            return name.equals("getNetworkInfo") ? disconnectedInfo(requestedType) : null;
         }
         if (name.equals("getNetworkInfoForNetwork") || name.equals("getLinkProperties") || name.equals("getNetworkCapabilities")) {
             for (Link link : links) if (link.network().equals(args[0]))

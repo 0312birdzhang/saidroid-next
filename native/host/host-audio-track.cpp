@@ -102,9 +102,6 @@ int64_t monotonic_ns() {
 
 const char *media_role_for_usage(jint usage) {
     switch (usage) {
-    case 2:   // USAGE_VOICE_COMMUNICATION
-    case 3:   // USAGE_VOICE_COMMUNICATION_SIGNALLING
-        return "phone";
     case 4:   // USAGE_ALARM
         return "alarm";
     case 5:   // USAGE_NOTIFICATION
@@ -114,6 +111,8 @@ const char *media_role_for_usage(jint usage) {
     case 9:
     case 10:
         return "event";
+    case 2:   // USAGE_VOICE_COMMUNICATION — route on x-maemo so Sailfish volume keys work outside cellular calls (matching host-opensles.cpp)
+    case 3:   // USAGE_VOICE_COMMUNICATION_SIGNALLING
     case 14:  // USAGE_GAME — route on Sailfish's x-maemo mainvolume group
     default:
         return kSailfishMediaRole;
@@ -133,6 +132,7 @@ struct Track {
     jint buffer_frames = 0;
     jint buffer_capacity_frames = 0;
     jint session_id = 0;
+    jint usage = 1;
     jint flags = 0;
     std::string role = kSailfishMediaRole;
 
@@ -163,6 +163,8 @@ struct Track {
     uint64_t last_played_frames = 0;
     bool reset_head_on_start = false;
     bool stream_started_once = false;
+    bool start_logged = false;
+    bool stop_logged = false;
 
     // Static mode & gain scratch buffers (protected by loop lock).
     std::vector<uint8_t> static_data;
@@ -175,7 +177,7 @@ struct Track {
     bool active_reported = false;
     std::mutex state_mutex;
 
-    Track(pa_sample_spec s, jint enc, jint m, jint bytes, jint sess, std::string media_role)
+    Track(pa_sample_spec s, jint enc, jint m, jint bytes, jint sess, jint u, std::string media_role)
         : spec(s),
           base_rate(s.rate),
           playback_rate(s.rate),
@@ -185,6 +187,7 @@ struct Track {
           buffer_frames(bytes / static_cast<jint>(pa_frame_size(&s))),
           buffer_capacity_frames(bytes / static_cast<jint>(pa_frame_size(&s))),
           session_id(sess),
+          usage(u),
           role(std::move(media_role)) {}
 
     ~Track() {
@@ -333,8 +336,9 @@ struct Track {
         }
         const pa_buffer_attr *actual = pa_stream_get_buffer_attr(stream);
         if (actual && actual->tlength > 0) {
-            std::fprintf(stderr, "SDAUDIOTRACK=buffer_ready|session=%d|role=%s|rate=%u|frames=%zu|prebuffer_frames=%zu\n",
-                         session_id, role.c_str(), spec.rate, actual->tlength / frame_size,
+            std::fprintf(stderr, "SDAUDIOTRACK=buffer_ready|session=%d|role=%s|usage=%d|rate=%u|ch=%u|fmt=%d|mode=%d|frames=%zu|prebuffer_frames=%zu\n",
+                         session_id, role.c_str(), usage, spec.rate, static_cast<unsigned>(spec.channels),
+                         encoding, mode, actual->tlength / frame_size,
                          actual->prebuf / frame_size);
             jint cap = static_cast<jint>(actual->tlength / frame_size);
             if (cap > buffer_capacity_frames) {
@@ -355,6 +359,13 @@ struct Track {
         }
         if (loop) {
             pa_threaded_mainloop_lock(loop);
+            if (stream_started_once && !stop_logged) {
+                stop_logged = true;
+                uint64_t played = query_played_frames_locked();
+                std::fprintf(stderr, "SDAUDIOTRACK=stopped|session=%d|reason=teardown|written=%llu|played=%llu\n",
+                             session_id, static_cast<unsigned long long>(frames_written),
+                             static_cast<unsigned long long>(played));
+            }
             pa_threaded_mainloop_signal(loop, 0);
             if (stream) {
                 pa_stream_set_state_callback(stream, nullptr, nullptr);
@@ -484,6 +495,12 @@ struct Track {
         }
         play_state.store(kStatePlaying, std::memory_order_release);
         stream_started_once = true;
+        stop_logged = false;
+        if (!start_logged) {
+            start_logged = true;
+            std::fprintf(stderr, "SDAUDIOTRACK=started|session=%d|role=%s|rate=%u|written=%llu\n",
+                         session_id, role.c_str(), spec.rate, static_cast<unsigned long long>(frames_written));
+        }
         {
             std::lock_guard<std::mutex> g(state_mutex);
             set_active_flag_locked(true);
@@ -519,6 +536,13 @@ struct Track {
             set_active_flag_locked(false);
         }
         pa_threaded_mainloop_lock(loop);
+        if (stream_started_once && !stop_logged) {
+            stop_logged = true;
+            uint64_t played = query_played_frames_locked();
+            std::fprintf(stderr, "SDAUDIOTRACK=stopped|session=%d|reason=stop|written=%llu|played=%llu\n",
+                         session_id, static_cast<unsigned long long>(frames_written),
+                         static_cast<unsigned long long>(played));
+        }
         reset_head_on_start = true;
         if (mode == kModeStatic) static_cursor = 0;
         if (stream && pa_stream_get_state(stream) == PA_STREAM_READY) {
@@ -765,12 +789,18 @@ jint native_setup(JNIEnv *env, jobject thiz, jobject weak_this, jobject attribut
                   jintArray sample_rate_arr, jint channel_mask, jint channel_index_mask,
                   jint audio_format, jint buff_size_bytes, jint mode,
                   jintArray session_id_arr, jlong native_audio_track, jboolean offload) {
-    if (native_audio_track != 0 || offload == JNI_TRUE) return kBadValue;
+    if (native_audio_track != 0 || offload == JNI_TRUE) {
+        std::fprintf(stderr, "SDAUDIOTRACK=bad_value|reason=native_or_offload|offload=%d\n", offload == JNI_TRUE ? 1 : 0);
+        return kBadValue;
+    }
     if (!sample_rate_arr || !session_id_arr ||
         env->GetArrayLength(sample_rate_arr) < 1 || env->GetArrayLength(session_id_arr) < 1) {
         return kBadValue;
     }
-    if (mode != kModeStatic && mode != kModeStream) return kBadValue;
+    if (mode != kModeStatic && mode != kModeStream) {
+        std::fprintf(stderr, "SDAUDIOTRACK=bad_value|reason=mode|mode=%d\n", mode);
+        return kBadValue;
+    }
 
     pa_sample_format_t fmt = sample_format(audio_format);
     unsigned channels = channel_count_from_masks(channel_mask, channel_index_mask);
@@ -781,6 +811,8 @@ jint native_setup(JNIEnv *env, jobject thiz, jobject weak_this, jobject attribut
     if (rate <= 0) rate = 48000;
     if (fmt == PA_SAMPLE_INVALID || channels == 0 ||
         static_cast<uint32_t>(rate) > PA_RATE_MAX || buff_size_bytes <= 0) {
+        std::fprintf(stderr, "SDAUDIOTRACK=bad_value|reason=params|rate=%d|ch=%u|mask=0x%x|fmt=%d|bytes=%d\n",
+                     rate, channels, static_cast<unsigned>(channel_mask), audio_format, buff_size_bytes);
         return kBadValue;
     }
 
@@ -790,16 +822,18 @@ jint native_setup(JNIEnv *env, jobject thiz, jobject weak_this, jobject attribut
     if (buff_size_bytes < static_cast<jint>(fsize)) return kBadValue;
     jint aligned_bytes = buff_size_bytes - (buff_size_bytes % static_cast<jint>(fsize));
 
+    jint usage = 1;
     std::string role = kSailfishMediaRole;
     if (attributes && g_attr_usage_field) {
-        role = media_role_for_usage(env->GetIntField(attributes, g_attr_usage_field));
+        usage = env->GetIntField(attributes, g_attr_usage_field);
+        role = media_role_for_usage(usage);
     }
 
     if (session <= 0) {
         session = g_fallback_session_id.fetch_add(1, std::memory_order_relaxed);
     }
 
-    auto track = std::make_shared<Track>(spec, audio_format, mode, aligned_bytes, session, std::move(role));
+    auto track = std::make_shared<Track>(spec, audio_format, mode, aligned_bytes, session, usage, std::move(role));
     if (weak_this) {
         track->weak_this = env->NewGlobalRef(weak_this);
     }

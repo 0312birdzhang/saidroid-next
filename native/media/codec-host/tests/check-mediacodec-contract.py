@@ -124,14 +124,15 @@ int main() {
 
     bool got_fmt_change = false;
     bool got_frame = false;
+    int decoded_stride = 0, decoded_cf = 0;
     for (int iter = 0; iter < 20 && !(got_frame && eos_seen); ++iter) {
       SdCodecBufferInfo bi{};
       ssize_t out_idx = sd_AMediaCodec_dequeueOutputBuffer(codec, &bi, 250000);
       if (out_idx == -2) {
         got_fmt_change = true;
-        int stride = 0, cf = 0;
         sd_codec_session_output_format(static_cast<SdCodecSession *>(codec),
-                                       &decoded_w, &decoded_h, &stride, &cf, nullptr, nullptr);
+                                       &decoded_w, &decoded_h, &decoded_stride, &decoded_cf,
+                                       nullptr, nullptr);
       } else if (out_idx >= 0) {
         if (bi.flags & 4) {
           eos_seen = true;
@@ -148,11 +149,60 @@ int main() {
     assert(got_fmt_change);
     assert(got_frame);
     assert(decoded_w == 160 && decoded_h == 120);
+    assert(decoded_stride == 160 && decoded_cf == 21);
     assert(decoded_pts == 33333);
     assert(eos_seen);
     decoded_mime = try_mime;
     assert(sd_AMediaCodec_stop(codec) == 0);
     assert(sd_AMediaCodec_delete(codec) == 0);
+
+    // Surface-mode output format must keep luma stride (width, not width * 4),
+    // native YUV420SemiPlanar (21, not COLOR_FormatSurface 0x7F000789), and
+    // YUV420 logical BufferInfo.size (width * height * 3 / 2).
+    int dummy_win = 0;
+    void *sc = sd_AMediaCodec_createDecoderByType(try_mime);
+    assert(sc != nullptr);
+    assert(sd_AMediaCodec_configure(sc, fmt, &dummy_win, nullptr, 0) == 0);
+    int sc_w = 0, sc_h = 0, sc_stride = 0, sc_cf = 0;
+    sd_codec_session_output_format(static_cast<SdCodecSession *>(sc),
+                                   &sc_w, &sc_h, &sc_stride, &sc_cf, nullptr, nullptr);
+    assert(sc_cf == 21 && sc_stride == 160);
+    assert(sd_AMediaCodec_start(sc) == 0);
+    ssize_t sc_in = sd_AMediaCodec_dequeueInputBuffer(sc, 500000);
+    assert(sc_in >= 0);
+    size_t sc_cap = 0;
+    uint8_t *sc_ptr = sd_AMediaCodec_getInputBuffer(sc, static_cast<size_t>(sc_in), &sc_cap);
+    assert(sc_ptr != nullptr && sc_cap >= pkt.size());
+    memcpy(sc_ptr, pkt.data(), pkt.size());
+    assert(sd_AMediaCodec_queueInputBuffer(sc, static_cast<size_t>(sc_in), 0, pkt.size(), 33333, 0) == 0);
+    ssize_t sc_eos_in = sd_AMediaCodec_dequeueInputBuffer(sc, 500000);
+    assert(sc_eos_in >= 0);
+    assert(sd_AMediaCodec_queueInputBuffer(sc, static_cast<size_t>(sc_eos_in), 0, 0, 66666, 4) == 0);
+    bool sc_fmt = false, sc_frame = false, sc_eos = false;
+    for (int iter = 0; iter < 20 && !(sc_frame && sc_eos); ++iter) {
+      SdCodecBufferInfo bi{};
+      ssize_t out_idx = sd_AMediaCodec_dequeueOutputBuffer(sc, &bi, 250000);
+      if (out_idx == -2) {
+        sc_fmt = true;
+        sd_codec_session_output_format(static_cast<SdCodecSession *>(sc),
+                                       &sc_w, &sc_h, &sc_stride, &sc_cf, nullptr, nullptr);
+      } else if (out_idx >= 0) {
+        if (bi.flags & 4) {
+          sc_eos = true;
+        } else if (bi.size > 0) {
+          assert(bi.size == 160 * 120 * 3 / 2);
+          size_t out_cap = 99;
+          assert(sd_AMediaCodec_getOutputBuffer(sc, static_cast<size_t>(out_idx), &out_cap) == nullptr);
+          assert(out_cap == 0);
+          sc_frame = true;
+        }
+        assert(sd_AMediaCodec_releaseOutputBuffer(sc, static_cast<size_t>(out_idx), false) == 0);
+      }
+    }
+    assert(sc_fmt && sc_frame && sc_eos);
+    assert(sc_w == 160 && sc_h == 120 && sc_stride == 160 && sc_cf == 21);
+    assert(sd_AMediaCodec_stop(sc) == 0);
+    assert(sd_AMediaCodec_delete(sc) == 0);
     sd_AMediaFormat_delete(fmt);
   }
 

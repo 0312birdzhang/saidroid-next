@@ -45,6 +45,24 @@ public final class SdAppPermissions {
     private static volatile Map<String, Integer> cachedFrameworkDeclarations;
     private static volatile int cachedLocationAvail = -1;
     private static volatile long cachedLocationAvailAtNs = 0L;
+    private static volatile java.lang.reflect.Method cachedLocationMethod;
+    private static volatile boolean cachedLocationMethodResolved;
+
+    private static final class CachedManifest {
+        final Map<String, Integer> declarations;
+        final Map<String, Integer> platformDeclarations;
+        final Set<String> requested;
+
+        CachedManifest(Map<String, Integer> declarations, Map<String, Integer> platformDeclarations,
+                       Set<String> requested) {
+            this.declarations = Collections.unmodifiableMap(new HashMap<String, Integer>(declarations));
+            this.platformDeclarations = Collections.unmodifiableMap(new HashMap<String, Integer>(platformDeclarations));
+            this.requested = Collections.unmodifiableSet(new HashSet<String>(requested));
+        }
+    }
+
+    private static final Map<String, CachedManifest> MANIFEST_CACHE =
+            new HashMap<String, CachedManifest>();
 
     private static final class FileStamp {
         final boolean exists;
@@ -106,6 +124,24 @@ public final class SdAppPermissions {
         if (apk == null) throw new IllegalArgumentException("APK path is required");
         owner = expectedPackage;
         String fwApk = System.getenv("ANDROID_ROOT") + "/framework/framework-res.apk";
+        File apkFile = new File(apk);
+        File fwFile = new File(fwApk);
+        String memKey = apkFile.isFile() && fwFile.isFile()
+                ? (apk + "|" + expectedPackage + "|" + apkFile.length() + "|" + apkFile.lastModified()
+                + "|" + fwFile.length() + "|" + fwFile.lastModified())
+                : null;
+        if (memKey != null) {
+            CachedManifest hit;
+            synchronized (MANIFEST_CACHE) {
+                hit = MANIFEST_CACHE.get(memKey);
+            }
+            if (hit != null) {
+                declarations.putAll(hit.declarations);
+                platformDeclarations.putAll(hit.platformDeclarations);
+                requested.addAll(hit.requested);
+                return;
+            }
+        }
         if (!tryLoadCompiledCache(apk, expectedPackage, fwApk)) {
             readManifest(apk, expectedPackage, declarations, true);
             // API28 PackageParser splits WRITE into READ for every supported target.
@@ -114,6 +150,12 @@ public final class SdAppPermissions {
             }
             platformDeclarations.putAll(loadPlatformDeclarations(fwApk));
             trySaveCompiledCache(apk, expectedPackage, fwApk);
+        }
+        if (memKey != null) {
+            synchronized (MANIFEST_CACHE) {
+                if (MANIFEST_CACHE.size() >= 16) MANIFEST_CACHE.clear();
+                MANIFEST_CACHE.put(memKey, new CachedManifest(declarations, platformDeclarations, requested));
+            }
         }
     }
 
@@ -504,19 +546,36 @@ public final class SdAppPermissions {
         }
     }
 
+    public void onBrokerDecisionSaved(java.util.Collection<String> names) {
+        if (names != null) {
+            for (String name : names) {
+                if (name != null) SESSION_GRANTS.remove(owner + "|" + name);
+            }
+        }
+        invalidateDecisionsCache();
+    }
+
     private static boolean locationBackendAvailable() {
         String testProp = System.getProperty("test.location");
         if (testProp != null) return Boolean.parseBoolean(testProp);
         long now = System.nanoTime();
         int cached = cachedLocationAvail;
-        if (cached >= 0 && (now - cachedLocationAvailAtNs) < 5_000_000_000L) {
+        if (cached >= 0 && (now - cachedLocationAvailAtNs) < 60_000_000_000L) {
             return cached == 1;
         }
         boolean ok = false;
         try {
-            Class<?> hostApi = Class.forName("org.saildroid.host.HostApi");
-            Object res = hostApi.getMethod("locationAvailable").invoke(null);
-            ok = Boolean.TRUE.equals(res);
+            java.lang.reflect.Method m = cachedLocationMethod;
+            if (!cachedLocationMethodResolved) {
+                cachedLocationMethodResolved = true;
+                Class<?> hostApi = Class.forName("org.saildroid.host.HostApi");
+                m = hostApi.getMethod("locationAvailable");
+                cachedLocationMethod = m;
+            }
+            if (m != null) {
+                Object res = m.invoke(null);
+                ok = Boolean.TRUE.equals(res);
+            }
         } catch (Throwable ignored) {
             ok = false;
         }

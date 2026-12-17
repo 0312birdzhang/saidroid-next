@@ -62,6 +62,7 @@ static int (*allocate_buffer)(int,int,int,int,Handle*,unsigned*);
 static int (*release_buffer)(Handle,int);
 static int (*import_buffer)(Handle,Handle*);
 static int (*lock_buffer)(Handle,int,int,int,int,int,void**);
+static int (*lock_ycbcr_buffer)(Handle,int,int,int,int,int,SdAndroidYCbCr*);
 static int (*unlock_buffer)(Handle);
 
 /* Mesa GBM DMA-BUF fallback (active only when libgralloc.so.1 is absent). */
@@ -111,6 +112,7 @@ static void initialize(void) {
         release_buffer=dlsym(library,"hybris_gralloc_release");
         import_buffer=dlsym(library,"hybris_gralloc_import_buffer");
         lock_buffer=dlsym(library,"hybris_gralloc_lock");
+        lock_ycbcr_buffer=dlsym(library,"hybris_gralloc_lock_ycbcr");
         unlock_buffer=dlsym(library,"hybris_gralloc_unlock");
         initialize_gralloc(0);
         return;
@@ -332,9 +334,9 @@ static void destroy_buffer_resources(Buffer *entry) {
     free(entry);
 }
 
-static int remember(Handle handle,unsigned stride,int format,int allocated) {
+static int remember(Handle handle,unsigned width,unsigned height,unsigned stride,int format,int allocated) {
     Buffer *entry=calloc(1,sizeof(*entry));if(!entry)return -ENOMEM;
-    entry->handle=handle;entry->stride=stride;entry->format=format;entry->allocated=allocated;
+    entry->handle=handle;entry->width=width;entry->height=height;entry->stride=stride;entry->format=format;entry->allocated=allocated;
     entry->dmabuf_fd=-1;entry->shadow_fd=-1;entry->refs=1;
     pthread_mutex_lock(&mutex);entry->next=buffers;buffers=entry;live_buffers++;pthread_mutex_unlock(&mutex);return 0;
 }
@@ -581,10 +583,22 @@ int sd_texture_allocate(unsigned w,unsigned h,int format,unsigned layers,uint64_
         return mesa_allocate(w,h,format,handle,stride);
     }
     if(!allocate_buffer)return -ENODEV;
-    if(layers!=1||!w||!h||w>16384||h>16384||(usage>>32))return -EINVAL;
+    if(layers!=1||!w||!h||w>16384||h>16384||(usage>>32)) {
+        static _Atomic int logged_reject;
+        if(__atomic_fetch_add(&logged_reject,1,__ATOMIC_RELAXED)<16) {
+            fprintf(stderr,"SDTEXTURE=gralloc_allocate_rejected|size=%ux%u|format=%d|usage=0x%llx|layers=%u\n",
+                    w,h,format,(unsigned long long)usage,layers);
+        }
+        return -EINVAL;
+    }
     int result=allocate_buffer(w,h,format,(int)usage,handle,stride);
-    if(!result){result=remember(*handle,*stride,format,1);if(result)release_buffer(*handle,1);}
-    fprintf(stderr,"SDTEXTURE=gralloc_allocate|size=%ux%u|format=%d|status=%d\n",w,h,format,result);
+    if(!result){result=remember(*handle,w,h,*stride,format,1);if(result)release_buffer(*handle,1);}
+    if(result) {
+        fprintf(stderr,"SDTEXTURE=gralloc_allocate|size=%ux%u|format=%d|status=%d|usage=0x%llx\n",
+                w,h,format,result,(unsigned long long)usage);
+    } else {
+        fprintf(stderr,"SDTEXTURE=gralloc_allocate|size=%ux%u|format=%d|status=%d\n",w,h,format,result);
+    }
     return result;
 }
 int sd_texture_free(Handle handle){return release(handle);}
@@ -619,9 +633,8 @@ int sd_texture_import(Handle raw,unsigned w,unsigned h,unsigned layers,int forma
     (void)usage;pthread_once(&once,initialize);
     if(!raw||!out||layers!=1)return -EINVAL;
     if(mesa_gbm_mode) return mesa_import(raw,w,h,format,stride,out);
-    (void)w;(void)h;
     if(!import_buffer)return -EINVAL;
-    int result=import_buffer(raw,out);if(!result){result=remember(*out,stride,format,0);if(result)release_buffer(*out,0);}return result;
+    int result=import_buffer(raw,out);if(!result){result=remember(*out,w,h,stride,format,0);if(result)release_buffer(*out,0);}return result;
 }
 static int wait_fence(int fd){if(fd<0)return 0;struct pollfd p={.fd=fd,.events=POLLIN};int result;do{result=poll(&p,1,3000);}while(result<0&&errno==EINTR);close(fd);return result>0?0:result==0?-ETIMEDOUT:-errno;}
 int sd_texture_lock(Handle handle,uint64_t usage,const Rect *rect,void **out,int fence,int *pixel,int *stride) {
@@ -661,9 +674,20 @@ int sd_texture_lock(Handle handle,uint64_t usage,const Rect *rect,void **out,int
         return 0;
     }
     int format=entry->format;unsigned row=entry->stride;pthread_mutex_unlock(&mutex);
-    if(usage>>32)return -EINVAL;
-    result=lock_buffer(handle,(int)usage,rect->left,rect->top,rect->right-rect->left,rect->bottom-rect->top,out);
-    if(!result){int bpp=(format==1||format==2||format==5)?4:format==4?2:0;if(pixel)*pixel=bpp?bpp:-1;if(stride)*stride=bpp?(int)row*bpp:-1;}return result;
+    if((usage>>32)||!lock_buffer) {
+        result=!lock_buffer?-ENODEV:-EINVAL;
+    } else {
+        result=lock_buffer(handle,(int)usage,rect->left,rect->top,rect->right-rect->left,rect->bottom-rect->top,out);
+    }
+    if(result) {
+        static _Atomic int logged_lock_fail;
+        if(__atomic_fetch_add(&logged_lock_fail,1,__ATOMIC_RELAXED)<16) {
+            fprintf(stderr,"SDTEXTURE=gralloc_lock_failed|format=%d|usage=0x%llx|status=%d\n",
+                    format,(unsigned long long)usage,result);
+        }
+        return result;
+    }
+    int bpp=(format==1||format==2||format==5)?4:format==4?2:0;if(pixel)*pixel=bpp?bpp:-1;if(stride)*stride=bpp?(int)row*bpp:-1;return 0;
 }
 int sd_texture_unlock(Handle handle,int *fence){
     pthread_once(&once,initialize);
@@ -742,8 +766,72 @@ static int sd_texture_lock_ycbcr_impl(Handle handle, unsigned usage, const Rect 
     int result = wait_fence(fence);
     if (result) return result;
     pthread_once(&once, initialize);
-    if (!mesa_gbm_mode) return -ENOTSUP;
-    if (!handle || !rect || !out_raw) return -EINVAL;
+    if (!handle || !rect || !out_raw || rect->right < rect->left || rect->bottom < rect->top) {
+        return -EINVAL;
+    }
+    if (!mesa_gbm_mode) {
+        int fmt = 0;
+        unsigned w = 0, h = 0, st = 0;
+        pthread_mutex_lock(&mutex);
+        Buffer *entry = buffers;
+        while (entry && entry->handle != handle) entry = entry->next;
+        if (!entry || entry->is_mesa) {
+            pthread_mutex_unlock(&mutex);
+            return -EINVAL;
+        }
+        fmt = entry->format;
+        w = entry->width;
+        h = entry->height;
+        st = entry->stride;
+        pthread_mutex_unlock(&mutex);
+        SdAndroidYCbCr *ycbcr = (SdAndroidYCbCr *)out_raw;
+        memset(ycbcr, 0, sizeof(*ycbcr));
+        if (lock_ycbcr_buffer) {
+            result = lock_ycbcr_buffer(handle, (int)usage, rect->left, rect->top,
+                                       rect->right - rect->left, rect->bottom - rect->top, ycbcr);
+            if (result) {
+                static _Atomic int logged_ycbcr_fail;
+                if (__atomic_fetch_add(&logged_ycbcr_fail, 1, __ATOMIC_RELAXED) < 16) {
+                    fprintf(stderr, "SDTEXTURE=lock_ycbcr_failed|format=%d|usage=0x%x|status=%d\n",
+                            fmt, usage, result);
+                }
+            }
+            return result;
+        }
+        /* libgralloc.so.1 builds without hybris_gralloc_lock_ycbcr can still
+         * lock HAL_PIXEL_FORMAT_YV12 whose planar 16-byte-aligned layout is
+         * mandated by the Android gralloc contract (Y, then V, then U). */
+        if (fmt == 0x32315659 && lock_buffer && w > 0 && h > 0 && st >= w && (st & 15u) == 0) {
+            void *base_raw = NULL;
+            result = lock_buffer(handle, (int)usage, rect->left, rect->top,
+                                 rect->right - rect->left, rect->bottom - rect->top, &base_raw);
+            if (result || !base_raw) {
+                static _Atomic int logged_yv12_fail;
+                if (__atomic_fetch_add(&logged_yv12_fail, 1, __ATOMIC_RELAXED) < 16) {
+                    fprintf(stderr, "SDTEXTURE=lock_ycbcr_failed|format=%d|usage=0x%x|status=%d\n",
+                            fmt, usage, result ? result : -EIO);
+                }
+                return result ? result : -EIO;
+            }
+            uint8_t *base = (uint8_t *)base_raw;
+            unsigned c_stride = ((st / 2u) + 15u) & ~15u;
+            size_t y_size = (size_t)st * (size_t)h;
+            size_t c_size = (size_t)c_stride * (size_t)((h + 1u) / 2u);
+            ycbcr->y = base;
+            ycbcr->cr = base + y_size;
+            ycbcr->cb = base + y_size + c_size;
+            ycbcr->ystride = st;
+            ycbcr->cstride = c_stride;
+            ycbcr->chroma_step = 1;
+            return 0;
+        }
+        static _Atomic int logged_ycbcr_unsup;
+        if (__atomic_fetch_add(&logged_ycbcr_unsup, 1, __ATOMIC_RELAXED) < 16) {
+            fprintf(stderr, "SDTEXTURE=lock_ycbcr_unsupported|format=%d|size=%ux%u|stride=%u\n",
+                    fmt, w, h, st);
+        }
+        return -ENOTSUP;
+    }
     pthread_mutex_lock(&mutex);
     Buffer *entry = buffers;
     while (entry && entry->handle != handle) entry = entry->next;

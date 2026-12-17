@@ -28,18 +28,34 @@ public class SdPermissionController {
 import android.content.Intent;
 import android.os.IBinder;
 public class SdActivityHost {
+    public static String lastToken;
+    public static String lastCaller;
+    public static Intent lastIntent;
+    public static int immediateCalls;
     public static void deliverExternalResult(IBinder t, String w, int r, int c, Intent d) {}
-    public static void launchCrossAppIntent(Intent i, String caller, String tok) {}
+    public static void launchCrossAppIntent(Intent i, String caller, String tok) {
+        lastIntent = i; lastCaller = caller; lastToken = tok;
+    }
+    public static boolean launchCrossAppIntentNow(Intent i, String caller, String tok) {
+        immediateCalls++; lastIntent = i; lastCaller = caller; lastToken = tok;
+        return true;
+    }
+}
+''',
+    'SdRuntimeDiagnostics.java': '''
+public class SdRuntimeDiagnostics {
+    public static void write(String msg) {}
 }
 ''',
     'org/saildroid/host/HostApi.java': '''
 package org.saildroid.host;
 public class HostApi {
+    public static String mockPayload = "";
     public static void openExternalUrl(String u) {}
     public static void openHostSettings(String p) {}
     public static boolean openInstaller(String p) { return true; }
     public static String startCrossAppIntent(String c, String t, String cls, String j, String tok) { return tok; }
-    public static String fetchCrossAppPayload(String tok) { return ""; }
+    public static String fetchCrossAppPayload(String tok) { return mockPayload; }
     public static boolean deliverCrossAppResult(String tok, int code, String j) { return true; }
     public static boolean shareToHost(String title, String mime, String text, String files) { return true; }
 }
@@ -141,6 +157,55 @@ public class CrossAppIntentProbe {
         require(round.getBooleanExtra("flag", false), "Bool extra failed");
         String[] tags = round.getStringArrayExtra("tags");
         require(tags != null && tags.length == 2 && "b".equals(tags[1]), "String[] extra failed");
+
+        // 5b. Binary/primitive-array/nested-Bundle extras (e.g. OAuth checksums) and expectResult flag.
+        byte[] checksum = new byte[]{0x01, (byte) 0xab, 0x00, (byte) 0xff, 0x42};
+        rich.putExtra("checksum", checksum);
+        rich.putExtra("empty_bytes", new byte[0]);
+        rich.putExtra("b_val", (byte) -7);
+        rich.putExtra("s_val", (short) 32000);
+        rich.putExtra("c_val", 'Z');
+        rich.putExtra("nums", new int[]{3, 1, 4});
+        rich.putExtra("longs", new long[]{10000000000L, -2L});
+        android.os.Bundle nested = new android.os.Bundle();
+        nested.putString("k", "v");
+        nested.putByteArray("nb", new byte[]{9, 8});
+        rich.putExtra("nested", nested);
+        java.util.ArrayList<String> sl = new java.util.ArrayList<String>();
+        sl.add("x"); sl.add("y");
+        rich.putStringArrayListExtra("sl", sl);
+        String jsonRes = SdExternalIntents.serializeIntent(rich, null, true);
+        require(jsonRes.contains("\"expectResult\":true"), "expectResult missing");
+        Intent round2 = SdExternalIntents.deserializeIntent(jsonRes);
+        require(java.util.Arrays.equals(checksum, round2.getByteArrayExtra("checksum")), "byte[] extra failed");
+        require(java.util.Arrays.equals(new byte[0], round2.getByteArrayExtra("empty_bytes")), "empty byte[] failed");
+        require(round2.getByteExtra("b_val", (byte) 0) == (byte) -7, "byte extra failed");
+        require(round2.getShortExtra("s_val", (short) 0) == (short) 32000, "short extra failed");
+        require(round2.getCharExtra("c_val", 'A') == 'Z', "char extra failed");
+        require(java.util.Arrays.equals(new int[]{3, 1, 4}, round2.getIntArrayExtra("nums")), "int[] extra failed");
+        require(java.util.Arrays.equals(new long[]{10000000000L, -2L}, round2.getLongArrayExtra("longs")), "long[] extra failed");
+        android.os.Bundle rn = round2.getBundleExtra("nested");
+        require(rn != null && "v".equals(rn.getString("k")) && java.util.Arrays.equals(new byte[]{9, 8}, rn.getByteArray("nb")), "nested Bundle failed");
+        java.util.ArrayList<String> rsl = round2.getStringArrayListExtra("sl");
+        require(rsl != null && rsl.size() == 2 && "y".equals(rsl.get(1)), "ArrayList<String> failed");
+
+        // 5c. Cold-start buffering suppresses concurrent main launch and honors expectResult=false.
+        Intent oauth = new Intent().setComponent(new ComponentName("com.example.caller", "com.example.caller.Auth"));
+        oauth.putExtra("checksum", checksum);
+        org.json.JSONObject wrapNoRes = new org.json.JSONObject();
+        wrapNoRes.put("token", "tok-nores");
+        wrapNoRes.put("callerPackage", "com.example.peer");
+        wrapNoRes.put("targetPackage", "com.example.caller");
+        wrapNoRes.put("targetClass", "com.example.caller.Auth");
+        wrapNoRes.put("intent", SdExternalIntents.serializeIntent(oauth, null, false));
+        org.saildroid.host.HostApi.mockPayload = wrapNoRes.toString();
+        require(SdExternalIntents.tryBufferEarlyCrossAppIntent("tok-nores"), "Expected early buffer before initial launch");
+        require(SdExternalIntents.consumeEarlyCrossAppIntents(), "Expected early consume to report launched");
+        require(SdActivityHost.immediateCalls == 1, "Expected 1 immediate launch");
+        require("com.example.peer".equals(SdActivityHost.lastCaller), "Caller mismatch");
+        require(SdActivityHost.lastToken == null, "Fire-and-forget intent must not pass result token");
+        require(java.util.Arrays.equals(checksum, SdActivityHost.lastIntent.getByteArrayExtra("checksum")), "Early intent lost byte[]");
+        require(!SdExternalIntents.tryBufferEarlyCrossAppIntent("tok-after"), "Must not buffer after initial launch");
 
         // 6. Sailfish native share resolution for ACTION_SEND / ACTION_CHOOSER.
         Intent share = new Intent(Intent.ACTION_SEND);

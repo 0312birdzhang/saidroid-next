@@ -288,7 +288,6 @@ final class InstallAot {
                     "arm64 · " + filter + " · 已耗时 " + SdAppRegistry.formatElapsed(pubElapsedMs),
                     96, false, pubElapsedMs);
             publishCacheAtomically(version, cache);
-            syncOptionalPrefetchMarker(pkg.packageName, record, vdexSha);
 
             long elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
             long totalDoneMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - buildStartNs);
@@ -386,19 +385,6 @@ final class InstallAot {
         return null;
     }
 
-    private static void syncOptionalPrefetchMarker(String pkg, JSONObject record, String vdexSha) {
-        if (!"com.tencent.mobileqq".equals(pkg) || vdexSha == null) return;
-        try {
-            String dataPath = record.optString("data", "");
-            if (dataPath.isEmpty()) return;
-            File marker = new File(dataPath, "files/saildroid-qq-list-prefetch.enabled");
-            if (marker.isFile() && !Files.isSymbolicLink(marker.toPath())) {
-                Files.write(marker.toPath(), (vdexSha + "\n").getBytes(StandardCharsets.US_ASCII));
-            }
-        } catch (Throwable ignored) {
-        }
-    }
-
     private static JSONObject outcome(String pkg, String status, String reason) throws Exception {
         System.err.println("INSTALLER_AOT=" + status + "|package=" + pkg + "|reason=" + reason);
         return new JSONObject().put("status", status).put("reason", reason);
@@ -492,10 +478,14 @@ final class InstallAot {
     }
 
     private static String inputHash(JSONObject inputs, File root, String file) throws Exception {
+        File live = runtimeFile(root, file);
+        if (live.isFile()) {
+            return SdAppRegistry.sha(live);
+        }
         if (inputs != null && inputs.has(file)) {
             return inputs.getJSONObject(file).getString("sha256");
         }
-        return SdAppRegistry.sha(runtimeFile(root, file));
+        return SdAppRegistry.sha(live);
     }
 
     private static String writeManifest(

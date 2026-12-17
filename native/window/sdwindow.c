@@ -3,9 +3,11 @@
 #include <dlfcn.h>
 #include <wayland-client.h>
 #include "xdg-shell-client-protocol.h"
+#include "viewporter-client-protocol.h"
 #include "surface-extension-client-protocol.h"
 #include <pthread.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/eventfd.h>
 #include <poll.h>
 #include <fcntl.h>
@@ -24,6 +26,8 @@
 #include "native-display-events.h"
 #include "sdclipboard.h"
 #include "sdgpu-graveyard.h"
+#include "sdwlproxy.h"
+#include "../saidroid-host-stack.h"
 void sd_control_install(JNIEnv *env);
 int sd_activation_start(const char *path,int (*request)(void),int (*close_request)(void),int (*open_request)(const char *),int (*dump_request)(void));
 void sd_activation_set_trim(int (*trim_request)(int));
@@ -33,6 +37,10 @@ void sd_activation_stop(void);
 static JavaVM *vm;
 static _Atomic int callbacks_ready;
 static _Atomic int early_window;
+enum { SD_VIS_HIDDEN = 0, SD_VIS_MINIMIZED = 3 };
+static inline int is_visibility_background(int vis) {
+    return vis == SD_VIS_HIDDEN || vis == SD_VIS_MINIMIZED;
+}
 static int early_gpu,cached_focus=-1,cached_visibility=-1;
 static int callbacks_available(void);
 static void emit_focus(int value);
@@ -40,17 +48,56 @@ static void wake_host(void);
 static void (*native_host_event)(const char*,int);
 static void (*native_host_ready)(void);
 void sd_window_bind_host_hooks(void (*event)(const char*,int),void (*ready_hook)(void)){native_host_event=event;native_host_ready=ready_hook;}
-static void host_window_event(const char *event,int value){if(native_host_event)native_host_event(event,value);}
+static struct sd_wl_proxy *wl_proxy;
+static int wl_proxy_upstream_fd=-1;
+static _Atomic int embedded_mode;
+static _Atomic int embedded_child_active;
+static int embedded_above_flag = 1;
+static _Atomic int host_needs_child_frame_wake;
+static char embed_socket_path[108];
+static void host_window_event(const char *event,int value){
+    if(!native_host_event)return;
+    if(atomic_load_explicit(&embedded_mode,memory_order_acquire)&&
+       strcmp(event,"embedded")!=0&&strcmp(event,"unmapped")!=0&&strcmp(event,"gpu-busy")!=0){
+        return;
+    }
+    native_host_event(event,value);
+}
 static jclass host_class,frame_class,surface_class,diagnostics_class;
 static jmethodID dump_method,trim_method,host_event_method;
-static jmethodID frame_done,input_event,focus_event,visibility_event,closed_event,open_event;
+static jmethodID frame_done,input_event,focus_event,visibility_event,closed_event,open_event,activated_event;
 static jmethodID display_init_method,display_dispose_method,display_schedule_method;
 static jmethodID surface_lock_method,surface_unlock_method,surface_release_method;
 static jmethodID surface_valid_method,surface_behind_method,surface_width_method,surface_height_method,surface_allocate_method;
 static pthread_t thread;
 static pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t proxy_lock=PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t ready_condition=PTHREAD_COND_INITIALIZER;
+static pthread_once_t ready_cond_once=PTHREAD_ONCE_INIT;
+static const char *start_phase="idle";
+static void init_ready_condition(void){
+    pthread_condattr_t attr;
+    if(pthread_condattr_init(&attr)==0){
+        pthread_condattr_setclock(&attr,CLOCK_MONOTONIC);
+        pthread_cond_init(&ready_condition,&attr);
+        pthread_condattr_destroy(&attr);
+    }else{
+        pthread_cond_init(&ready_condition,NULL);
+    }
+}
+static void set_mono_deadline(struct timespec *dl,long add_ms){
+    clock_gettime(CLOCK_MONOTONIC,dl);
+    dl->tv_nsec+=(add_ms%1000L)*1000000L;
+    dl->tv_sec+=(add_ms/1000L)+dl->tv_nsec/1000000000L;
+    dl->tv_nsec%=1000000000L;
+}
+static void set_start_phase(const char *phase){
+    pthread_mutex_lock(&lock);
+    start_phase=phase;
+    pthread_mutex_unlock(&lock);
+}
 static int wake_fd=-1,ready,want_frame,dirty,want_raise,want_lower;
+static pthread_mutex_t wake_lock=PTHREAD_MUTEX_INITIALIZER;
 static _Atomic int running;
 static int source_w,source_h,width,height,configured;
 static _Atomic int display_rotation; /* 0=portrait, 1=ROTATION_90 (landscape), 3=ROTATION_270 (reverse landscape) */
@@ -59,6 +106,11 @@ static int orientation_dirty;
 static int latest_w,latest_h;
 static uint32_t *latest;
 static char title[256],app_id[256],failure[256];
+static void set_failure_if_empty(const char *msg){
+    pthread_mutex_lock(&lock);
+    if(failure[0]=='\0'&&msg)snprintf(failure,sizeof(failure),"%s",msg);
+    pthread_mutex_unlock(&lock);
+}
 static struct wl_display *display;
 static struct wl_compositor *compositor;
 static struct wl_shm *shm;
@@ -76,6 +128,8 @@ void sd_hwui_background_take_surface(void **out_display,void **out_surface,unsig
 int sd_hwui_background_present(void);
 int sd_hwui_background_startup(const char*,int,int);
 static int gpu_first_frame_pending,gpu_parent_mapped,gpu_startup_mapped;
+static int defer_startup_backdrop,want_unmap_idle,want_restore_embed_layers;
+enum { SD_DIM_LAYER_ID = -77 };
 static _Atomic int gpu_steady_fastpath;
 static int ensure_parent_backdrop_locked(void);
 static void commit_parent_backdrop_locked(void);
@@ -164,6 +218,17 @@ static void egl_cover_cancel(uint64_t new_gen) {
     }
     if(fn) fn(new_gen);
 }
+static void egl_cover_purge(uint64_t new_gen) {
+    typedef void (*fn_t)(uint64_t);
+    static fn_t cached;
+    fn_t fn=__atomic_load_n(&cached,__ATOMIC_ACQUIRE);
+    if(__builtin_expect(!fn,0)){
+        fn=(fn_t)dlsym(RTLD_DEFAULT,"sd_egl_purge_cover_cache");
+        if(fn)__atomic_store_n(&cached,fn,__ATOMIC_RELEASE);
+    }
+    if(fn) fn(new_gen);
+    else egl_cover_cancel(new_gen);
+}
 static void egl_cover_finish(uint64_t gen) {
     typedef void (*fn_t)(uint64_t);
     static fn_t cached;
@@ -193,20 +258,40 @@ static int create_gpu_background(void) {
 static _Atomic int selected_hardware=-1;
 static _Atomic int headless_had_hwui=0;
 static int hardware_mode(void){int value=atomic_load(&selected_hardware);if(value>=0)return value;const char *mode=getenv("SAILDROID_HWUI");return mode&&!strcmp(mode,"1");}
+enum { SD_CPU_DMB_SLOTS = 3 };
+struct sd_cpu_dmb_slot {
+    void *buf;
+    void *img;
+    unsigned tex;
+    void *sync;
+    int w,h,fmt,stride,c_stride;
+    int valid,stale;
+};
 struct gpu_layer {
-    int id,x,y,width,height,visible,pending,z,retired,opaque,is_app_window;
+    int id,x,y,width,height,disp_w,disp_h,visible,pending,z,retired,opaque,is_app_window;
     int phys_x,phys_y,phys_w,phys_h;
+    int vp_w,vp_h;
     int color_layer,color_pending;uint32_t color;unsigned color_frames;struct color_buffer *color_buffer;
     int cpu_layer,cpu_geom_w,cpu_geom_h,cpu_format,cpu_locked;
     int cpu_locked_w,cpu_locked_h,cpu_locked_fmt;
-    uint8_t *cpu_staging,*cpu_ready;
-    size_t cpu_staging_cap,cpu_ready_cap;
-    int cpu_ready_w,cpu_ready_h,cpu_ready_fmt,cpu_frame_pending;
+    uint8_t *cpu_staging,*cpu_ready,*cpu_present_buf;
+    size_t cpu_staging_cap,cpu_ready_cap,cpu_present_cap;
+    int cpu_ready_w,cpu_ready_h,cpu_ready_fmt,cpu_frame_pending,cpu_ready_is_dmb;
+    int cpu_present_w,cpu_present_h,cpu_present_fmt,cpu_presenting,cpu_present_is_dmb;
+    int cpu_buf_w,cpu_buf_h;
     unsigned cpu_frames;
     struct color_buffer *cpu_shm[2];
+    struct sd_cpu_dmb_slot cpu_dmb[SD_CPU_DMB_SLOTS];
+    int cpu_dmb_locked_slot,cpu_dmb_ready_slot,cpu_dmb_present_slot;
+    int cpu_dmb_fail_w,cpu_dmb_fail_h,cpu_dmb_fail_fmt;
+    void *cpu_egl_win,*cpu_egl_surf;
+    unsigned cpu_egl_tex[3];
+    int cpu_egl_tex_w[3],cpu_egl_tex_h[3],cpu_egl_tex_fmt[3];
+    int cpu_egl_active,cpu_egl_failed,cpu_egl_logged_mode;
     unsigned stack_order,retire_epoch;int retire_stage;
     struct wl_surface *surface;
     struct wl_subsurface *subsurface;
+    struct wp_viewport *viewport;
     struct sd_gpu_gen *current;
     struct sd_gpu_gen *gens;
     struct gpu_layer *next;
@@ -216,6 +301,7 @@ static unsigned gpu_stack_order;
 static uint64_t gpu_next_gen;
 static int legacy_subsurface_stack;
 static struct wl_subcompositor *subcompositor;
+static struct wp_viewporter *viewporter;
 static struct sd_gpu_graveyard gpu_graveyard;
 static int gpu_graveyard_ready;
 static int gpu_busy_reported;
@@ -237,7 +323,7 @@ static int sync_gpu_busy_locked(int *out_val){
 
 int sd_window_display_fd(void){
     pthread_mutex_lock(&lock);
-    int fd=display?wl_display_get_fd(display):-1;
+    int fd=(wl_proxy&&wl_proxy_upstream_fd>=0)?wl_proxy_upstream_fd:(display?wl_display_get_fd(display):-1);
     pthread_mutex_unlock(&lock);
     return fd;
 }
@@ -301,6 +387,9 @@ static struct gpu_layer *gpu_layer(int id) {
     p->id=id;
     p->width=land?source_h:source_w;
     p->height=land?source_w:source_h;
+    p->cpu_dmb_locked_slot=-1;
+    p->cpu_dmb_ready_slot=-1;
+    p->cpu_dmb_present_slot=-1;
     p->visible=1;p->next=gpu_layers;gpu_layers=p;return p;
 }
 static void graveyard_frame_done(void *data,struct wl_callback *cb,uint32_t time) {
@@ -337,7 +426,7 @@ static int gy_is_layer_retired(void *ctx,struct sd_gpu_gen *g){
 }
 static int gy_is_window_invisible(void *ctx){
     (void)ctx;
-    return (cached_visibility==0||cached_visibility==3)&&cached_focus!=1;
+    return is_visibility_background(cached_visibility)&&cached_focus!=1;
 }
 static void gy_detach_surface(void *ctx,struct sd_gpu_gen *g){
     (void)ctx;
@@ -387,6 +476,7 @@ static void gy_destroy_subsurface(void *ctx,struct sd_gpu_gen *g){
 }
 static void gy_destroy_surface(void *ctx,struct sd_gpu_gen *g){
     (void)ctx;
+    if(g->viewport){wp_viewport_destroy((struct wp_viewport*)g->viewport);g->viewport=NULL;g->vp_w=0;g->vp_h=0;}
     if(g->surface&&!g->is_parent)wl_surface_destroy((struct wl_surface*)g->surface);
 }
 static void gy_on_reaped(void *ctx,struct sd_gpu_gen *g,int fence_frames,int64_t wait_ms,const char *reason){
@@ -485,13 +575,106 @@ void sd_window_gpu_release_parent(void *egl_display,void *egl_surface,sd_egl_des
     wake_host();
 }
 
-/* A service can initialize EGL before it receives its first Activity. Reserve
- * one process-owned Wayland connection at that point, without creating or
- * mapping a toplevel, and reuse it when the first window is started. */
+/* A service can initialize EGL before it receives its first Activity (and while
+ * installHeadless() still has hardware_mode() == 0). Reserve one process-owned
+ * Wayland connection unconditionally so libhybris/Mesa EGL and run_window()
+ * always share the exact same wl_display pointer. */
+static int compute_embed_socket_path(char *out,size_t cap){
+    const char *override=getenv("SAILDROID_EMBED_PROXY_SOCKET");
+    if(override&&override[0]){
+        int n=snprintf(out,cap,"%s",override);
+        return n>0&&(size_t)n<cap;
+    }
+    const char *ctrl=getenv("SAILDROID_CONTROL_SOCKET");
+    const char *launch=getenv("SAILDROID_APP_LAUNCH_ID");
+    if(!ctrl||!ctrl[0]||!launch||!launch[0])return 0;
+    const char *slash=strrchr(ctrl,'/');
+    if(!slash||slash==ctrl)return 0;
+    size_t dir_len=(size_t)(slash-ctrl);
+    size_t l_len=strlen(launch);
+    if(l_len>20)l_len=20;
+    int n=snprintf(out,cap,"%.*s/wl-%.*s.sock",(int)dir_len,ctrl,(int)l_len,launch);
+    return n>0&&(size_t)n<cap;
+}
+static void on_proxy_child_frame(void){
+    if(!atomic_load_explicit(&host_needs_child_frame_wake,memory_order_acquire))return;
+    int wake=0;
+    pthread_mutex_lock(&lock);
+    if(running&&!teardown_done){
+        if(!gpu_parent_mapped){gpu_first_frame_pending=1;wake=1;}
+        if(!is_visibility_background(cached_visibility)&&cover_restore_requested&&!cover_resume_frame){cover_resume_frame=1;wake=1;}
+        if(gpu_parent_mapped&&(!cover_restore_requested||cover_resume_frame)){
+            atomic_store_explicit(&host_needs_child_frame_wake,0,memory_order_release);
+        }
+    }
+    pthread_mutex_unlock(&lock);
+    if(wake)wake_host();
+}
+static void on_proxy_child_active(int active){
+    atomic_store_explicit(&embedded_child_active,active?1:0,memory_order_release);
+    wake_host();
+}
+static void connect_wayland_display_locked(void){
+    if(display)return;
+    if(atomic_load_explicit(&embedded_mode,memory_order_acquire)){
+        int cfd=sd_wl_proxy_connect_child(embed_socket_path,SD_WL_PROXY_MODE_EMBEDDED);
+        if(cfd>=0){
+            display=wl_display_connect_to_fd(cfd);
+            if(!display)close(cfd);
+            else{
+                fprintf(stderr,"SDWINDOW=embed_connected|socket=%s\n",embed_socket_path);
+                return;
+            }
+        }
+        fprintf(stderr,"SDWINDOW=embed_fallback|reason=connect_failed|socket=%s|errno=%d\n",embed_socket_path,errno);
+        atomic_store_explicit(&embedded_mode,0,memory_order_release);
+    }else if(getenv("SAILDROID_DISABLE_EMBED_PROXY")==NULL){
+        const char *override=getenv("SAILDROID_EMBED_PROXY_SOCKET");
+        char candidate[108];
+        if(getenv("SAILDROID_HEADLESS")!=NULL&&compute_embed_socket_path(candidate,sizeof(candidate))){
+            /* Headless secondary service initializing EGL before ensureUiHost(true):
+             * connect through the parent process's sd_wl_proxy now so libhybris
+             * binds its single vendor EGLDisplay to the same wl_display that a
+             * later embedded Activity will use. Without a mapped root surface,
+             * the proxy keeps this client dormant with no focus/stacking impact. */
+            int cfd=sd_wl_proxy_connect_child(candidate,SD_WL_PROXY_MODE_EMBEDDED);
+            if(cfd>=0){
+                display=wl_display_connect_to_fd(cfd);
+                if(!display){
+                    close(cfd);
+                }else{
+                    snprintf(embed_socket_path,sizeof(embed_socket_path),"%s",candidate);
+                    atomic_store_explicit(&embedded_mode,1,memory_order_release);
+                    fprintf(stderr,"SDWINDOW=embed_connected|socket=%s|early=headless\n",embed_socket_path);
+                    return;
+                }
+            }
+        }
+        int want_proxy=(override&&override[0])||(getenv("SAILDROID_HEADLESS")==NULL&&compute_embed_socket_path(candidate,sizeof(candidate)));
+        if(want_proxy){
+            int host_fd=-1,up_fd=-1;
+            struct sd_wl_proxy *px=sd_wl_proxy_create(&host_fd,&up_fd,on_proxy_child_frame,on_proxy_child_active);
+            if(px){
+                display=wl_display_connect_to_fd(host_fd);
+                if(display){
+                    wl_proxy=px;
+                    wl_proxy_upstream_fd=up_fd;
+                    atomic_store_explicit(&host_needs_child_frame_wake,1,memory_order_release);
+                    return;
+                }
+                close(host_fd);
+                sd_wl_proxy_destroy(px);
+            }
+        }
+    }
+    display=wl_display_connect(NULL);
+}
+int sd_window_gpu_available(void){
+ return hardware_mode()||atomic_load_explicit(&headless_had_hwui,memory_order_acquire)!=0;
+}
 void *sd_window_gpu_display(void){
- if(!hardware_mode())return NULL;
  pthread_mutex_lock(&lock);
- if(!display){display=wl_display_connect(NULL);if(display)fprintf(stderr,"SDHWUI=headless_display_reserved|toplevel=false\n");}
+ if(!display){connect_wayland_display_locked();if(display)fprintf(stderr,"SDHWUI=headless_display_reserved|toplevel=false\n");}
  void *result=display;pthread_mutex_unlock(&lock);return result;
 }
 void *sd_window_gpu_wl_surface(int id){
@@ -544,7 +727,7 @@ void sd_window_gpu_presented_gen(int id,uint64_t gen) {
             for(struct sd_gpu_gen *g=p->gens;g;g=g->layer_next){
                 if(gen==0||g->gen==gen){
                     g->frames_presented++;
-                    if(cover_restore_requested&&!cover_resume_frame&&p->visible&&!p->retired&&
+                    if(!is_visibility_background(cached_visibility)&&cover_restore_requested&&!cover_resume_frame&&p->visible&&!p->retired&&
                        p->current==g&&g->state==SD_GPU_GEN_LIVE){
                         cover_resume_frame=1;
                         wake=1;
@@ -623,6 +806,52 @@ int sd_window_gpu_is_opaque(int id){
  pthread_mutex_unlock(&lock);
  return res;
 }
+int sd_window_gpu_is_app_window(int id){
+ if(id<=0)return 0;
+ pthread_mutex_lock(&lock);
+ struct gpu_layer *p=find_gpu_layer(id);
+ int res=p?p->is_app_window:0;
+ pthread_mutex_unlock(&lock);
+ return res;
+}
+void sd_window_gpu_viewport(int id,int disp_w,int disp_h){
+ if(id<=0||disp_w<0||disp_h<0||disp_w>8192||disp_h>8192)return;
+ pthread_mutex_lock(&lock);
+ struct gpu_layer *p=gpu_layer(id);
+ int changed=p&&(p->disp_w!=disp_w||p->disp_h!=disp_h);
+ if(changed){
+  p->disp_w=disp_w;p->disp_h=disp_h;
+  if(p->color_layer&&!viewporter)p->color_pending=1;
+  if(p->cpu_layer&&!viewporter&&(p->cpu_ready||p->cpu_dmb_ready_slot>=0||p->cpu_present_buf||p->cpu_dmb_present_slot>=0))p->cpu_frame_pending=1;
+  p->pending=1;
+ }
+ pthread_mutex_unlock(&lock);
+ if(changed)wake_host();
+}
+static int apply_viewport_locked(struct wl_surface *surf,struct wp_viewport **vp_slot,
+                                 int *cur_w,int *cur_h,
+                                 int buf_pw,int buf_ph,int disp_pw,int disp_ph){
+ if(!viewporter||!surf)return 0;
+ int want_scaled=(disp_pw>0&&disp_ph>0&&(disp_pw!=buf_pw||disp_ph!=buf_ph));
+ if(!want_scaled){
+  if(*vp_slot&&(*cur_w!=0||*cur_h!=0)){
+   wp_viewport_set_destination(*vp_slot,-1,-1);
+   *cur_w=0;*cur_h=0;
+   return 1;
+  }
+  return 0;
+ }
+ if(!*vp_slot){
+  *vp_slot=wp_viewporter_get_viewport(viewporter,surf);
+  if(!*vp_slot)return 0;
+ }
+ if(*cur_w!=disp_pw||*cur_h!=disp_ph){
+  wp_viewport_set_destination(*vp_slot,disp_pw,disp_ph);
+  *cur_w=disp_pw;*cur_h=disp_ph;
+  return 1;
+ }
+ return 0;
+}
 /* A removed SurfaceControl can retain live producer references. Unmap its
  * compositor role now, keeping its wl_surface / EGL queue valid for those
  * references. A late swap cannot remap a surface with no role. */
@@ -644,6 +873,456 @@ static void cpu_shm_drop(struct gpu_layer *p){
   struct color_buffer *b=p->cpu_shm[i];p->cpu_shm[i]=NULL;
   if(b){b->current=0;b->wake_on_release=0;if(!b->busy)color_buffer_free(b);}
  }
+}
+/* ---------------------------------------------------------------------------
+ * GPU-accelerated SurfaceView ANativeWindow_lock path (cpu_dmb_egl / cpu_tex_egl).
+ * - On libhybris hosts: triple-buffered gralloc DroidMediaBuffer -> EGLImageKHR
+ *   (zero CPU copy, zero CPU YUV->ARGB conversion, zero wl_shm upload).
+ * - On Mesa Zink or layout/format mismatch: universal GLES2 wl_egl_window
+ *   texture upload + shader color conversion/rotation + wp_viewporter scaling.
+ * - Falls back cleanly to cpu_shm NEON if EGL init fails or
+ *   SAILDROID_SURFACEVIEW_CPU_EGL=0 (set SAILDROID_SURFACEVIEW_CPU_DMB=0 to
+ *   keep GLES2 without DroidMediaBuffer).
+ * All EGL/GLES2/droidmedia symbols are resolved lazily via dlopen (no DT_NEEDED).
+ * --------------------------------------------------------------------------- */
+typedef struct {
+ void *y,*cb,*cr;
+ size_t ystride,cstride,chroma_step;
+} sd_dm_ycbcr_t;
+typedef struct {
+ uint32_t transform,scaling_mode;
+ int64_t timestamp;
+ uint64_t frame_number;
+ int32_t crop[4];
+ uint32_t width,height,format,stride;
+} sd_dm_buf_info_t;
+static struct {
+ int ready;
+ int (*init)(void);
+ void *(*create)(uint32_t,uint32_t,uint32_t);
+ void *(*lock)(void*,uint32_t);
+ int (*lock_ycbcr)(void*,uint32_t,sd_dm_ycbcr_t*);
+ void (*unlock)(void*);
+ void (*get_info)(void*,sd_dm_buf_info_t*);
+ void (*destroy)(void*);
+} g_cpu_dmb;
+static pthread_once_t g_cpu_dmb_once=PTHREAD_ONCE_INIT;
+static int cpu_egl_enabled(void){
+ static atomic_int cached=-1;
+ int v=atomic_load_explicit(&cached,memory_order_relaxed);
+ if(v>=0)return v;
+ const char *env=getenv("SAILDROID_SURFACEVIEW_CPU_EGL");
+ int en=!(env&&strcmp(env,"0")==0);
+ atomic_store_explicit(&cached,en,memory_order_relaxed);
+ return en;
+}
+static int cpu_dmb_enabled(void){
+ static atomic_int cached=-1;
+ int v=atomic_load_explicit(&cached,memory_order_relaxed);
+ if(v>=0)return v;
+ const char *env=getenv("SAILDROID_SURFACEVIEW_CPU_DMB");
+ int en=cpu_egl_enabled()&&!(env&&strcmp(env,"0")==0);
+ atomic_store_explicit(&cached,en,memory_order_relaxed);
+ return en;
+}
+static void cpu_dmb_init_once(void){
+ if(!cpu_dmb_enabled())return;
+ int has_hybris=sd_host_has_hybris_egl();
+ if(!has_hybris||!dlsym(RTLD_DEFAULT,"sd_egl_host_create_native_image"))return;
+ void *dm=dlopen("libgstdroid-1.0.so.0",RTLD_LAZY|RTLD_LOCAL);
+ if(!dm)return;
+ g_cpu_dmb.init=dlsym(dm,"droid_media_init");
+ g_cpu_dmb.create=dlsym(dm,"droid_media_buffer_create");
+ g_cpu_dmb.lock=dlsym(dm,"droid_media_buffer_lock");
+ g_cpu_dmb.lock_ycbcr=dlsym(dm,"droid_media_buffer_lock_ycbcr");
+ g_cpu_dmb.unlock=dlsym(dm,"droid_media_buffer_unlock");
+ g_cpu_dmb.get_info=dlsym(dm,"droid_media_buffer_get_info");
+ g_cpu_dmb.destroy=dlsym(dm,"droid_media_buffer_destroy");
+ if(g_cpu_dmb.init)(void)g_cpu_dmb.init();
+ g_cpu_dmb.ready=(g_cpu_dmb.create&&g_cpu_dmb.lock&&g_cpu_dmb.lock_ycbcr&&
+                  g_cpu_dmb.unlock&&g_cpu_dmb.get_info&&g_cpu_dmb.destroy);
+}
+static int cpu_dmb_ready(void){
+ if(!cpu_dmb_enabled())return 0;
+ pthread_once(&g_cpu_dmb_once,cpu_dmb_init_once);
+ return g_cpu_dmb.ready;
+}
+static struct {
+ int state; /* 0=uninit, 1=ready, -1=failed */
+ void *dpy,*cfg,*ctx;
+ void *(*get_display)(void*);
+ unsigned (*initialize)(void*,int*,int*);
+ unsigned (*bind_api)(unsigned);
+ unsigned (*choose_config)(void*,const int*,void**,int,int*);
+ void *(*create_context)(void*,void*,void*,const int*);
+ unsigned (*destroy_context)(void*,void*);
+ void *(*create_window_surface)(void*,void*,void*,const int*);
+ unsigned (*destroy_surface)(void*,void*);
+ unsigned (*make_current)(void*,void*,void*,void*);
+ void *(*get_current_surface)(int);
+ unsigned (*swap_interval)(void*,int);
+ unsigned (*swap_buffers)(void*,void*);
+ unsigned (*release_thread)(void);
+ void *(*get_proc)(const char*);
+ void *(*create_native_image)(void*,void*);
+ unsigned (*destroy_image)(void*,void*);
+ void *(*create_sync)(void*,unsigned,const int*);
+ int (*wait_sync)(void*,void*,int,uint64_t);
+ unsigned (*destroy_sync)(void*,void*);
+ void (*wl_egl_destroy)(void*);
+ unsigned (*glCreateShader)(unsigned);
+ void (*glShaderSource)(unsigned,int,const char*const*,const int*);
+ void (*glCompileShader)(unsigned);
+ void (*glGetShaderiv)(unsigned,unsigned,int*);
+ void (*glDeleteShader)(unsigned);
+ unsigned (*glCreateProgram)(void);
+ void (*glAttachShader)(unsigned,unsigned);
+ void (*glLinkProgram)(unsigned);
+ void (*glGetProgramiv)(unsigned,unsigned,int*);
+ void (*glDeleteProgram)(unsigned);
+ void (*glUseProgram)(unsigned);
+ int (*glGetAttrib)(unsigned,const char*);
+ int (*glGetUnif)(unsigned,const char*);
+ void (*glUniform1i)(int,int);
+ void (*glUniform1f)(int,float);
+ void (*glUniform4f)(int,float,float,float,float);
+ void (*glEnableVAA)(unsigned);
+ void (*glVAP)(unsigned,int,unsigned,unsigned char,int,const void*);
+ void (*glActiveTexture)(unsigned);
+ void (*glGenTextures)(int,unsigned*);
+ void (*glBindTexture)(unsigned,unsigned);
+ void (*glDeleteTextures)(int,const unsigned*);
+ void (*glTexParameteri)(unsigned,unsigned,int);
+ void (*glTexImage2D)(unsigned,int,int,int,int,int,unsigned,unsigned,const void*);
+ void (*glTexSubImage2D)(unsigned,int,int,int,int,int,unsigned,unsigned,const void*);
+ void (*glPixelStorei)(unsigned,int);
+ void (*glViewport)(int,int,int,int);
+ void (*glDisable)(unsigned);
+ void (*glDrawArrays)(unsigned,int,int);
+ void (*glFinish)(void);
+ void (*glEGLImageTarget)(unsigned,void*);
+ int shaders_ready;
+ unsigned prog_oes,prog_yv12,prog_nv,prog_rgb;
+ int oes_pos,oes_rot,oes_tex,oes_opq;
+ int yv_pos,yv_rot,yv_sy,yv_sv,yv_su,yv_scy,yv_scc;
+ int nv_pos,nv_rot,nv_sy,nv_suv,nv_scy,nv_scc,nv_swap;
+ int rgb_pos,rgb_rot,rgb_s,rgb_mode;
+} g_cpu_egl;
+static unsigned cpu_egl_compile_prog(const char *vs_src,const char *fs_src){
+ unsigned vs=g_cpu_egl.glCreateShader(0x8B31);
+ unsigned fs=g_cpu_egl.glCreateShader(0x8B30);
+ if(!vs||!fs){if(vs)g_cpu_egl.glDeleteShader(vs);if(fs)g_cpu_egl.glDeleteShader(fs);return 0;}
+ g_cpu_egl.glShaderSource(vs,1,&vs_src,NULL);g_cpu_egl.glCompileShader(vs);
+ g_cpu_egl.glShaderSource(fs,1,&fs_src,NULL);g_cpu_egl.glCompileShader(fs);
+ int okv=0,okf=0;
+ g_cpu_egl.glGetShaderiv(vs,0x8B81,&okv);
+ g_cpu_egl.glGetShaderiv(fs,0x8B81,&okf);
+ if(!okv||!okf){g_cpu_egl.glDeleteShader(vs);g_cpu_egl.glDeleteShader(fs);return 0;}
+ unsigned p=g_cpu_egl.glCreateProgram();
+ g_cpu_egl.glAttachShader(p,vs);g_cpu_egl.glAttachShader(p,fs);g_cpu_egl.glLinkProgram(p);
+ g_cpu_egl.glDeleteShader(vs);g_cpu_egl.glDeleteShader(fs);
+ int okl=0;g_cpu_egl.glGetProgramiv(p,0x8B82,&okl);
+ if(!okl){g_cpu_egl.glDeleteProgram(p);return 0;}
+ return p;
+}
+static int cpu_egl_init_display(struct wl_display *wd){
+ if(g_cpu_egl.state!=0)return g_cpu_egl.state>0;
+ if(!wd){g_cpu_egl.state=-1;return 0;}
+ void *egl=dlopen("libEGL.so.1",RTLD_LAZY|RTLD_LOCAL);
+ void *gl=dlopen("libGLESv2.so.2",RTLD_LAZY|RTLD_LOCAL);
+ if(!egl||!gl){g_cpu_egl.state=-1;return 0;}
+ g_cpu_egl.get_display=dlsym(RTLD_DEFAULT,"bionic_eglGetDisplay");
+ g_cpu_egl.initialize=dlsym(RTLD_DEFAULT,"bionic_eglInitialize");
+ g_cpu_egl.create_window_surface=dlsym(RTLD_DEFAULT,"sd_egl_host_create_window");
+ g_cpu_egl.destroy_surface=dlsym(RTLD_DEFAULT,"sd_egl_host_destroy_surface");
+ g_cpu_egl.swap_buffers=dlsym(RTLD_DEFAULT,"sd_egl_host_swap");
+ g_cpu_egl.create_native_image=dlsym(RTLD_DEFAULT,"sd_egl_host_create_native_image");
+ g_cpu_egl.destroy_image=dlsym(RTLD_DEFAULT,"sd_egl_host_destroy_image");
+ g_cpu_egl.bind_api=dlsym(egl,"eglBindAPI");
+ g_cpu_egl.choose_config=dlsym(egl,"eglChooseConfig");
+ g_cpu_egl.create_context=dlsym(egl,"eglCreateContext");
+ g_cpu_egl.destroy_context=dlsym(egl,"eglDestroyContext");
+ g_cpu_egl.make_current=dlsym(egl,"eglMakeCurrent");
+ g_cpu_egl.get_current_surface=dlsym(egl,"eglGetCurrentSurface");
+ g_cpu_egl.swap_interval=dlsym(egl,"eglSwapInterval");
+ g_cpu_egl.release_thread=dlsym(egl,"eglReleaseThread");
+ g_cpu_egl.get_proc=dlsym(egl,"eglGetProcAddress");
+ if(g_cpu_egl.get_proc){
+  g_cpu_egl.glEGLImageTarget=g_cpu_egl.get_proc("glEGLImageTargetTexture2DOES");
+  g_cpu_egl.create_sync=g_cpu_egl.get_proc("eglCreateSyncKHR");
+  g_cpu_egl.wait_sync=g_cpu_egl.get_proc("eglClientWaitSyncKHR");
+  g_cpu_egl.destroy_sync=g_cpu_egl.get_proc("eglDestroySyncKHR");
+ }
+ void *wlegl=dlopen("libwayland-egl.so.1",RTLD_LAZY|RTLD_LOCAL);
+ g_cpu_egl.wl_egl_destroy=wlegl?dlsym(wlegl,"wl_egl_window_destroy"):NULL;
+ g_cpu_egl.glCreateShader=dlsym(gl,"glCreateShader");
+ g_cpu_egl.glShaderSource=dlsym(gl,"glShaderSource");
+ g_cpu_egl.glCompileShader=dlsym(gl,"glCompileShader");
+ g_cpu_egl.glGetShaderiv=dlsym(gl,"glGetShaderiv");
+ g_cpu_egl.glDeleteShader=dlsym(gl,"glDeleteShader");
+ g_cpu_egl.glCreateProgram=dlsym(gl,"glCreateProgram");
+ g_cpu_egl.glAttachShader=dlsym(gl,"glAttachShader");
+ g_cpu_egl.glLinkProgram=dlsym(gl,"glLinkProgram");
+ g_cpu_egl.glGetProgramiv=dlsym(gl,"glGetProgramiv");
+ g_cpu_egl.glDeleteProgram=dlsym(gl,"glDeleteProgram");
+ g_cpu_egl.glUseProgram=dlsym(gl,"glUseProgram");
+ g_cpu_egl.glGetAttrib=dlsym(gl,"glGetAttribLocation");
+ g_cpu_egl.glGetUnif=dlsym(gl,"glGetUniformLocation");
+ g_cpu_egl.glUniform1i=dlsym(gl,"glUniform1i");
+ g_cpu_egl.glUniform1f=dlsym(gl,"glUniform1f");
+ g_cpu_egl.glUniform4f=dlsym(gl,"glUniform4f");
+ g_cpu_egl.glEnableVAA=dlsym(gl,"glEnableVertexAttribArray");
+ g_cpu_egl.glVAP=dlsym(gl,"glVertexAttribPointer");
+ g_cpu_egl.glActiveTexture=dlsym(gl,"glActiveTexture");
+ g_cpu_egl.glGenTextures=dlsym(gl,"glGenTextures");
+ g_cpu_egl.glBindTexture=dlsym(gl,"glBindTexture");
+ g_cpu_egl.glDeleteTextures=dlsym(gl,"glDeleteTextures");
+ g_cpu_egl.glTexParameteri=dlsym(gl,"glTexParameteri");
+ g_cpu_egl.glTexImage2D=dlsym(gl,"glTexImage2D");
+ g_cpu_egl.glTexSubImage2D=dlsym(gl,"glTexSubImage2D");
+ g_cpu_egl.glPixelStorei=dlsym(gl,"glPixelStorei");
+ g_cpu_egl.glViewport=dlsym(gl,"glViewport");
+ g_cpu_egl.glDisable=dlsym(gl,"glDisable");
+ g_cpu_egl.glDrawArrays=dlsym(gl,"glDrawArrays");
+ g_cpu_egl.glFinish=dlsym(gl,"glFinish");
+ if(!g_cpu_egl.get_display||!g_cpu_egl.initialize||!g_cpu_egl.bind_api||
+    !g_cpu_egl.choose_config||!g_cpu_egl.create_context||!g_cpu_egl.create_window_surface||
+    !g_cpu_egl.destroy_surface||!g_cpu_egl.make_current||!g_cpu_egl.swap_buffers||
+    !g_cpu_egl.glCreateShader||!g_cpu_egl.glShaderSource||!g_cpu_egl.glCompileShader||
+    !g_cpu_egl.glGetShaderiv||!g_cpu_egl.glDeleteShader||!g_cpu_egl.glCreateProgram||
+    !g_cpu_egl.glAttachShader||!g_cpu_egl.glLinkProgram||!g_cpu_egl.glGetProgramiv||
+    !g_cpu_egl.glDeleteProgram||!g_cpu_egl.glUseProgram||!g_cpu_egl.glGetAttrib||
+    !g_cpu_egl.glGetUnif||!g_cpu_egl.glUniform1i||!g_cpu_egl.glUniform1f||
+    !g_cpu_egl.glUniform4f||!g_cpu_egl.glEnableVAA||!g_cpu_egl.glVAP||
+    !g_cpu_egl.glActiveTexture||!g_cpu_egl.glGenTextures||!g_cpu_egl.glBindTexture||
+    !g_cpu_egl.glDeleteTextures||!g_cpu_egl.glTexParameteri||!g_cpu_egl.glTexImage2D||
+    !g_cpu_egl.glTexSubImage2D||!g_cpu_egl.glPixelStorei||!g_cpu_egl.glViewport||
+    !g_cpu_egl.glDisable||!g_cpu_egl.glDrawArrays||!g_cpu_egl.glFinish||
+    !cached_wl_egl_window_create()){
+  g_cpu_egl.state=-1;return 0;
+ }
+ g_cpu_egl.dpy=g_cpu_egl.get_display(wd);
+ int maj=0,min=0,nc=0;
+ static const int ca[]={0x3033,4, 0x3040,4, 0x3024,8, 0x3023,8, 0x3022,8, 0x3021,8, 0x3038};
+ static const int cta[]={0x3098,2, 0x3038};
+ if(!g_cpu_egl.dpy||!g_cpu_egl.initialize(g_cpu_egl.dpy,&maj,&min)||!g_cpu_egl.bind_api(0x30A0)||
+    !g_cpu_egl.choose_config(g_cpu_egl.dpy,ca,&g_cpu_egl.cfg,1,&nc)||nc<1||!g_cpu_egl.cfg){
+  g_cpu_egl.state=-1;return 0;
+ }
+ g_cpu_egl.ctx=g_cpu_egl.create_context(g_cpu_egl.dpy,g_cpu_egl.cfg,NULL,cta);
+ if(!g_cpu_egl.ctx){g_cpu_egl.state=-1;return 0;}
+ g_cpu_egl.state=1;
+ return 1;
+}
+static int cpu_egl_ensure_shaders(void){
+ if(g_cpu_egl.shaders_ready)return g_cpu_egl.shaders_ready>0;
+ static const char *kVs=
+  "attribute vec2 p;\n"
+  "uniform int r;\n"
+  "varying vec2 v;\n"
+  "void main(){\n"
+  " float nx=p.x*0.5+0.5, ny=0.5-p.y*0.5;\n"
+  " if(r==1) v=vec2(ny,1.0-nx);\n"
+  " else if(r==2) v=vec2(1.0-nx,1.0-ny);\n"
+  " else if(r==3) v=vec2(1.0-ny,nx);\n"
+  " else v=vec2(nx,ny);\n"
+  " gl_Position=vec4(p,0.0,1.0);\n"
+  "}\n";
+ static const char *kFsOes=
+  "#extension GL_OES_EGL_image_external : require\n"
+  "precision mediump float; varying vec2 v; uniform samplerExternalOES s; uniform float opq;\n"
+  "void main(){ vec4 c=texture2D(s,v); if(opq>0.5) c.a=1.0; gl_FragColor=c; }\n";
+ static const char *kFsYv12=
+  "precision mediump float; varying vec2 v;\n"
+  "uniform sampler2D sy,sv,su; uniform vec4 scy,scc;\n"
+  "void main(){\n"
+  " vec2 uy=vec2(clamp(v.x*scy.x,scy.y,scy.z),v.y);\n"
+  " vec2 uc=vec2(clamp(v.x*scc.x,scc.y,scc.z),v.y);\n"
+  " float y=1.16438*(texture2D(sy,uy).r-0.062745);\n"
+  " float u=texture2D(su,uc).r-0.50196;\n"
+  " float vr=texture2D(sv,uc).r-0.50196;\n"
+  " gl_FragColor=vec4(y+1.59603*vr, y-0.39176*u-0.81297*vr, y+2.01723*u, 1.0);\n"
+  "}\n";
+ static const char *kFsNv=
+  "precision mediump float; varying vec2 v;\n"
+  "uniform sampler2D sy,suv; uniform vec4 scy,scc; uniform float swp;\n"
+  "void main(){\n"
+  " vec2 uy=vec2(clamp(v.x*scy.x,scy.y,scy.z),v.y);\n"
+  " vec2 uc=vec2(clamp(v.x*scc.x,scc.y,scc.z),v.y);\n"
+  " float y=1.16438*(texture2D(sy,uy).r-0.062745);\n"
+  " vec2 c=texture2D(suv,uc).ra-0.50196;\n"
+  " float u=(swp>0.5)?c.y:c.x;\n"
+  " float vr=(swp>0.5)?c.x:c.y;\n"
+  " gl_FragColor=vec4(y+1.59603*vr, y-0.39176*u-0.81297*vr, y+2.01723*u, 1.0);\n"
+  "}\n";
+ static const char *kFsRgb=
+  "precision mediump float; varying vec2 v; uniform sampler2D s; uniform int m;\n"
+  "void main(){\n"
+  " vec4 c=texture2D(s,v);\n"
+  " if(m==1) gl_FragColor=vec4(c.rgb,1.0);\n"
+  " else if(m==2) gl_FragColor=c.bgra;\n"
+  " else if(m==3) gl_FragColor=vec4(c.bgr,1.0);\n"
+  " else gl_FragColor=c;\n"
+  "}\n";
+ g_cpu_egl.prog_yv12=cpu_egl_compile_prog(kVs,kFsYv12);
+ g_cpu_egl.prog_nv=cpu_egl_compile_prog(kVs,kFsNv);
+ g_cpu_egl.prog_rgb=cpu_egl_compile_prog(kVs,kFsRgb);
+ if(g_cpu_egl.glEGLImageTarget&&g_cpu_egl.create_native_image&&g_cpu_egl.destroy_image){
+  g_cpu_egl.prog_oes=cpu_egl_compile_prog(kVs,kFsOes);
+ }
+ if(!g_cpu_egl.prog_yv12||!g_cpu_egl.prog_nv||!g_cpu_egl.prog_rgb){
+  g_cpu_egl.shaders_ready=-1;return 0;
+ }
+ if(g_cpu_egl.prog_oes){
+  g_cpu_egl.oes_pos=g_cpu_egl.glGetAttrib(g_cpu_egl.prog_oes,"p");
+  g_cpu_egl.oes_rot=g_cpu_egl.glGetUnif(g_cpu_egl.prog_oes,"r");
+  g_cpu_egl.oes_tex=g_cpu_egl.glGetUnif(g_cpu_egl.prog_oes,"s");
+  g_cpu_egl.oes_opq=g_cpu_egl.glGetUnif(g_cpu_egl.prog_oes,"opq");
+ }
+ g_cpu_egl.yv_pos=g_cpu_egl.glGetAttrib(g_cpu_egl.prog_yv12,"p");
+ g_cpu_egl.yv_rot=g_cpu_egl.glGetUnif(g_cpu_egl.prog_yv12,"r");
+ g_cpu_egl.yv_sy=g_cpu_egl.glGetUnif(g_cpu_egl.prog_yv12,"sy");
+ g_cpu_egl.yv_sv=g_cpu_egl.glGetUnif(g_cpu_egl.prog_yv12,"sv");
+ g_cpu_egl.yv_su=g_cpu_egl.glGetUnif(g_cpu_egl.prog_yv12,"su");
+ g_cpu_egl.yv_scy=g_cpu_egl.glGetUnif(g_cpu_egl.prog_yv12,"scy");
+ g_cpu_egl.yv_scc=g_cpu_egl.glGetUnif(g_cpu_egl.prog_yv12,"scc");
+ g_cpu_egl.nv_pos=g_cpu_egl.glGetAttrib(g_cpu_egl.prog_nv,"p");
+ g_cpu_egl.nv_rot=g_cpu_egl.glGetUnif(g_cpu_egl.prog_nv,"r");
+ g_cpu_egl.nv_sy=g_cpu_egl.glGetUnif(g_cpu_egl.prog_nv,"sy");
+ g_cpu_egl.nv_suv=g_cpu_egl.glGetUnif(g_cpu_egl.prog_nv,"suv");
+ g_cpu_egl.nv_scy=g_cpu_egl.glGetUnif(g_cpu_egl.prog_nv,"scy");
+ g_cpu_egl.nv_scc=g_cpu_egl.glGetUnif(g_cpu_egl.prog_nv,"scc");
+ g_cpu_egl.nv_swap=g_cpu_egl.glGetUnif(g_cpu_egl.prog_nv,"swp");
+ g_cpu_egl.rgb_pos=g_cpu_egl.glGetAttrib(g_cpu_egl.prog_rgb,"p");
+ g_cpu_egl.rgb_rot=g_cpu_egl.glGetUnif(g_cpu_egl.prog_rgb,"r");
+ g_cpu_egl.rgb_s=g_cpu_egl.glGetUnif(g_cpu_egl.prog_rgb,"s");
+ g_cpu_egl.rgb_mode=g_cpu_egl.glGetUnif(g_cpu_egl.prog_rgb,"m");
+ g_cpu_egl.shaders_ready=1;
+ return 1;
+}
+static void cpu_egl_wait_and_destroy_sync(void *sync){
+ if(!sync||g_cpu_egl.state<=0)return;
+ if(g_cpu_egl.wait_sync)(void)g_cpu_egl.wait_sync(g_cpu_egl.dpy,sync,1 /* EGL_SYNC_FLUSH_COMMANDS_BIT_KHR */,200000000ULL);
+ if(g_cpu_egl.destroy_sync)(void)g_cpu_egl.destroy_sync(g_cpu_egl.dpy,sync);
+}
+static void cpu_egl_release_slot_objs(void *buf,void *img,unsigned tex,void *sync,int ctx_current){
+ if(sync)cpu_egl_wait_and_destroy_sync(sync);
+ if(tex&&ctx_current&&g_cpu_egl.glDeleteTextures)g_cpu_egl.glDeleteTextures(1,&tex);
+ if(img&&g_cpu_egl.state>0&&g_cpu_egl.destroy_image)g_cpu_egl.destroy_image(g_cpu_egl.dpy,img);
+ if(buf&&g_cpu_dmb.ready&&g_cpu_dmb.destroy)g_cpu_dmb.destroy(buf);
+}
+static void cpu_egl_cleanup_stale_slots(struct gpu_layer *p,int force_all){
+ void *bufs[SD_CPU_DMB_SLOTS]={0};
+ void *imgs[SD_CPU_DMB_SLOTS]={0};
+ unsigned texs[SD_CPU_DMB_SLOTS]={0};
+ void *syncs[SD_CPU_DMB_SLOTS]={0};
+ int n=0;
+ void *surf=p->cpu_egl_surf;
+ for(int i=0;i<SD_CPU_DMB_SLOTS;i++){
+  if(i==p->cpu_dmb_locked_slot)continue;
+  if(!force_all&&(i==p->cpu_dmb_ready_slot||i==p->cpu_dmb_present_slot||!p->cpu_dmb[i].stale))continue;
+  if(!p->cpu_dmb[i].buf&&!p->cpu_dmb[i].img&&!p->cpu_dmb[i].tex&&!p->cpu_dmb[i].sync){
+   p->cpu_dmb[i].stale=0;p->cpu_dmb[i].valid=0;continue;
+  }
+  bufs[n]=p->cpu_dmb[i].buf;imgs[n]=p->cpu_dmb[i].img;texs[n]=p->cpu_dmb[i].tex;syncs[n]=p->cpu_dmb[i].sync;
+  memset(&p->cpu_dmb[i],0,sizeof(p->cpu_dmb[i]));
+  if(p->cpu_dmb_ready_slot==i){p->cpu_dmb_ready_slot=-1;p->cpu_ready_is_dmb=0;}
+  if(p->cpu_dmb_present_slot==i){p->cpu_dmb_present_slot=-1;p->cpu_present_is_dmb=0;}
+  n++;
+ }
+ if(n==0)return;
+ pthread_mutex_unlock(&lock);
+ int ctx_cur=0;
+ if(g_cpu_egl.state>0&&g_cpu_egl.get_current_surface&&g_cpu_egl.get_current_surface(0x3059)!=NULL){
+  ctx_cur=1;
+ }else if(g_cpu_egl.state>0&&surf&&g_cpu_egl.make_current){
+  ctx_cur=g_cpu_egl.make_current(g_cpu_egl.dpy,surf,surf,g_cpu_egl.ctx)!=0;
+ }
+ for(int i=0;i<n;i++)cpu_egl_release_slot_objs(bufs[i],imgs[i],texs[i],syncs[i],ctx_cur);
+ pthread_mutex_lock(&lock);
+}
+static void cpu_egl_retire_locked(int layer_id){
+ struct gpu_layer *p=find_gpu_layer(layer_id);
+ if(!p)return;
+ unsigned texs[3]={p->cpu_egl_tex[0],p->cpu_egl_tex[1],p->cpu_egl_tex[2]};
+ p->cpu_egl_tex[0]=p->cpu_egl_tex[1]=p->cpu_egl_tex[2]=0;
+ memset(p->cpu_egl_tex_w,0,sizeof(p->cpu_egl_tex_w));
+ memset(p->cpu_egl_tex_h,0,sizeof(p->cpu_egl_tex_h));
+ memset(p->cpu_egl_tex_fmt,0,sizeof(p->cpu_egl_tex_fmt));
+ cpu_egl_cleanup_stale_slots(p,1);
+ p=find_gpu_layer(layer_id);
+ if(!p)return;
+ void *esurf=p->cpu_egl_surf;
+ void *ewin=p->cpu_egl_win;
+ p->cpu_egl_surf=NULL;
+ p->cpu_egl_win=NULL;
+ p->cpu_egl_active=0;
+ p->cpu_egl_logged_mode=0;
+ struct wl_surface *ws=p->surface;
+ struct wl_subsurface *wsub=p->subsurface;
+ struct wp_viewport *vp=p->viewport;
+ int vpw=p->vp_w,vph=p->vp_h;
+ int had_egl=(esurf!=NULL||ewin!=NULL);
+ if(had_egl){
+  p->surface=NULL;p->subsurface=NULL;p->viewport=NULL;p->vp_w=0;p->vp_h=0;
+ }
+ int has_tex=(texs[0]||texs[1]||texs[2]);
+ if((has_tex||esurf)&&g_cpu_egl.state>0){
+  pthread_mutex_unlock(&lock);
+  if(has_tex&&g_cpu_egl.glDeleteTextures&&g_cpu_egl.get_current_surface&&g_cpu_egl.get_current_surface(0x3059)!=NULL){
+   g_cpu_egl.glDeleteTextures(3,texs);
+  }
+  if(esurf&&g_cpu_egl.make_current){
+   g_cpu_egl.make_current(g_cpu_egl.dpy,NULL,NULL,NULL);
+  }
+  pthread_mutex_lock(&lock);
+ }
+ if(!had_egl)return;
+ if(vp){wp_viewport_destroy(vp);vp=NULL;}
+ if(ws){wl_surface_attach(ws,NULL,0,0);wl_surface_commit(ws);}
+ ensure_gpu_graveyard_locked();
+ struct sd_gpu_gen *g=calloc(1,sizeof(*g));
+ if(g){
+  g->id=layer_id;
+  g->gen=++gpu_next_gen;
+  g->surface=ws;
+  g->subsurface=wsub;
+  g->viewport=NULL;
+  g->vp_w=vpw;g->vp_h=vph;
+  g->egl_window=ewin;
+  g->egl_display=g_cpu_egl.dpy;
+  g->egl_surface=esurf;
+  g->destroy_egl=g_cpu_egl.destroy_surface;
+  atomic_store_explicit(&gpu_steady_fastpath,0,memory_order_release);
+  sd_gpu_graveyard_enqueue(&gpu_graveyard,g);
+ }else{
+  if(esurf&&g_cpu_egl.destroy_surface){
+   pthread_mutex_unlock(&lock);
+   g_cpu_egl.destroy_surface(g_cpu_egl.dpy,esurf);
+   pthread_mutex_lock(&lock);
+  }
+  if(ewin&&g_cpu_egl.wl_egl_destroy)g_cpu_egl.wl_egl_destroy(ewin);
+  if(wsub)wl_subsurface_destroy(wsub);
+  if(ws)wl_surface_destroy(ws);
+ }
+}
+static void cpu_egl_shutdown_context(void){
+ if(g_cpu_egl.state<=0)return;
+ if(g_cpu_egl.make_current)g_cpu_egl.make_current(g_cpu_egl.dpy,NULL,NULL,NULL);
+ if(g_cpu_egl.ctx&&g_cpu_egl.destroy_context)g_cpu_egl.destroy_context(g_cpu_egl.dpy,g_cpu_egl.ctx);
+ if(g_cpu_egl.release_thread)g_cpu_egl.release_thread();
+ g_cpu_egl.ctx=NULL;
+ g_cpu_egl.dpy=NULL;
+ g_cpu_egl.cfg=NULL;
+ g_cpu_egl.shaders_ready=0;
+ g_cpu_egl.prog_oes=g_cpu_egl.prog_yv12=g_cpu_egl.prog_nv=g_cpu_egl.prog_rgb=0;
+ g_cpu_egl.state=0;
+}
+static int cpu_has_frame_locked(const struct gpu_layer *p){
+ return p&&((p->cpu_ready_is_dmb&&p->cpu_dmb_ready_slot>=0)||
+            (!p->cpu_ready_is_dmb&&p->cpu_ready&&p->cpu_ready_w>0&&p->cpu_ready_h>0)||
+            (p->cpu_present_is_dmb&&p->cpu_dmb_present_slot>=0)||
+            (!p->cpu_present_is_dmb&&p->cpu_present_buf&&p->cpu_present_w>0&&p->cpu_present_h>0));
 }
 enum {
  SD_HAL_PIXEL_FORMAT_YV12 = 0x32315659,
@@ -681,48 +1360,137 @@ static inline uint32_t yuv_to_argb8888(int y, int u, int v) {
 }
 static inline void swizzle_row_argb(uint32_t *dst, const uint32_t *src, size_t count);
 static inline uint32_t swizzle_argb(uint32_t pixel);
+#if defined(__aarch64__) && defined(__ARM_NEON)
+static inline void cpu_yuv8_to_argb_neon(uint32_t *dst, uint8x8_t y8, uint8x8_t u8, uint8x8_t v8) {
+ int16x8_t c = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(y8)), vdupq_n_s16(16));
+ int16x8_t d = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(u8)), vdupq_n_s16(128));
+ int16x8_t e = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(v8)), vdupq_n_s16(128));
+ int16x4_t c_l = vget_low_s16(c), d_l = vget_low_s16(d), e_l = vget_low_s16(e);
+ int32x4_t y_l = vmull_n_s16(c_l, 298);
+ int32x4_t y_h = vmull_high_n_s16(c, 298);
+ int32x4_t r_l = vmlal_n_s16(y_l, e_l, 409);
+ int32x4_t r_h = vmlal_high_n_s16(y_h, e, 409);
+ int32x4_t g_l = vmlsl_n_s16(vmlsl_n_s16(y_l, d_l, 100), e_l, 208);
+ int32x4_t g_h = vmlsl_high_n_s16(vmlsl_high_n_s16(y_h, d, 100), e, 208);
+ int32x4_t b_l = vmlal_n_s16(y_l, d_l, 516);
+ int32x4_t b_h = vmlal_high_n_s16(y_h, d, 516);
+ uint8x8_t r8 = vqmovn_u16(vcombine_u16(vqrshrun_n_s32(r_l, 8), vqrshrun_n_s32(r_h, 8)));
+ uint8x8_t g8 = vqmovn_u16(vcombine_u16(vqrshrun_n_s32(g_l, 8), vqrshrun_n_s32(g_h, 8)));
+ uint8x8_t b8 = vqmovn_u16(vcombine_u16(vqrshrun_n_s32(b_l, 8), vqrshrun_n_s32(b_h, 8)));
+ uint8x8x4_t px = {{ b8, g8, r8, vdup_n_u8(0xff) }};
+ vst4_u8((uint8_t *)dst, px);
+}
+#endif
+static void cpu_yuv_planar_row_to_argb(uint32_t *dst, const uint8_t *yrow, const uint8_t *urow, const uint8_t *vrow, int sw) {
+ int x = 0;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+ for (; x + 16 <= sw; x += 16) {
+  uint8x16_t yq = vld1q_u8(yrow + x);
+  uint8x8_t u8 = vld1_u8(urow + (x >> 1));
+  uint8x8_t v8 = vld1_u8(vrow + (x >> 1));
+  cpu_yuv8_to_argb_neon(dst + x, vget_low_u8(yq), vzip1_u8(u8, u8), vzip1_u8(v8, v8));
+  cpu_yuv8_to_argb_neon(dst + x + 8, vget_high_u8(yq), vzip2_u8(u8, u8), vzip2_u8(v8, v8));
+ }
+ for (; x + 8 <= sw; x += 8) {
+  uint32_t u4 = 0, v4 = 0;
+  memcpy(&u4, urow + (x >> 1), 4);
+  memcpy(&v4, vrow + (x >> 1), 4);
+  uint8x8_t u8 = vreinterpret_u8_u32(vdup_n_u32(u4));
+  uint8x8_t v8 = vreinterpret_u8_u32(vdup_n_u32(v4));
+  cpu_yuv8_to_argb_neon(dst + x, vld1_u8(yrow + x), vzip1_u8(u8, u8), vzip1_u8(v8, v8));
+ }
+#endif
+ for (; x < sw; x++) {
+  int cx = x >> 1;
+  dst[x] = yuv_to_argb8888(yrow[x], urow[cx], vrow[cx]);
+ }
+}
+static void cpu_yuv_semiplanar_row_to_argb(uint32_t *dst, const uint8_t *yrow, const uint8_t *uvrow, int sw, int nv21) {
+ int x = 0;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+ for (; x + 16 <= sw; x += 16) {
+  uint8x16_t yq = vld1q_u8(yrow + x);
+  uint8x8x2_t uv = vld2_u8(uvrow + x);
+  uint8x8_t u8 = nv21 ? uv.val[1] : uv.val[0];
+  uint8x8_t v8 = nv21 ? uv.val[0] : uv.val[1];
+  cpu_yuv8_to_argb_neon(dst + x, vget_low_u8(yq), vzip1_u8(u8, u8), vzip1_u8(v8, v8));
+  cpu_yuv8_to_argb_neon(dst + x + 8, vget_high_u8(yq), vzip2_u8(u8, u8), vzip2_u8(v8, v8));
+ }
+#endif
+ for (; x < sw; x++) {
+  int cx = (x >> 1) << 1;
+  int u = nv21 ? uvrow[cx + 1] : uvrow[cx];
+  int v = nv21 ? uvrow[cx] : uvrow[cx + 1];
+  dst[x] = yuv_to_argb8888(yrow[x], u, v);
+ }
+}
+static inline void cpu_stretch_row_u32(uint32_t *dst, const uint32_t *src, const int *sx_lut, int dw) {
+ int x = 0;
+ for (; x + 4 <= dw; x += 4) {
+  dst[x + 0] = src[sx_lut[x + 0]];
+  dst[x + 1] = src[sx_lut[x + 1]];
+  dst[x + 2] = src[sx_lut[x + 2]];
+  dst[x + 3] = src[sx_lut[x + 3]];
+ }
+ for (; x < dw; x++) dst[x] = src[sx_lut[x]];
+}
 static void cpu_copy_frame(uint32_t *dst,int dw,int dh,const uint8_t *src,int sw,int sh,int fmt){
- if(fmt==SD_HAL_PIXEL_FORMAT_YV12){
+ if(dw<=0||dh<=0||sw<=0||sh<=0)return;
+ int stack_lut[4096];
+ uint32_t stack_row[4096];
+ int *heap_lut=NULL;
+ uint32_t *heap_row=NULL;
+ int *sx_lut=NULL;
+ if(sw!=dw){
+  sx_lut=(dw<=4096)?stack_lut:(heap_lut=malloc((size_t)dw*sizeof(int)));
+  if(sx_lut){
+   for(int x=0;x<dw;x++)sx_lut[x]=(int)((int64_t)x*sw/dw);
+  }
+ }
+ if(fmt==SD_HAL_PIXEL_FORMAT_YV12||fmt==SD_HAL_PIXEL_FORMAT_YCrCb_420_SP||fmt==SD_HAL_PIXEL_FORMAT_YCbCr_420_SP){
   int y_stride=(sw+15)&~15;
-  int c_stride=((y_stride/2)+15)&~15;
+  int planar=(fmt==SD_HAL_PIXEL_FORMAT_YV12);
+  int nv21=(fmt==SD_HAL_PIXEL_FORMAT_YCrCb_420_SP);
+  int c_stride=planar?(((y_stride/2)+15)&~15):y_stride;
   int ch=(sh+1)/2;
   const uint8_t *y_plane=src;
   const uint8_t *v_plane=y_plane+(size_t)y_stride*(size_t)sh;
-  const uint8_t *u_plane=v_plane+(size_t)c_stride*(size_t)ch;
-  for(int y=0;y<dh;y++){
-   int sy=(int)((int64_t)y*sh/dh);
-   int cy=sy>>1;
-   const uint8_t *yrow=y_plane+(size_t)sy*y_stride;
-   const uint8_t *vrow=v_plane+(size_t)cy*c_stride;
-   const uint8_t *urow=u_plane+(size_t)cy*c_stride;
-   uint32_t *drow=dst+(size_t)y*dw;
-   for(int x=0;x<dw;x++){
-    int sx=(int)((int64_t)x*sw/dw);
-    int cx=sx>>1;
-    drow[x]=yuv_to_argb8888(yrow[sx],urow[cx],vrow[cx]);
-   }
+  const uint8_t *u_plane=planar?(v_plane+(size_t)c_stride*(size_t)ch):v_plane;
+  uint32_t *row_buf=NULL;
+  if(sw!=dw&&sx_lut){
+   row_buf=(sw<=4096)?stack_row:(heap_row=malloc((size_t)sw*sizeof(uint32_t)));
   }
-  return;
- }
- if(fmt==SD_HAL_PIXEL_FORMAT_YCrCb_420_SP||fmt==SD_HAL_PIXEL_FORMAT_YCbCr_420_SP){
-  int y_stride=(sw+15)&~15;
-  const uint8_t *y_plane=src;
-  const uint8_t *uv_plane=y_plane+(size_t)y_stride*(size_t)sh;
-  int nv21=(fmt==SD_HAL_PIXEL_FORMAT_YCrCb_420_SP);
+  int prev_sy=-1;
+  const uint32_t *prev_drow=NULL;
   for(int y=0;y<dh;y++){
-   int sy=(int)((int64_t)y*sh/dh);
-   int cy=sy>>1;
-   const uint8_t *yrow=y_plane+(size_t)sy*y_stride;
-   const uint8_t *uvrow=uv_plane+(size_t)cy*y_stride;
-   uint32_t *drow=dst+(size_t)y*dw;
-   for(int x=0;x<dw;x++){
-    int sx=(int)((int64_t)x*sw/dw);
-    int cx=(sx>>1)<<1;
-    int u=nv21?uvrow[cx+1]:uvrow[cx];
-    int v=nv21?uvrow[cx]:uvrow[cx+1];
-    drow[x]=yuv_to_argb8888(yrow[sx],u,v);
+   int sy=(sh==dh)?y:(int)((int64_t)y*sh/dh);
+   uint32_t *drow=dst+(size_t)y*(size_t)dw;
+   if(sy==prev_sy){
+    memcpy(drow,prev_drow,(size_t)dw*4u);
+    continue;
    }
+   int cy=sy>>1;
+   const uint8_t *yrow=y_plane+(size_t)sy*(size_t)y_stride;
+   if(sw==dw){
+    if(planar)cpu_yuv_planar_row_to_argb(drow,yrow,u_plane+(size_t)cy*(size_t)c_stride,v_plane+(size_t)cy*(size_t)c_stride,sw);
+    else cpu_yuv_semiplanar_row_to_argb(drow,yrow,v_plane+(size_t)cy*(size_t)y_stride,sw,nv21);
+   }else if(row_buf&&sx_lut){
+    if(planar)cpu_yuv_planar_row_to_argb(row_buf,yrow,u_plane+(size_t)cy*(size_t)c_stride,v_plane+(size_t)cy*(size_t)c_stride,sw);
+    else cpu_yuv_semiplanar_row_to_argb(row_buf,yrow,v_plane+(size_t)cy*(size_t)y_stride,sw,nv21);
+    cpu_stretch_row_u32(drow,row_buf,sx_lut,dw);
+   }else if(planar){
+    const uint8_t *vrow=v_plane+(size_t)cy*(size_t)c_stride;
+    const uint8_t *urow=u_plane+(size_t)cy*(size_t)c_stride;
+    for(int x=0;x<dw;x++){int sx=(int)((int64_t)x*sw/dw);drow[x]=yuv_to_argb8888(yrow[sx],urow[sx>>1],vrow[sx>>1]);}
+   }else{
+    const uint8_t *uvrow=v_plane+(size_t)cy*(size_t)y_stride;
+    for(int x=0;x<dw;x++){int sx=(int)((int64_t)x*sw/dw);int cx=(sx>>1)<<1;drow[x]=yuv_to_argb8888(yrow[sx],nv21?uvrow[cx+1]:uvrow[cx],nv21?uvrow[cx]:uvrow[cx+1]);}
+   }
+   prev_sy=sy;
+   prev_drow=drow;
   }
+  free(heap_row);
+  free(heap_lut);
   return;
  }
  if(sw==dw&&sh==dh){
@@ -752,34 +1520,62 @@ static void cpu_copy_frame(uint32_t *dst,int dw,int dh,const uint8_t *src,int sw
    return;
   }
  }
+ int prev_sy=-1;
+ const uint32_t *prev_drow=NULL;
  for(int y=0;y<dh;y++){
-  int sy=(int)((int64_t)y*sh/dh);
-  uint32_t *drow=dst+(size_t)y*dw;
+  int sy=(sh==dh)?y:(int)((int64_t)y*sh/dh);
+  uint32_t *drow=dst+(size_t)y*(size_t)dw;
+  if(sy==prev_sy){
+   memcpy(drow,prev_drow,(size_t)dw*4u);
+   continue;
+  }
   if(fmt==4){
-   const uint16_t *srow=(const uint16_t *)src+(size_t)sy*sw;
-   for(int x=0;x<dw;x++){
-    uint32_t v=srow[(int)((int64_t)x*sw/dw)];
-    uint32_t r=((v>>11)&31u)*255u/31u;
-    uint32_t g=((v>>5)&63u)*255u/63u;
-    uint32_t b=(v&31u)*255u/31u;
-    drow[x]=0xff000000u|(r<<16)|(g<<8)|b;
+   const uint16_t *srow=(const uint16_t *)src+(size_t)sy*(size_t)sw;
+   if(sw==dw){
+    for(int x=0;x<dw;x++){
+     uint32_t v=srow[x];
+     drow[x]=0xff000000u|((((v>>11)&31u)*255u/31u)<<16)|((((v>>5)&63u)*255u/63u)<<8)|((v&31u)*255u/31u);
+    }
+   }else{
+    for(int x=0;x<dw;x++){
+     uint32_t v=srow[sx_lut?sx_lut[x]:(int)((int64_t)x*sw/dw)];
+     drow[x]=0xff000000u|((((v>>11)&31u)*255u/31u)<<16)|((((v>>5)&63u)*255u/63u)<<8)|((v&31u)*255u/31u);
+    }
    }
   }else if(fmt==5){
-   const uint32_t *srow=(const uint32_t *)src+(size_t)sy*sw;
-   for(int x=0;x<dw;x++)drow[x]=srow[(int)((int64_t)x*sw/dw)];
+   const uint32_t *srow=(const uint32_t *)src+(size_t)sy*(size_t)sw;
+   if(sw==dw)memcpy(drow,srow,(size_t)dw*4u);
+   else if(sx_lut)cpu_stretch_row_u32(drow,srow,sx_lut,dw);
+   else for(int x=0;x<dw;x++)drow[x]=srow[(int)((int64_t)x*sw/dw)];
   }else if(fmt==2){
-   const uint32_t *srow=(const uint32_t *)src+(size_t)sy*sw;
-   for(int x=0;x<dw;x++)drow[x]=swizzle_argb(srow[(int)((int64_t)x*sw/dw)])|0xff000000u;
+   const uint32_t *srow=(const uint32_t *)src+(size_t)sy*(size_t)sw;
+   if(sw==dw)for(int x=0;x<dw;x++)drow[x]=swizzle_argb(srow[x])|0xff000000u;
+   else for(int x=0;x<dw;x++)drow[x]=swizzle_argb(srow[sx_lut?sx_lut[x]:(int)((int64_t)x*sw/dw)])|0xff000000u;
   }else{
-   const uint32_t *srow=(const uint32_t *)src+(size_t)sy*sw;
-   for(int x=0;x<dw;x++)drow[x]=swizzle_argb(srow[(int)((int64_t)x*sw/dw)]);
+   const uint32_t *srow=(const uint32_t *)src+(size_t)sy*(size_t)sw;
+   if(sw==dw)swizzle_row_argb(drow,srow,(size_t)dw);
+   else for(int x=0;x<dw;x++)drow[x]=swizzle_argb(srow[sx_lut?sx_lut[x]:(int)((int64_t)x*sw/dw)]);
   }
+  prev_sy=sy;
+  prev_drow=drow;
  }
+ free(heap_lut);
 }
 static void cpu_copy_frame_rot(uint32_t *dst,int pw,int ph,const uint8_t *src,int sw,int sh,int fmt,int rot){
  if(rot!=1&&rot!=3){
   cpu_copy_frame(dst,pw,ph,src,sw,sh,fmt);
   return;
+ }
+ if(pw<=0||ph<=0||sw<=0||sh<=0)return;
+ int stack_sx[4096],stack_sy[4096];
+ int *heap_sx=NULL,*heap_sy=NULL;
+ int *sx_lut=(ph<=4096)?stack_sx:(heap_sx=malloc((size_t)ph*sizeof(int)));
+ int *sy_lut=(pw<=4096)?stack_sy:(heap_sy=malloc((size_t)pw*sizeof(int)));
+ if(sx_lut){
+  for(int dy=0;dy<ph;dy++)sx_lut[dy]=(rot==1)?(int)((int64_t)dy*sw/ph):(int)((int64_t)(ph-1-dy)*sw/ph);
+ }
+ if(sy_lut){
+  for(int dx=0;dx<pw;dx++)sy_lut[dx]=(rot==1)?(int)((int64_t)(pw-1-dx)*sh/pw):(int)((int64_t)dx*sh/pw);
  }
  if(fmt==SD_HAL_PIXEL_FORMAT_YV12){
   int y_stride=(sw+15)&~15;
@@ -789,15 +1585,16 @@ static void cpu_copy_frame_rot(uint32_t *dst,int pw,int ph,const uint8_t *src,in
   const uint8_t *v_plane=y_plane+(size_t)y_stride*(size_t)sh;
   const uint8_t *u_plane=v_plane+(size_t)c_stride*(size_t)ch;
   for(int dy=0;dy<ph;dy++){
-   int sx=(rot==1)?(int)((int64_t)dy*sw/ph):(int)((int64_t)(ph-1-dy)*sw/ph);
+   int sx=sx_lut?sx_lut[dy]:((rot==1)?(int)((int64_t)dy*sw/ph):(int)((int64_t)(ph-1-dy)*sw/ph));
    int cx=sx>>1;
-   uint32_t *drow=dst+(size_t)dy*pw;
+   uint32_t *drow=dst+(size_t)dy*(size_t)pw;
    for(int dx=0;dx<pw;dx++){
-    int sy=(rot==1)?(int)((int64_t)(pw-1-dx)*sh/pw):(int)((int64_t)dx*sh/pw);
+    int sy=sy_lut?sy_lut[dx]:((rot==1)?(int)((int64_t)(pw-1-dx)*sh/pw):(int)((int64_t)dx*sh/pw));
     int cy=sy>>1;
     drow[dx]=yuv_to_argb8888(y_plane[(size_t)sy*y_stride+sx],u_plane[(size_t)cy*c_stride+cx],v_plane[(size_t)cy*c_stride+cx]);
    }
   }
+  free(heap_sx);free(heap_sy);
   return;
  }
  if(fmt==SD_HAL_PIXEL_FORMAT_YCrCb_420_SP||fmt==SD_HAL_PIXEL_FORMAT_YCbCr_420_SP){
@@ -806,11 +1603,11 @@ static void cpu_copy_frame_rot(uint32_t *dst,int pw,int ph,const uint8_t *src,in
   const uint8_t *uv_plane=y_plane+(size_t)y_stride*(size_t)sh;
   int nv21=(fmt==SD_HAL_PIXEL_FORMAT_YCrCb_420_SP);
   for(int dy=0;dy<ph;dy++){
-   int sx=(rot==1)?(int)((int64_t)dy*sw/ph):(int)((int64_t)(ph-1-dy)*sw/ph);
+   int sx=sx_lut?sx_lut[dy]:((rot==1)?(int)((int64_t)dy*sw/ph):(int)((int64_t)(ph-1-dy)*sw/ph));
    int cx=(sx>>1)<<1;
-   uint32_t *drow=dst+(size_t)dy*pw;
+   uint32_t *drow=dst+(size_t)dy*(size_t)pw;
    for(int dx=0;dx<pw;dx++){
-    int sy=(rot==1)?(int)((int64_t)(pw-1-dx)*sh/pw):(int)((int64_t)dx*sh/pw);
+    int sy=sy_lut?sy_lut[dx]:((rot==1)?(int)((int64_t)(pw-1-dx)*sh/pw):(int)((int64_t)dx*sh/pw));
     int cy=sy>>1;
     const uint8_t *uvrow=uv_plane+(size_t)cy*y_stride;
     int u=nv21?uvrow[cx+1]:uvrow[cx];
@@ -818,41 +1615,40 @@ static void cpu_copy_frame_rot(uint32_t *dst,int pw,int ph,const uint8_t *src,in
     drow[dx]=yuv_to_argb8888(y_plane[(size_t)sy*y_stride+sx],u,v);
    }
   }
+  free(heap_sx);free(heap_sy);
   return;
  }
  for(int dy=0;dy<ph;dy++){
-  int sx=(rot==1)?(int)((int64_t)dy*sw/ph):(int)((int64_t)(ph-1-dy)*sw/ph);
-  uint32_t *drow=dst+(size_t)dy*pw;
+  int sx=sx_lut?sx_lut[dy]:((rot==1)?(int)((int64_t)dy*sw/ph):(int)((int64_t)(ph-1-dy)*sw/ph));
+  uint32_t *drow=dst+(size_t)dy*(size_t)pw;
   if(fmt==4){
    const uint16_t *s16=(const uint16_t *)src;
    for(int dx=0;dx<pw;dx++){
-    int sy=(rot==1)?(int)((int64_t)(pw-1-dx)*sh/pw):(int)((int64_t)dx*sh/pw);
+    int sy=sy_lut?sy_lut[dx]:((rot==1)?(int)((int64_t)(pw-1-dx)*sh/pw):(int)((int64_t)dx*sh/pw));
     uint32_t v=s16[(size_t)sy*sw+sx];
-    uint32_t r=((v>>11)&31u)*255u/31u;
-    uint32_t g=((v>>5)&63u)*255u/63u;
-    uint32_t b=(v&31u)*255u/31u;
-    drow[dx]=0xff000000u|(r<<16)|(g<<8)|b;
+    drow[dx]=0xff000000u|((((v>>11)&31u)*255u/31u)<<16)|((((v>>5)&63u)*255u/63u)<<8)|((v&31u)*255u/31u);
    }
   }else if(fmt==5){
    const uint32_t *s32=(const uint32_t *)src;
    for(int dx=0;dx<pw;dx++){
-    int sy=(rot==1)?(int)((int64_t)(pw-1-dx)*sh/pw):(int)((int64_t)dx*sh/pw);
+    int sy=sy_lut?sy_lut[dx]:((rot==1)?(int)((int64_t)(pw-1-dx)*sh/pw):(int)((int64_t)dx*sh/pw));
     drow[dx]=s32[(size_t)sy*sw+sx];
    }
   }else if(fmt==2){
    const uint32_t *s32=(const uint32_t *)src;
    for(int dx=0;dx<pw;dx++){
-    int sy=(rot==1)?(int)((int64_t)(pw-1-dx)*sh/pw):(int)((int64_t)dx*sh/pw);
+    int sy=sy_lut?sy_lut[dx]:((rot==1)?(int)((int64_t)(pw-1-dx)*sh/pw):(int)((int64_t)dx*sh/pw));
     drow[dx]=swizzle_argb(s32[(size_t)sy*sw+sx])|0xff000000u;
    }
   }else{
    const uint32_t *s32=(const uint32_t *)src;
    for(int dx=0;dx<pw;dx++){
-    int sy=(rot==1)?(int)((int64_t)(pw-1-dx)*sh/pw):(int)((int64_t)dx*sh/pw);
+    int sy=sy_lut?sy_lut[dx]:((rot==1)?(int)((int64_t)(pw-1-dx)*sh/pw):(int)((int64_t)dx*sh/pw));
     drow[dx]=swizzle_argb(s32[(size_t)sy*sw+sx]);
    }
   }
  }
+ free(heap_sx);free(heap_sy);
 }
 static int cpu_alloc_slot(struct color_buffer **slot_ptr,int w,int h){
  struct color_buffer *old=*slot_ptr;
@@ -903,31 +1699,140 @@ int sd_window_cpu_query(int id,int *w,int *h,int *fmt){
  pthread_mutex_unlock(&lock);
  return 0;
 }
+static int cpu_dmb_format_supported(int fmt){
+ return fmt==SD_HAL_PIXEL_FORMAT_YV12||fmt==SD_HAL_PIXEL_FORMAT_YCrCb_420_SP||fmt==1||fmt==2;
+}
 int sd_window_cpu_lock(int id,int *out_w,int *out_h,int *out_stride,int *out_fmt,void **out_bits){
  if(id<=0||!out_w||!out_h||!out_stride||!out_fmt||!out_bits)return -22;
  pthread_mutex_lock(&lock);
  if(teardown_requested||teardown_done){pthread_mutex_unlock(&lock);return -19;}
  struct gpu_layer *p=gpu_layer(id);
  if(!p||p->retired||p->color_layer||p->cpu_locked){pthread_mutex_unlock(&lock);return -22;}
- if(p->current&&p->current->state==SD_GPU_GEN_LIVE){pthread_mutex_unlock(&lock);return -16;}
+ if(p->current&&p->current->state==SD_GPU_GEN_LIVE){
+  static int logged_busy;
+  if(logged_busy<8){logged_busy++;fprintf(stderr,"SDSURFACEVIEW=cpu_lock_busy|id=%d|gen=%llu\n",id,(unsigned long long)p->current->gen);}
+  pthread_mutex_unlock(&lock);return -16;
+ }
  int w=p->cpu_geom_w>0?p->cpu_geom_w:(p->width>0?p->width:source_w);
  int h=p->cpu_geom_h>0?p->cpu_geom_h:(p->height>0?p->height:source_h);
  int fmt=p->cpu_format>0?p->cpu_format:1;
  if(w<1||h<1||w>8192||h>8192){pthread_mutex_unlock(&lock);return -22;}
- int stride=w;
+ int stride=w,c_stride=0;
  size_t need=0;
  if(fmt==SD_HAL_PIXEL_FORMAT_YV12){
   stride=(w+15)&~15;
-  int c_stride=((stride/2)+15)&~15;
+  c_stride=((stride/2)+15)&~15;
   int ch=(h+1)/2;
   need=(size_t)stride*(size_t)h+2u*(size_t)c_stride*(size_t)ch;
  }else if(fmt==SD_HAL_PIXEL_FORMAT_YCrCb_420_SP||fmt==SD_HAL_PIXEL_FORMAT_YCbCr_420_SP){
   stride=(w+15)&~15;
+  c_stride=stride;
   int ch=(h+1)/2;
   need=(size_t)stride*(size_t)(h+ch);
  }else{
   size_t bpp=(fmt==4)?2u:4u;
   need=(size_t)w*(size_t)h*bpp;
+ }
+ /* Prefer zero-copy gralloc DroidMediaBuffer on libhybris hosts when EGL is active/eligible
+  * and a free ring slot is available (layout verified against Android stride contract). */
+ int try_dmb=(hardware_mode()&&!p->cpu_egl_failed&&!p->cpu_shm[0]&&!p->cpu_shm[1]&&
+              cpu_dmb_format_supported(fmt)&&
+              !(p->cpu_dmb_fail_w==w&&p->cpu_dmb_fail_h==h&&p->cpu_dmb_fail_fmt==fmt)&&
+              cpu_dmb_ready());
+ if(try_dmb){
+  int slot=-1;
+  void *existing=NULL;
+  void *reap_buf=NULL;
+  int wake_stale=0;
+  for(int i=0;i<SD_CPU_DMB_SLOTS;i++){
+   if(i==p->cpu_dmb_ready_slot||i==p->cpu_dmb_present_slot||p->cpu_dmb[i].sync!=NULL)continue;
+   if(p->cpu_dmb[i].stale){wake_stale=1;continue;}
+   if(p->cpu_dmb[i].buf&&(p->cpu_dmb[i].w!=w||p->cpu_dmb[i].h!=h||p->cpu_dmb[i].fmt!=fmt)){
+    if(!p->cpu_dmb[i].img&&!p->cpu_dmb[i].tex){
+     reap_buf=p->cpu_dmb[i].buf;
+     memset(&p->cpu_dmb[i],0,sizeof(p->cpu_dmb[i]));
+     slot=i;existing=NULL;break;
+    }else{
+     p->cpu_dmb[i].stale=1;p->cpu_dmb[i].valid=0;wake_stale=1;continue;
+    }
+   }
+   slot=i;existing=p->cpu_dmb[i].buf;break;
+  }
+  if(slot>=0){
+   p->cpu_layer=1;
+   p->cpu_locked=1;
+   p->cpu_dmb_locked_slot=slot;
+   pthread_mutex_unlock(&lock);
+   if(reap_buf)g_cpu_dmb.destroy(reap_buf);
+   void *buf=existing;
+   int created_new=0;
+   if(!buf){
+    buf=g_cpu_dmb.create((uint32_t)w,(uint32_t)h,(uint32_t)fmt);
+    created_new=(buf!=NULL);
+   }
+   void *mapped=NULL;
+   int locked_ok=0;
+   if(buf){
+    if(fmt==SD_HAL_PIXEL_FORMAT_YV12||fmt==SD_HAL_PIXEL_FORMAT_YCrCb_420_SP){
+     sd_dm_ycbcr_t yuv={0};
+     if(g_cpu_dmb.lock_ycbcr(buf,2 /* WRITE */,&yuv)&&yuv.y&&yuv.cb&&yuv.cr){
+      int ch=(h+1)/2;
+      int ok=0;
+      if(fmt==SD_HAL_PIXEL_FORMAT_YV12){
+       ok=((int)yuv.ystride==stride&&(int)yuv.cstride==c_stride&&yuv.chroma_step==1&&
+           (uint8_t*)yuv.cr==(uint8_t*)yuv.y+(size_t)stride*(size_t)h&&
+           (uint8_t*)yuv.cb==(uint8_t*)yuv.cr+(size_t)c_stride*(size_t)ch);
+      }else{
+       ok=((int)yuv.ystride==stride&&(int)yuv.cstride==stride&&yuv.chroma_step==2&&
+           (uint8_t*)yuv.cr==(uint8_t*)yuv.y+(size_t)stride*(size_t)h&&
+           (uint8_t*)yuv.cb==(uint8_t*)yuv.cr+1);
+      }
+      if(ok){mapped=yuv.y;locked_ok=1;}
+      else g_cpu_dmb.unlock(buf);
+     }
+    }else{
+     sd_dm_buf_info_t info={0};
+     g_cpu_dmb.get_info(buf,&info);
+     if(info.width==(uint32_t)w&&info.height==(uint32_t)h&&info.stride==(uint32_t)w){
+      mapped=g_cpu_dmb.lock(buf,2 /* WRITE */);
+      locked_ok=(mapped!=NULL);
+     }
+    }
+   }
+   pthread_mutex_lock(&lock);
+   p=find_gpu_layer(id);
+   if(!p||p->retired||teardown_requested||teardown_done||p->cpu_dmb_locked_slot!=slot){
+    if(p&&p->cpu_dmb_locked_slot==slot){p->cpu_dmb_locked_slot=-1;p->cpu_locked=0;}
+    pthread_mutex_unlock(&lock);
+    if(locked_ok)g_cpu_dmb.unlock(buf);
+    if(created_new&&buf)g_cpu_dmb.destroy(buf);
+    return (teardown_requested||teardown_done)?-19:-22;
+   }
+   if(locked_ok){
+    p->cpu_dmb[slot].buf=buf;
+    p->cpu_dmb[slot].w=w;p->cpu_dmb[slot].h=h;p->cpu_dmb[slot].fmt=fmt;
+    p->cpu_dmb[slot].stride=stride;p->cpu_dmb[slot].c_stride=c_stride;
+    p->cpu_dmb[slot].stale=0;p->cpu_dmb[slot].valid=0;
+    p->cpu_locked_w=w;p->cpu_locked_h=h;p->cpu_locked_fmt=fmt;
+    *out_w=w;*out_h=h;*out_stride=stride;*out_fmt=fmt;*out_bits=mapped;
+    pthread_mutex_unlock(&lock);
+    return 0;
+   }
+   p->cpu_dmb_locked_slot=-1;
+   p->cpu_locked=0;
+   p->cpu_dmb_fail_w=w;p->cpu_dmb_fail_h=h;p->cpu_dmb_fail_fmt=fmt;
+   if(created_new&&buf){
+    pthread_mutex_unlock(&lock);
+    g_cpu_dmb.destroy(buf);
+    pthread_mutex_lock(&lock);
+    p=find_gpu_layer(id);
+    if(!p||p->retired||teardown_requested||teardown_done||p->cpu_locked){
+     pthread_mutex_unlock(&lock);return -22;
+    }
+   }
+  }else if(wake_stale){
+   p->pending=1;
+  }
  }
  if(p->cpu_staging_cap<need){
   uint8_t *buf=realloc(p->cpu_staging,need);
@@ -936,6 +1841,7 @@ int sd_window_cpu_lock(int id,int *out_w,int *out_h,int *out_stride,int *out_fmt
  }
  p->cpu_layer=1;
  p->cpu_locked=1;
+ p->cpu_dmb_locked_slot=-1;
  p->cpu_locked_w=w;p->cpu_locked_h=h;p->cpu_locked_fmt=fmt;
  *out_w=w;*out_h=h;*out_stride=stride;*out_fmt=fmt;*out_bits=p->cpu_staging;
  pthread_mutex_unlock(&lock);
@@ -945,11 +1851,38 @@ int sd_window_cpu_post(int id){
  if(id<=0)return -22;
  pthread_mutex_lock(&lock);
  struct gpu_layer *p=find_gpu_layer(id);
- if(!p||!p->cpu_locked||!p->cpu_staging){pthread_mutex_unlock(&lock);return -22;}
+ if(!p||!p->cpu_locked){pthread_mutex_unlock(&lock);return -22;}
+ if(p->cpu_dmb_locked_slot>=0){
+  int slot=p->cpu_dmb_locked_slot;
+  void *buf=p->cpu_dmb[slot].buf;
+  pthread_mutex_unlock(&lock);
+  if(buf&&g_cpu_dmb.ready)g_cpu_dmb.unlock(buf);
+  pthread_mutex_lock(&lock);
+  p=find_gpu_layer(id);
+  if(!p){pthread_mutex_unlock(&lock);return -22;}
+  p->cpu_dmb_locked_slot=-1;
+  p->cpu_locked=0;
+  if(!p->retired&&!teardown_requested&&!teardown_done&&!p->cpu_dmb[slot].stale&&p->cpu_dmb[slot].buf==buf){
+   p->cpu_dmb[slot].valid=1;
+   p->cpu_dmb_ready_slot=slot;
+   p->cpu_ready_is_dmb=1;
+   p->cpu_ready_w=p->cpu_locked_w;p->cpu_ready_h=p->cpu_locked_h;p->cpu_ready_fmt=p->cpu_locked_fmt;
+   p->cpu_frame_pending=1;
+   p->pending=1;
+  }else{
+   p->cpu_dmb[slot].stale=1;
+   p->pending=1;
+  }
+  pthread_mutex_unlock(&lock);
+  wake_host();
+  return 0;
+ }
+ if(!p->cpu_staging){pthread_mutex_unlock(&lock);return -22;}
  uint8_t *tmp=p->cpu_ready;size_t tmp_cap=p->cpu_ready_cap;
  p->cpu_ready=p->cpu_staging;p->cpu_ready_cap=p->cpu_staging_cap;
  p->cpu_staging=tmp;p->cpu_staging_cap=tmp_cap;
  p->cpu_ready_w=p->cpu_locked_w;p->cpu_ready_h=p->cpu_locked_h;p->cpu_ready_fmt=p->cpu_locked_fmt;
+ p->cpu_ready_is_dmb=0;
  p->cpu_locked=0;
  p->cpu_frame_pending=1;
  p->pending=1;
@@ -986,11 +1919,16 @@ static void apply_opaque_region_locked(struct wl_surface *s,int opaque,int w,int
 static int color_present(struct gpu_layer *p){
  if(p->width<1||p->height<1||p->width>8192||p->height>8192)return -1;
  int rot=atomic_load_explicit(&display_rotation,memory_order_acquire);
- int px=0,py=0,pw=0,ph=0;
- logical_rect_to_phys(rot,p->x,p->y,p->width,p->height,&px,&py,&pw,&ph);
- p->phys_x=px;p->phys_y=py;p->phys_w=pw;p->phys_h=ph;
+ int eff_dw=p->disp_w>0?p->disp_w:p->width;
+ int eff_dh=p->disp_h>0?p->disp_h:p->height;
+ int px=0,py=0,disp_pw=0,disp_ph=0,bpx=0,bpy=0,buf_pw=0,buf_ph=0;
+ logical_rect_to_phys(rot,p->x,p->y,eff_dw,eff_dh,&px,&py,&disp_pw,&disp_ph);
+ logical_rect_to_phys(rot,p->x,p->y,p->width,p->height,&bpx,&bpy,&buf_pw,&buf_ph);
+ p->phys_x=px;p->phys_y=py;p->phys_w=disp_pw;p->phys_h=disp_ph;
+ int alloc_w=viewporter?buf_pw:disp_pw;
+ int alloc_h=viewporter?buf_ph:disp_ph;
  struct color_buffer *b=calloc(1,sizeof(*b));if(!b)return -1;
- b->width=pw;b->height=ph;b->size=(size_t)b->width*b->height*4;
+ b->width=alloc_w;b->height=alloc_h;b->size=(size_t)b->width*b->height*4;
  int fd=memfd_create("saildroid-solid-layer",MFD_CLOEXEC);if(fd<0){free(b);return -1;}
  if(ftruncate(fd,b->size)<0){close(fd);free(b);return -1;}
  b->pixels=mmap(NULL,b->size,PROT_READ|PROT_WRITE,MAP_SHARED,fd,0);if(b->pixels==MAP_FAILED){close(fd);free(b);return -1;}
@@ -999,42 +1937,392 @@ static int color_present(struct gpu_layer *p){
  wl_buffer_add_listener(b->buffer,&color_buffer_listener,b);for(size_t i=0;i<b->size/4;i++)b->pixels[i]=p->color;
  if(!p->surface){p->surface=wl_compositor_create_surface(compositor);set_empty_input_region(p->surface);p->subsurface=wl_subcompositor_get_subsurface(subcompositor,p->surface,surface);p->stack_order=++gpu_stack_order;wl_subsurface_set_desync(p->subsurface);int show_color=p->visible&&gpu_parent_mapped;wl_subsurface_set_position(p->subsurface,show_color?px:-4*source_w,show_color?py:-4*source_h);}
  color_buffer_drop(p);p->color_buffer=b;b->current=1;b->busy=1;
- wl_surface_attach(p->surface,b->buffer,0,0);wl_surface_damage(p->surface,0,0,b->width,b->height);wl_surface_commit(p->surface);p->color_pending=0;p->color_frames++;
- fprintf(stderr,"SDSURFACEVIEW=color_shm|id=%d|frame=%u|size=%dx%d|egl_queue=false\n",p->id,p->color_frames,b->width,b->height);return 0;
+ (void)apply_viewport_locked(p->surface,&p->viewport,&p->vp_w,&p->vp_h,b->width,b->height,disp_pw,disp_ph);
+ wl_surface_attach(p->surface,b->buffer,0,0);wl_surface_damage(p->surface,0,0,disp_pw,disp_ph);wl_surface_commit(p->surface);p->color_pending=0;p->color_frames++;
+ fprintf(stderr,"SDSURFACEVIEW=color_shm|id=%d|frame=%u|size=%dx%d|disp=%dx%d|z=%d|pos=%d,%d|vis=%d|egl_queue=false\n",p->id,p->color_frames,b->width,b->height,disp_pw,disp_ph,p->z,px,py,p->visible);return 0;
 }
-static int cpu_present(struct gpu_layer *p){
- if(p->width<1||p->height<1||p->width>8192||p->height>8192||!p->cpu_ready||p->cpu_ready_w<1||p->cpu_ready_h<1)return -1;
- int slot=-1;
- for(int i=0;i<2;i++){if(!p->cpu_shm[i]||!p->cpu_shm[i]->busy){slot=i;break;}}
- if(slot<0)return 1; /* compositor still holds both slots; release callback will wake */
+static void cpu_egl_upload_plane(unsigned *tex_slot,int *tw,int *th,int *tfmt,
+                                 unsigned unit,unsigned gl_fmt,unsigned gl_type,
+                                 int w,int h,const void *data){
+ if(!*tex_slot){
+  g_cpu_egl.glGenTextures(1,tex_slot);
+  g_cpu_egl.glActiveTexture(0x84C0+unit);
+  g_cpu_egl.glBindTexture(0x0DE1,*tex_slot);
+  g_cpu_egl.glTexParameteri(0x0DE1,0x2801,0x2601);
+  g_cpu_egl.glTexParameteri(0x0DE1,0x2800,0x2601);
+  g_cpu_egl.glTexParameteri(0x0DE1,0x2802,0x812F);
+  g_cpu_egl.glTexParameteri(0x0DE1,0x2803,0x812F);
+ }else{
+  g_cpu_egl.glActiveTexture(0x84C0+unit);
+  g_cpu_egl.glBindTexture(0x0DE1,*tex_slot);
+ }
+ int key=(int)((gl_fmt<<16)^(gl_type&0xffff));
+ if(*tw!=w||*th!=h||*tfmt!=key){
+  g_cpu_egl.glTexImage2D(0x0DE1,0,(int)gl_fmt,w,h,0,gl_fmt,gl_type,data);
+  *tw=w;*th=h;*tfmt=key;
+ }else{
+  g_cpu_egl.glTexSubImage2D(0x0DE1,0,0,0,w,h,gl_fmt,gl_type,data);
+ }
+}
+static int cpu_present_egl_locked(int layer_id){
+ struct gpu_layer *p=find_gpu_layer(layer_id);
+ if(!p||p->retired||!p->cpu_layer||p->width<1||p->height<1||p->width>8192||p->height>8192)return -1;
+ cpu_egl_cleanup_stale_slots(p,0);
+ p=find_gpu_layer(layer_id);
+ if(!p||p->retired||!p->cpu_layer)return -1;
+ int use_dmb=0,dmb_slot=-1,sw=0,sh=0,fmt=0,re_present=0;
+ uint8_t *src_buf=NULL;
+ if(p->cpu_ready_is_dmb&&p->cpu_dmb_ready_slot>=0&&p->cpu_dmb[p->cpu_dmb_ready_slot].valid){
+  use_dmb=1;dmb_slot=p->cpu_dmb_ready_slot;
+  sw=p->cpu_dmb[dmb_slot].w;sh=p->cpu_dmb[dmb_slot].h;fmt=p->cpu_dmb[dmb_slot].fmt;
+ }else if(!p->cpu_ready_is_dmb&&p->cpu_ready&&p->cpu_ready_w>0&&p->cpu_ready_h>0){
+  use_dmb=0;src_buf=p->cpu_ready;
+  sw=p->cpu_ready_w;sh=p->cpu_ready_h;fmt=p->cpu_ready_fmt;
+ }else if(p->cpu_present_is_dmb&&p->cpu_dmb_present_slot>=0&&p->cpu_dmb[p->cpu_dmb_present_slot].valid){
+  use_dmb=1;dmb_slot=p->cpu_dmb_present_slot;re_present=1;
+  sw=p->cpu_dmb[dmb_slot].w;sh=p->cpu_dmb[dmb_slot].h;fmt=p->cpu_dmb[dmb_slot].fmt;
+ }else if(!p->cpu_present_is_dmb&&p->cpu_present_buf&&p->cpu_present_w>0&&p->cpu_present_h>0){
+  use_dmb=0;src_buf=p->cpu_present_buf;re_present=1;
+  sw=p->cpu_present_w;sh=p->cpu_present_h;fmt=p->cpu_present_fmt;
+ }else{
+  return -1;
+ }
  int rot=atomic_load_explicit(&display_rotation,memory_order_acquire);
- int px=0,py=0,pw=0,ph=0;
- logical_rect_to_phys(rot,p->x,p->y,p->width,p->height,&px,&py,&pw,&ph);
- p->phys_x=px;p->phys_y=py;p->phys_w=pw;p->phys_h=ph;
- if(cpu_alloc_slot(&p->cpu_shm[slot],pw,ph)!=0)return -1;
- struct color_buffer *b=p->cpu_shm[slot];
- cpu_copy_frame_rot(b->pixels,b->width,b->height,p->cpu_ready,p->cpu_ready_w,p->cpu_ready_h,p->cpu_ready_fmt,rot);
+ int eff_dw=p->disp_w>0?p->disp_w:p->width;
+ int eff_dh=p->disp_h>0?p->disp_h:p->height;
+ int px=0,py=0,disp_pw=0,disp_ph=0;
+ logical_rect_to_phys(rot,p->x,p->y,eff_dw,eff_dh,&px,&py,&disp_pw,&disp_ph);
+ int prev_pw=p->phys_w,prev_ph=p->phys_h;
+ p->phys_x=px;p->phys_y=py;p->phys_w=disp_pw;p->phys_h=disp_ph;
+ int src_pw=(rot==1||rot==3)?sh:sw;
+ int src_ph=(rot==1||rot==3)?sw:sh;
+ int alloc_w=(viewporter&&src_pw>0&&src_pw<disp_pw)?src_pw:disp_pw;
+ int alloc_h=(viewporter&&src_ph>0&&src_ph<disp_ph)?src_ph:disp_ph;
  int created=0;
  if(!p->surface){
   p->surface=wl_compositor_create_surface(compositor);
-  if(!p->surface)return -1;
+  if(!p->surface)return -2;
   set_empty_input_region(p->surface);
   p->subsurface=wl_subcompositor_get_subsurface(subcompositor,p->surface,surface);
-  if(!p->subsurface){wl_surface_destroy(p->surface);p->surface=NULL;return -1;}
+  if(!p->subsurface){wl_surface_destroy(p->surface);p->surface=NULL;return -2;}
   p->stack_order=++gpu_stack_order;
   wl_subsurface_set_desync(p->subsurface);
   wl_subsurface_set_position(p->subsurface,p->visible?px:-4*source_w,p->visible?py:-4*source_h);
   created=1;
  }
- b->busy=1;
- wl_surface_attach(p->surface,b->buffer,0,0);
- wl_surface_damage(p->surface,0,0,b->width,b->height);
- wl_surface_commit(p->surface);
+ int is_opaque=p->opaque||fmt==2||fmt==4||
+               fmt==SD_HAL_PIXEL_FORMAT_YV12||
+               fmt==SD_HAL_PIXEL_FORMAT_YCrCb_420_SP||
+               fmt==SD_HAL_PIXEL_FORMAT_YCbCr_420_SP;
+ if(created||prev_pw!=disp_pw||prev_ph!=disp_ph){
+  apply_opaque_region_locked(p->surface,is_opaque,disp_pw,disp_ph);
+ }
+ if(p->cpu_egl_win&&(p->cpu_buf_w!=alloc_w||p->cpu_buf_h!=alloc_h)){
+  void (*resize)(void*,int,int,int,int)=cached_wl_egl_window_resize();
+  if(resize)resize(p->cpu_egl_win,alloc_w,alloc_h,0,0);
+ }
+ (void)apply_viewport_locked(p->surface,&p->viewport,&p->vp_w,&p->vp_h,alloc_w,alloc_h,disp_pw,disp_ph);
+ if(!re_present){
+  if(use_dmb){
+   p->cpu_dmb_present_slot=dmb_slot;
+   p->cpu_dmb_ready_slot=-1;
+   p->cpu_ready_is_dmb=0;
+   p->cpu_present_is_dmb=1;
+   p->cpu_ready_w=0;p->cpu_ready_h=0;p->cpu_ready_fmt=0;
+   p->cpu_present_w=sw;p->cpu_present_h=sh;p->cpu_present_fmt=fmt;
+  }else{
+   size_t src_cap=p->cpu_ready_cap;
+   p->cpu_ready=p->cpu_present_buf;p->cpu_ready_cap=p->cpu_present_cap;
+   p->cpu_ready_w=0;p->cpu_ready_h=0;p->cpu_ready_fmt=0;
+   p->cpu_present_buf=src_buf;p->cpu_present_cap=src_cap;
+   p->cpu_present_w=sw;p->cpu_present_h=sh;p->cpu_present_fmt=fmt;
+   p->cpu_present_is_dmb=0;
+  }
+ }
+ p->cpu_presenting=1;
  p->cpu_frame_pending=0;
+ struct wl_display *wd=display;
+ struct wl_surface *ws=p->surface;
+ void *ewin=p->cpu_egl_win;
+ void *esurf=p->cpu_egl_surf;
+ void *dmb_buf=use_dmb?p->cpu_dmb[dmb_slot].buf:NULL;
+ void *dmb_img=use_dmb?p->cpu_dmb[dmb_slot].img:NULL;
+ unsigned dmb_tex=use_dmb?p->cpu_dmb[dmb_slot].tex:0;
+ void *dmb_old_sync=use_dmb?p->cpu_dmb[dmb_slot].sync:NULL;
+ if(use_dmb)p->cpu_dmb[dmb_slot].sync=NULL;
+ void *other_syncs[SD_CPU_DMB_SLOTS]={0};
+ for(int i=0;i<SD_CPU_DMB_SLOTS;i++){
+  if(i!=dmb_slot&&p->cpu_dmb[i].sync){other_syncs[i]=p->cpu_dmb[i].sync;p->cpu_dmb[i].sync=NULL;}
+ }
+ unsigned tex[3]={p->cpu_egl_tex[0],p->cpu_egl_tex[1],p->cpu_egl_tex[2]};
+ int tw[3]={p->cpu_egl_tex_w[0],p->cpu_egl_tex_w[1],p->cpu_egl_tex_w[2]};
+ int th[3]={p->cpu_egl_tex_h[0],p->cpu_egl_tex_h[1],p->cpu_egl_tex_h[2]};
+ int tfmt[3]={p->cpu_egl_tex_fmt[0],p->cpu_egl_tex_fmt[1],p->cpu_egl_tex_fmt[2]};
+ pthread_mutex_unlock(&lock);
+
+ int ok=0,used_dmb_mode=0,new_surf=0;
+ void *new_sync=NULL;
+ if(cpu_egl_init_display(wd)){
+  if(!ewin){
+   void *(*create_win)(struct wl_surface*,int,int)=cached_wl_egl_window_create();
+   ewin=create_win?create_win(ws,alloc_w,alloc_h):NULL;
+  }
+  if(ewin&&!esurf){
+   esurf=g_cpu_egl.create_window_surface(g_cpu_egl.dpy,g_cpu_egl.cfg,ewin,NULL);
+   new_surf=(esurf!=NULL);
+  }
+  if(esurf){
+   int need_mc=new_surf||!g_cpu_egl.get_current_surface||(g_cpu_egl.get_current_surface(0x3059)!=esurf);
+   if(!need_mc||g_cpu_egl.make_current(g_cpu_egl.dpy,esurf,esurf,g_cpu_egl.ctx)){
+    if(new_surf&&g_cpu_egl.swap_interval)g_cpu_egl.swap_interval(g_cpu_egl.dpy,0);
+    if(cpu_egl_ensure_shaders()){
+     if(dmb_old_sync)cpu_egl_wait_and_destroy_sync(dmb_old_sync);
+     g_cpu_egl.glViewport(0,0,alloc_w,alloc_h);
+     g_cpu_egl.glDisable(0x0BE2);g_cpu_egl.glDisable(0x0B71);
+     g_cpu_egl.glDisable(0x0C11);g_cpu_egl.glDisable(0x0B44);
+     static const float kQuad[]={-1.f,-1.f, 1.f,-1.f, -1.f,1.f, 1.f,1.f};
+     if(use_dmb&&dmb_buf&&g_cpu_egl.prog_oes){
+      if(!dmb_img)dmb_img=g_cpu_egl.create_native_image(g_cpu_egl.dpy,dmb_buf);
+      if(dmb_img){
+       if(!dmb_tex){
+        g_cpu_egl.glGenTextures(1,&dmb_tex);
+        g_cpu_egl.glActiveTexture(0x84C0);
+        g_cpu_egl.glBindTexture(0x8D65,dmb_tex);
+        g_cpu_egl.glTexParameteri(0x8D65,0x2801,0x2601);
+        g_cpu_egl.glTexParameteri(0x8D65,0x2800,0x2601);
+        g_cpu_egl.glTexParameteri(0x8D65,0x2802,0x812F);
+        g_cpu_egl.glTexParameteri(0x8D65,0x2803,0x812F);
+       }else{
+        g_cpu_egl.glActiveTexture(0x84C0);
+        g_cpu_egl.glBindTexture(0x8D65,dmb_tex);
+       }
+       g_cpu_egl.glEGLImageTarget(0x8D65,dmb_img);
+       g_cpu_egl.glUseProgram(g_cpu_egl.prog_oes);
+       g_cpu_egl.glUniform1i(g_cpu_egl.oes_rot,rot);
+       g_cpu_egl.glUniform1i(g_cpu_egl.oes_tex,0);
+       g_cpu_egl.glUniform1f(g_cpu_egl.oes_opq,is_opaque?1.f:0.f);
+       g_cpu_egl.glEnableVAA((unsigned)g_cpu_egl.oes_pos);
+       g_cpu_egl.glVAP((unsigned)g_cpu_egl.oes_pos,2,0x1406,0,0,kQuad);
+       g_cpu_egl.glDrawArrays(5,0,4);
+       if(g_cpu_egl.create_sync&&g_cpu_egl.wait_sync&&g_cpu_egl.destroy_sync){
+        new_sync=g_cpu_egl.create_sync(g_cpu_egl.dpy,0x30F9 /* EGL_SYNC_FENCE_KHR */,NULL);
+       }else{
+        g_cpu_egl.glFinish();
+       }
+       used_dmb_mode=1;
+       ok=1;
+      }
+     }
+     if(!ok){
+      const uint8_t *pixels=src_buf;
+      int mapped_ro=0;
+      if(!pixels&&use_dmb&&dmb_buf&&g_cpu_dmb.ready){
+       if(fmt==SD_HAL_PIXEL_FORMAT_YV12||fmt==SD_HAL_PIXEL_FORMAT_YCrCb_420_SP){
+        sd_dm_ycbcr_t yuv={0};
+        if(g_cpu_dmb.lock_ycbcr(dmb_buf,1 /* READ */,&yuv)&&yuv.y){pixels=yuv.y;mapped_ro=1;}
+       }else{
+        pixels=g_cpu_dmb.lock(dmb_buf,1 /* READ */);
+        mapped_ro=(pixels!=NULL);
+       }
+      }
+      if(pixels){
+       g_cpu_egl.glPixelStorei(0x0CF5 /* GL_UNPACK_ALIGNMENT */,1);
+       if(fmt==SD_HAL_PIXEL_FORMAT_YV12){
+        int ys=(sw+15)&~15,cs=((ys/2)+15)&~15,ch=(sh+1)/2,cw=(sw+1)/2;
+        const uint8_t *vp=pixels+(size_t)ys*(size_t)sh;
+        const uint8_t *up=vp+(size_t)cs*(size_t)ch;
+        cpu_egl_upload_plane(&tex[0],&tw[0],&th[0],&tfmt[0],0,0x1909,0x1401,ys,sh,pixels);
+        cpu_egl_upload_plane(&tex[1],&tw[1],&th[1],&tfmt[1],1,0x1909,0x1401,cs,ch,vp);
+        cpu_egl_upload_plane(&tex[2],&tw[2],&th[2],&tfmt[2],2,0x1909,0x1401,cs,ch,up);
+        g_cpu_egl.glUseProgram(g_cpu_egl.prog_yv12);
+        g_cpu_egl.glUniform1i(g_cpu_egl.yv_rot,rot);
+        g_cpu_egl.glUniform1i(g_cpu_egl.yv_sy,0);
+        g_cpu_egl.glUniform1i(g_cpu_egl.yv_sv,1);
+        g_cpu_egl.glUniform1i(g_cpu_egl.yv_su,2);
+        g_cpu_egl.glUniform4f(g_cpu_egl.yv_scy,(float)sw/(float)ys,0.5f/(float)ys,((float)sw-0.5f)/(float)ys,0.f);
+        g_cpu_egl.glUniform4f(g_cpu_egl.yv_scc,(float)cw/(float)cs,0.5f/(float)cs,((float)cw-0.5f)/(float)cs,0.f);
+        g_cpu_egl.glEnableVAA((unsigned)g_cpu_egl.yv_pos);
+        g_cpu_egl.glVAP((unsigned)g_cpu_egl.yv_pos,2,0x1406,0,0,kQuad);
+       }else if(fmt==SD_HAL_PIXEL_FORMAT_YCrCb_420_SP||fmt==SD_HAL_PIXEL_FORMAT_YCbCr_420_SP){
+        int ys=(sw+15)&~15,ch=(sh+1)/2,cw=(sw+1)/2,cs_px=ys/2;
+        const uint8_t *uvp=pixels+(size_t)ys*(size_t)sh;
+        cpu_egl_upload_plane(&tex[0],&tw[0],&th[0],&tfmt[0],0,0x1909,0x1401,ys,sh,pixels);
+        cpu_egl_upload_plane(&tex[1],&tw[1],&th[1],&tfmt[1],1,0x190A,0x1401,cs_px,ch,uvp);
+        g_cpu_egl.glUseProgram(g_cpu_egl.prog_nv);
+        g_cpu_egl.glUniform1i(g_cpu_egl.nv_rot,rot);
+        g_cpu_egl.glUniform1i(g_cpu_egl.nv_sy,0);
+        g_cpu_egl.glUniform1i(g_cpu_egl.nv_suv,1);
+        g_cpu_egl.glUniform4f(g_cpu_egl.nv_scy,(float)sw/(float)ys,0.5f/(float)ys,((float)sw-0.5f)/(float)ys,0.f);
+        g_cpu_egl.glUniform4f(g_cpu_egl.nv_scc,(float)cw/(float)cs_px,0.5f/(float)cs_px,((float)cw-0.5f)/(float)cs_px,0.f);
+        g_cpu_egl.glUniform1f(g_cpu_egl.nv_swap,(fmt==SD_HAL_PIXEL_FORMAT_YCrCb_420_SP)?1.f:0.f);
+        g_cpu_egl.glEnableVAA((unsigned)g_cpu_egl.nv_pos);
+        g_cpu_egl.glVAP((unsigned)g_cpu_egl.nv_pos,2,0x1406,0,0,kQuad);
+       }else{
+        unsigned glf=(fmt==4)?0x1907u:0x1908u;
+        unsigned glt=(fmt==4)?0x8363u:0x1401u;
+        int mode=0;
+        if(fmt==5)mode=is_opaque?3:2;
+        else if(is_opaque)mode=1;
+        cpu_egl_upload_plane(&tex[0],&tw[0],&th[0],&tfmt[0],0,glf,glt,sw,sh,pixels);
+        g_cpu_egl.glUseProgram(g_cpu_egl.prog_rgb);
+        g_cpu_egl.glUniform1i(g_cpu_egl.rgb_rot,rot);
+        g_cpu_egl.glUniform1i(g_cpu_egl.rgb_s,0);
+        g_cpu_egl.glUniform1i(g_cpu_egl.rgb_mode,mode);
+        g_cpu_egl.glEnableVAA((unsigned)g_cpu_egl.rgb_pos);
+        g_cpu_egl.glVAP((unsigned)g_cpu_egl.rgb_pos,2,0x1406,0,0,kQuad);
+       }
+       g_cpu_egl.glDrawArrays(5,0,4);
+       if(mapped_ro)g_cpu_dmb.unlock(dmb_buf);
+       ok=1;
+      }
+     }
+     if(ok){
+      ok=g_cpu_egl.swap_buffers(g_cpu_egl.dpy,esurf)!=0;
+     }
+    }
+   }
+  }
+ }
+ for(int i=0;i<SD_CPU_DMB_SLOTS;i++){
+  if(other_syncs[i])cpu_egl_wait_and_destroy_sync(other_syncs[i]);
+ }
+ pthread_mutex_lock(&lock);
+ p=find_gpu_layer(layer_id);
+ if(p){
+  p->cpu_presenting=0;
+  p->cpu_egl_win=ewin;
+  p->cpu_egl_surf=esurf;
+  for(int i=0;i<3;i++){p->cpu_egl_tex[i]=tex[i];p->cpu_egl_tex_w[i]=tw[i];p->cpu_egl_tex_h[i]=th[i];p->cpu_egl_tex_fmt[i]=tfmt[i];}
+  if(use_dmb&&dmb_slot>=0&&p->cpu_dmb[dmb_slot].buf==dmb_buf){
+   p->cpu_dmb[dmb_slot].img=dmb_img;
+   p->cpu_dmb[dmb_slot].tex=dmb_tex;
+   p->cpu_dmb[dmb_slot].sync=new_sync;
+   new_sync=NULL;
+  }
+  if(use_dmb&&!used_dmb_mode&&ok){
+   p->cpu_dmb_fail_w=sw;p->cpu_dmb_fail_h=sh;p->cpu_dmb_fail_fmt=fmt;
+  }
+ }
+ if(new_sync){
+  pthread_mutex_unlock(&lock);
+  cpu_egl_wait_and_destroy_sync(new_sync);
+  pthread_mutex_lock(&lock);
+  p=find_gpu_layer(layer_id);
+ }
+ if(!p||p->retired||!p->cpu_layer||teardown_requested||teardown_done){
+  if(p&&p->retired)cpu_egl_retire_locked(layer_id);
+  return -1;
+ }
+ if(!ok){
+  if(!esurf){
+   p->cpu_egl_failed=1;
+   if(ewin&&g_cpu_egl.wl_egl_destroy){g_cpu_egl.wl_egl_destroy(ewin);p->cpu_egl_win=NULL;}
+   if(!use_dmb&&src_buf&&p->cpu_present_buf==src_buf){
+    uint8_t *t=p->cpu_ready;size_t tc=p->cpu_ready_cap;
+    p->cpu_ready=p->cpu_present_buf;p->cpu_ready_cap=p->cpu_present_cap;
+    p->cpu_ready_w=sw;p->cpu_ready_h=sh;p->cpu_ready_fmt=fmt;p->cpu_ready_is_dmb=0;
+    p->cpu_present_buf=t;p->cpu_present_cap=tc;p->cpu_present_w=0;p->cpu_present_h=0;
+    return -2;
+   }
+  }
+  return -1;
+ }
+ p->cpu_egl_active=1;
+ p->cpu_buf_w=alloc_w;p->cpu_buf_h=alloc_h;
+ p->cpu_frames++;
+ int mode_id=used_dmb_mode?1:2;
+ if(p->cpu_frames==1||created||p->cpu_egl_logged_mode!=mode_id){
+  p->cpu_egl_logged_mode=mode_id;
+  fprintf(stderr,"SDSURFACEVIEW=%s|id=%d|frame=%u|src=%dx%d|dst=%dx%d|disp=%dx%d|fmt=%d|z=%d|pos=%d,%d|vis=%d|rot=%d|vp=%d\n",
+          used_dmb_mode?"cpu_dmb_egl":"cpu_tex_egl",
+          p->id,p->cpu_frames,sw,sh,alloc_w,alloc_h,disp_pw,disp_ph,fmt,p->z,px,py,p->visible,rot,viewporter?1:0);
+ }
+ return 0;
+}
+static int cpu_present(int layer_id){
+ struct gpu_layer *p=find_gpu_layer(layer_id);
+ if(!p||p->retired||!p->cpu_layer||p->width<1||p->height<1||p->width>8192||p->height>8192)return -1;
+ if(!p->cpu_egl_failed&&cpu_egl_enabled()&&!p->cpu_shm[0]&&!p->cpu_shm[1]&&hardware_mode()&&display){
+  int erc=cpu_present_egl_locked(layer_id);
+  if(erc!=-2)return erc;
+  p=find_gpu_layer(layer_id);
+  if(!p||p->retired||!p->cpu_layer)return -1;
+ }
+ if(!p->cpu_ready||p->cpu_ready_w<1||p->cpu_ready_h<1)return -1;
+ int slot=-1;
+ for(int i=0;i<2;i++){if(!p->cpu_shm[i]||!p->cpu_shm[i]->busy){slot=i;break;}}
+ if(slot<0)return 1; /* compositor still holds both slots; release callback will wake */
+ int rot=atomic_load_explicit(&display_rotation,memory_order_acquire);
+ int eff_dw=p->disp_w>0?p->disp_w:p->width;
+ int eff_dh=p->disp_h>0?p->disp_h:p->height;
+ int px=0,py=0,disp_pw=0,disp_ph=0;
+ logical_rect_to_phys(rot,p->x,p->y,eff_dw,eff_dh,&px,&py,&disp_pw,&disp_ph);
+ int prev_pw=p->phys_w,prev_ph=p->phys_h;
+ p->phys_x=px;p->phys_y=py;p->phys_w=disp_pw;p->phys_h=disp_ph;
+ int sw=p->cpu_ready_w,sh=p->cpu_ready_h,fmt=p->cpu_ready_fmt;
+ int src_pw=(rot==1||rot==3)?sh:sw;
+ int src_ph=(rot==1||rot==3)?sw:sh;
+ /* When wp_viewporter is available, keep wl_shm at source frame size instead of
+  * upscaling on CPU to layout size so the compositor scales bilinearly on GPU
+  * with ~2.5x lower shm bandwidth (720p -> 1142x2031: 3.7MB vs 9.3MB). */
+ int alloc_w=(viewporter&&src_pw>0&&src_pw<disp_pw)?src_pw:disp_pw;
+ int alloc_h=(viewporter&&src_ph>0&&src_ph<disp_ph)?src_ph:disp_ph;
+ if(cpu_alloc_slot(&p->cpu_shm[slot],alloc_w,alloc_h)!=0)return -1;
+ struct color_buffer *b=p->cpu_shm[slot];
+ uint32_t *dst_pixels=b->pixels;
+ int bw=b->width,bh=b->height;
+ b->busy=1; /* pin against concurrent drop while lock is released */
+ uint8_t *src_buf=p->cpu_ready;
+ size_t src_cap=p->cpu_ready_cap;
+ p->cpu_ready=p->cpu_present_buf;p->cpu_ready_cap=p->cpu_present_cap;
+ p->cpu_ready_w=0;p->cpu_ready_h=0;p->cpu_ready_fmt=0;
+ p->cpu_present_buf=src_buf;p->cpu_present_cap=src_cap;
+ p->cpu_present_w=sw;p->cpu_present_h=sh;p->cpu_present_fmt=fmt;p->cpu_present_is_dmb=0;
+ p->cpu_presenting=1;
+ p->cpu_frame_pending=0;
+ pthread_mutex_unlock(&lock);
+ cpu_copy_frame_rot(dst_pixels,bw,bh,src_buf,sw,sh,fmt,rot);
+ pthread_mutex_lock(&lock);
+ p=find_gpu_layer(layer_id);
+ if(p)p->cpu_presenting=0;
+ if(!p||p->retired||!p->cpu_layer||teardown_requested||teardown_done||!b->current){
+  if(p&&p->retired&&!p->cpu_locked){
+   free(p->cpu_staging);p->cpu_staging=NULL;p->cpu_staging_cap=0;
+   free(p->cpu_ready);p->cpu_ready=NULL;p->cpu_ready_cap=0;
+   free(p->cpu_present_buf);p->cpu_present_buf=NULL;p->cpu_present_cap=0;
+  }
+  b->busy=0;
+  if(!b->current)color_buffer_free(b);
+  return -1;
+ }
+ int created=0;
+ if(!p->surface){
+  p->surface=wl_compositor_create_surface(compositor);
+  if(!p->surface){b->busy=0;return -1;}
+  set_empty_input_region(p->surface);
+  p->subsurface=wl_subcompositor_get_subsurface(subcompositor,p->surface,surface);
+  if(!p->subsurface){wl_surface_destroy(p->surface);p->surface=NULL;b->busy=0;return -1;}
+  p->stack_order=++gpu_stack_order;
+  wl_subsurface_set_desync(p->subsurface);
+  wl_subsurface_set_position(p->subsurface,p->visible?px:-4*source_w,p->visible?py:-4*source_h);
+  created=1;
+ }
+ if(created||prev_pw!=disp_pw||prev_ph!=disp_ph){
+  int is_opaque=p->opaque||fmt==2||fmt==4||
+                fmt==SD_HAL_PIXEL_FORMAT_YV12||
+                fmt==SD_HAL_PIXEL_FORMAT_YCrCb_420_SP||
+                fmt==SD_HAL_PIXEL_FORMAT_YCbCr_420_SP;
+  apply_opaque_region_locked(p->surface,is_opaque,disp_pw,disp_ph);
+ }
+ p->cpu_buf_w=bw;p->cpu_buf_h=bh;
+ (void)apply_viewport_locked(p->surface,&p->viewport,&p->vp_w,&p->vp_h,bw,bh,disp_pw,disp_ph);
+ wl_surface_attach(p->surface,b->buffer,0,0);
+ wl_surface_damage(p->surface,0,0,disp_pw,disp_ph);
+ wl_surface_commit(p->surface);
  p->cpu_frames++;
  if(p->cpu_frames==1||created){
-  fprintf(stderr,"SDSURFACEVIEW=cpu_shm|id=%d|frame=%u|src=%dx%d|dst=%dx%d|fmt=%d|z=%d|pos=%d,%d|vis=%d|rot=%d\n",
-          p->id,p->cpu_frames,p->cpu_ready_w,p->cpu_ready_h,b->width,b->height,p->cpu_ready_fmt,p->z,px,py,p->visible,rot);
+  fprintf(stderr,"SDSURFACEVIEW=cpu_shm|id=%d|frame=%u|src=%dx%d|dst=%dx%d|disp=%dx%d|fmt=%d|z=%d|pos=%d,%d|vis=%d|rot=%d|vp=%d\n",
+          p->id,p->cpu_frames,sw,sh,bw,bh,disp_pw,disp_ph,fmt,p->z,px,py,p->visible,rot,viewporter?1:0);
  }
  return 0;
 }
@@ -1058,15 +2346,22 @@ static void gpu_apply_layout(void) {
     ensure_gpu_graveyard_locked();
     int changed=0;
     if(hardware_mode()){
+        int cpu_ids[32];
+        int cpu_count=0;
         for(struct gpu_layer *p=gpu_layers;p;p=p->next){
             if(p->color_layer&&!p->retired&&p->color_pending){
                 if(p->width<=0||p->height<=0){p->color_pending=0;continue;}
                 if(color_present(p)!=0){fprintf(stderr,"SDSURFACEVIEW=color_shm_failed|id=%d|size=%dx%d\n",p->id,p->width,p->height);p->color_pending=0;continue;}
                 p->pending=1;
             }
-            if(p->cpu_layer&&!p->retired&&p->cpu_frame_pending){
-                if(p->width<=0||p->height<=0)continue;
-                int rc=cpu_present(p);
+            if(p->cpu_layer&&!p->retired&&p->cpu_frame_pending&&p->width>0&&p->height>0&&cpu_count<32){
+                cpu_ids[cpu_count++]=p->id;
+            }
+        }
+        for(int ci=0;ci<cpu_count;ci++){
+            int rc=cpu_present(cpu_ids[ci]);
+            struct gpu_layer *p=find_gpu_layer(cpu_ids[ci]);
+            if(p){
                 if(rc==0)p->pending=1;
                 else if(rc<0)p->cpu_frame_pending=0;
             }
@@ -1076,11 +2371,33 @@ static void gpu_apply_layout(void) {
         int notify_egl_checked=0;
         int rot=atomic_load_explicit(&display_rotation,memory_order_acquire);
         for(struct gpu_layer *p=gpu_layers;p;p=p->next){
-            int px=0,py=0,pw=0,ph=0;
-            logical_rect_to_phys(rot,p->x,p->y,p->width,p->height,&px,&py,&pw,&ph);
-            p->phys_x=px;p->phys_y=py;p->phys_w=pw;p->phys_h=ph;
+            int eff_dw=p->disp_w>0?p->disp_w:p->width;
+            int eff_dh=p->disp_h>0?p->disp_h:p->height;
+            int px=0,py=0,disp_pw=0,disp_ph=0,bpx=0,bpy=0,buf_pw=0,buf_ph=0;
+            logical_rect_to_phys(rot,p->x,p->y,eff_dw,eff_dh,&px,&py,&disp_pw,&disp_ph);
+            logical_rect_to_phys(rot,p->x,p->y,p->width,p->height,&bpx,&bpy,&buf_pw,&buf_ph);
+            p->phys_x=px;p->phys_y=py;p->phys_w=disp_pw;p->phys_h=disp_ph;
             if(p->pending&&(p->color_layer||p->cpu_layer)&&p->surface){
                 if(p->retired){
+                    if(p->cpu_layer&&(p->cpu_egl_surf||p->cpu_egl_win||p->cpu_egl_active)){
+                        int lid=p->id;
+                        cpu_egl_retire_locked(lid);
+                        p=find_gpu_layer(lid);
+                        if(!p){changed=1;continue;}
+                        color_buffer_drop(p);
+                        cpu_shm_drop(p);
+                        if(!p->cpu_locked&&!p->cpu_presenting){
+                            free(p->cpu_staging);p->cpu_staging=NULL;p->cpu_staging_cap=0;
+                            free(p->cpu_ready);p->cpu_ready=NULL;p->cpu_ready_cap=0;
+                            free(p->cpu_present_buf);p->cpu_present_buf=NULL;p->cpu_present_cap=0;
+                        }
+                        if(p->retire_stage==0){
+                            p->retire_stage=3;
+                            fprintf(stderr,"SDHWUI=layer_retired|id=%d|producer_queue=cpu_egl|compositor_role=graveyard\n",p->id);
+                        }
+                        p->pending=0;changed=1;continue;
+                    }
+                    if(p->viewport){wp_viewport_destroy(p->viewport);p->viewport=NULL;p->vp_w=0;p->vp_h=0;}
                     wl_surface_attach(p->surface,NULL,0,0);
                     wl_surface_commit(p->surface);
                     if(p->subsurface){
@@ -1089,9 +2406,16 @@ static void gpu_apply_layout(void) {
                     }
                     color_buffer_drop(p);
                     cpu_shm_drop(p);
-                    if(!p->cpu_locked){
+                    if(p->cpu_layer){
+                        int lid=p->id;
+                        cpu_egl_cleanup_stale_slots(p,1);
+                        p=find_gpu_layer(lid);
+                        if(!p){changed=1;continue;}
+                    }
+                    if(!p->cpu_locked&&!p->cpu_presenting){
                         free(p->cpu_staging);p->cpu_staging=NULL;p->cpu_staging_cap=0;
                         free(p->cpu_ready);p->cpu_ready=NULL;p->cpu_ready_cap=0;
+                        free(p->cpu_present_buf);p->cpu_present_buf=NULL;p->cpu_present_cap=0;
                     }
                     if(p->retire_stage==0){
                         p->retire_stage=3;
@@ -1101,15 +2425,40 @@ static void gpu_apply_layout(void) {
                 }
                 int show_layer=p->visible&&(!p->color_layer||gpu_parent_mapped);
                 if(p->subsurface)wl_subsurface_set_position(p->subsurface,show_layer?px:-4*source_w,show_layer?py:-4*source_h);
+                int cur_bw=buf_pw,cur_bh=buf_ph;
+                if(p->color_layer&&p->color_buffer){cur_bw=p->color_buffer->width;cur_bh=p->color_buffer->height;}
+                else if(p->cpu_layer){
+                    if(p->cpu_buf_w>0&&p->cpu_buf_h>0){cur_bw=p->cpu_buf_w;cur_bh=p->cpu_buf_h;}
+                    else{
+                        struct color_buffer *cb=p->cpu_shm[0]?p->cpu_shm[0]:p->cpu_shm[1];
+                        if(cb){cur_bw=cb->width;cur_bh=cb->height;}
+                    }
+                }
+                if(apply_viewport_locked(p->surface,&p->viewport,&p->vp_w,&p->vp_h,cur_bw,cur_bh,disp_pw,disp_ph)){
+                    wl_surface_commit(p->surface);
+                }
                 changed=1;p->pending=0;
+                continue;
+            }
+            if(p->pending&&p->retired&&p->cpu_layer&&!p->surface){
+                int lid=p->id;
+                cpu_egl_retire_locked(lid);
+                p=find_gpu_layer(lid);
+                if(!p)continue;
+                if(!p->cpu_locked&&!p->cpu_presenting){
+                    free(p->cpu_staging);p->cpu_staging=NULL;p->cpu_staging_cap=0;
+                    free(p->cpu_ready);p->cpu_ready=NULL;p->cpu_ready_cap=0;
+                    free(p->cpu_present_buf);p->cpu_present_buf=NULL;p->cpu_present_cap=0;
+                }
+                p->pending=0;
                 continue;
             }
             int layer_pending=p->pending;
             for(struct sd_gpu_gen *g=p->gens;g;g=g->layer_next){
                 if(g->state>=SD_GPU_GEN_R1_DETACH)continue;
                 if(!layer_pending&&!g->pending)continue;
-                int size_changed=(g->width!=pw||g->height!=ph);
-                g->x=px;g->y=py;g->width=pw;g->height=ph;g->z=p->z;
+                int size_changed=(g->width!=buf_pw||g->height!=buf_ph);
+                g->x=px;g->y=py;g->width=buf_pw;g->height=buf_ph;g->z=p->z;
                 g->visible=p->retired?0:p->visible;
                 if(p->retired){
                     if(g->subsurface)wl_subsurface_set_position((struct wl_subsurface*)g->subsurface,-4*source_w,-4*source_h);
@@ -1119,7 +2468,12 @@ static void gpu_apply_layout(void) {
                     }
                 }else{
                     if(g->subsurface)wl_subsurface_set_position((struct wl_subsurface*)g->subsurface,g->visible?g->x:-4*source_w,g->visible?g->y:-4*source_h);
-                    if(g->surface)apply_opaque_region_locked((struct wl_surface*)g->surface,p->opaque,g->width,g->height);
+                    if(g->surface)apply_opaque_region_locked((struct wl_surface*)g->surface,p->opaque,disp_pw,disp_ph);
+                    if(g->surface&&apply_viewport_locked((struct wl_surface*)g->surface,(struct wp_viewport**)&g->viewport,&g->vp_w,&g->vp_h,buf_pw,buf_ph,disp_pw,disp_ph)){
+                        wl_surface_commit((struct wl_surface*)g->surface);
+                        fprintf(stderr,"SDSURFACEVIEW=viewport|id=%d|gen=%llu|buf=%dx%d|disp=%dx%d|pos=%d,%d|rot=%d\n",
+                                p->id,(unsigned long long)g->gen,buf_pw,buf_ph,disp_pw,disp_ph,px,py,rot);
+                    }
                     if(size_changed&&g->egl_window&&g->state==SD_GPU_GEN_LIVE){
                         if(!resize)resize=cached_wl_egl_window_resize();
                         if(resize)resize(g->egl_window,g->width,g->height,0,0);
@@ -1134,8 +2488,22 @@ static void gpu_apply_layout(void) {
         }
         if(gpu_first_frame_pending&&!gpu_parent_mapped){
             gpu_first_frame_pending=0;
+            int is_emb=atomic_load_explicit(&embedded_mode,memory_order_acquire);
+            int has_substantive_layer=!defer_startup_backdrop||(!is_emb&&atomic_load_explicit(&embedded_child_active,memory_order_acquire)!=0);
+            if(!has_substantive_layer){
+                for(struct gpu_layer *p=gpu_layers;p;p=p->next){
+                    if(p->retired||!p->visible||p->id==SD_DIM_LAYER_ID)continue;
+                    if(p->width>2&&p->height>2){has_substantive_layer=1;break;}
+                }
+            }
             const char *backdrop=NULL;
-            if(ensure_parent_backdrop_locked()==0){
+            if(!has_substantive_layer){
+                fprintf(stderr,"SDHWUI=first_frame_ignored|reason=tiny-deferred-layer\n");
+            }else if(is_emb){
+                /* Embedded children stay transparent (no opaque backdrop) so translucent
+                 * child Activities show the parent app underneath. */
+                backdrop="embedded-transparent";
+            }else if(ensure_parent_backdrop_locked()==0){
                 commit_parent_backdrop_locked();
                 backdrop="shm";
             }else if(sd_hwui_background_present()==0){
@@ -1144,6 +2512,7 @@ static void gpu_apply_layout(void) {
             if(backdrop){
                 if(gpu_startup_mapped)fprintf(stderr,"SDHOST=startup_backdrop_replaced|wayland=%s\n",backdrop);
                 gpu_parent_mapped=1;
+                if(defer_startup_backdrop||is_emb)want_raise=1;
                 for(struct gpu_layer *p=gpu_layers;p;p=p->next){
                     if(p->color_layer&&!p->retired&&p->visible&&p->subsurface){
                         wl_subsurface_set_position(p->subsurface,p->phys_x,p->phys_y);
@@ -1151,7 +2520,7 @@ static void gpu_apply_layout(void) {
                     }
                 }
                 host_window_event("first-frame",1);
-                fprintf(stderr,"SDHWUI=first_app_frame_presented|parent_mapped=true\n");
+                fprintf(stderr,"SDHWUI=first_app_frame_presented|parent_mapped=true|embedded=%s\n",is_emb?"true":"false");
             }
         }
         if(changed){
@@ -1219,14 +2588,24 @@ static void gpu_safe_teardown(void){
     ensure_gpu_graveyard_locked();
     gpu_enqueue_parent_locked();
     for(struct gpu_layer *p=gpu_layers;p;p=p->next){
+        if(p->cpu_layer&&(p->cpu_egl_surf||p->cpu_egl_win||p->cpu_egl_active||
+                          p->cpu_dmb[0].buf||p->cpu_dmb[1].buf||p->cpu_dmb[2].buf||
+                          p->cpu_dmb[0].img||p->cpu_dmb[1].img||p->cpu_dmb[2].img)){
+            int lid=p->id;
+            cpu_egl_retire_locked(lid);
+            p=find_gpu_layer(lid);
+            if(!p)break;
+        }
         if((p->color_layer||p->cpu_layer)&&p->surface){
+            if(p->viewport){wp_viewport_destroy(p->viewport);p->viewport=NULL;p->vp_w=0;p->vp_h=0;}
             wl_surface_attach(p->surface,NULL,0,0);
             wl_surface_commit(p->surface);
             color_buffer_drop(p);
             cpu_shm_drop(p);
         }
-        free(p->cpu_staging);p->cpu_staging=NULL;p->cpu_staging_cap=0;
+        if(!p->cpu_locked){free(p->cpu_staging);p->cpu_staging=NULL;p->cpu_staging_cap=0;}
         free(p->cpu_ready);p->cpu_ready=NULL;p->cpu_ready_cap=0;
+        if(!p->cpu_presenting){free(p->cpu_present_buf);p->cpu_present_buf=NULL;p->cpu_present_cap=0;}
         for(struct sd_gpu_gen *g=p->gens;g;g=g->layer_next){
             if(g->state==SD_GPU_GEN_LIVE){
                 sd_gpu_graveyard_enqueue(&gpu_graveyard,g);
@@ -1262,6 +2641,9 @@ static void gpu_safe_teardown(void){
         pthread_mutex_lock(&lock);
     }
     sd_gpu_graveyard_force_reap_all(&gpu_graveyard,"teardown-force");
+    pthread_mutex_unlock(&lock);
+    cpu_egl_shutdown_context();
+    pthread_mutex_lock(&lock);
     if(graveyard_frame_cb){wl_callback_destroy(graveyard_frame_cb);graveyard_frame_cb=NULL;}
     if(graveyard_sync_cb){wl_callback_destroy(graveyard_sync_cb);graveyard_sync_cb=NULL;}
     int gpu_busy_val=0;
@@ -1276,13 +2658,13 @@ void sd_window_gpu_layout(int id,int x,int y,int w,int h,int visible) {
     int changed=p&&(p->x!=x||p->y!=y||p->width!=w||p->height!=h||p->visible!=visible);
     if(changed){
         if(p->color_layer&&(p->width!=w||p->height!=h))p->color_pending=1;
-        if(p->cpu_layer&&(p->width!=w||p->height!=h)&&p->cpu_ready)p->cpu_frame_pending=1;
+        if(p->cpu_layer&&(p->width!=w||p->height!=h)&&cpu_has_frame_locked(p))p->cpu_frame_pending=1;
         p->x=x;p->y=y;p->width=w;p->height=h;p->visible=visible;p->pending=1;
     }
     pthread_mutex_unlock(&lock);
     if(changed)wake_host();
 }
-void *sd_window_gpu_window_acquire(int id,uint64_t *gen_out){
+static void *sd_window_gpu_acquire_impl(int id,uint64_t *gen_out,int want_egl_window){
     if(gen_out)*gen_out=0;
     if(!hardware_mode()||id<1)return NULL;
     pthread_mutex_lock(&lock);
@@ -1291,13 +2673,18 @@ void *sd_window_gpu_window_acquire(int id,uint64_t *gen_out){
     struct gpu_layer *p=gpu_layer(id);
     if(!p||p->color_layer){pthread_mutex_unlock(&lock);return NULL;}
     if(p->cpu_layer){
-        if(p->surface||p->cpu_locked){pthread_mutex_unlock(&lock);return NULL;}
+        if(p->surface||p->cpu_locked||p->cpu_egl_active||p->cpu_egl_surf){
+            static int logged_gbusy;
+            if(logged_gbusy<8){logged_gbusy++;fprintf(stderr,"SDSURFACEVIEW=gpu_acquire_cpu_busy|id=%d|surf=%d|locked=%d|egl=%d\n",id,p->surface!=NULL,p->cpu_locked,p->cpu_egl_active);}
+            pthread_mutex_unlock(&lock);return NULL;
+        }
         p->cpu_layer=0;p->cpu_frame_pending=0;
     }
-    if(p->current&&!p->current->bound_egl&&p->current->state==SD_GPU_GEN_LIVE&&p->current->egl_window){
+    if(p->current&&!p->current->bound_egl&&p->current->state==SD_GPU_GEN_LIVE&&
+       (want_egl_window?p->current->egl_window!=NULL:(p->current->surface!=NULL&&p->current->egl_window==NULL))){
         p->current->bound_egl=1;
         if(gen_out)*gen_out=p->current->gen;
-        void *res=p->current->egl_window;
+        void *res=want_egl_window?p->current->egl_window:p->current->surface;
         pthread_mutex_unlock(&lock);
         return res;
     }
@@ -1308,16 +2695,24 @@ void *sd_window_gpu_window_acquire(int id,uint64_t *gen_out){
     g->bound_egl=1;
     g->state=SD_GPU_GEN_LIVE;
     int rot=atomic_load_explicit(&display_rotation,memory_order_acquire);
-    int px=0,py=0,pw=0,ph=0;
-    logical_rect_to_phys(rot,p->x,p->y,p->width,p->height,&px,&py,&pw,&ph);
-    p->phys_x=px;p->phys_y=py;p->phys_w=pw;p->phys_h=ph;
-    g->x=px;g->y=py;g->width=pw;g->height=ph;g->z=p->z;
+    int eff_dw=p->disp_w>0?p->disp_w:p->width;
+    int eff_dh=p->disp_h>0?p->disp_h:p->height;
+    int px=0,py=0,disp_pw=0,disp_ph=0,bpx=0,bpy=0,buf_pw=0,buf_ph=0;
+    logical_rect_to_phys(rot,p->x,p->y,eff_dw,eff_dh,&px,&py,&disp_pw,&disp_ph);
+    logical_rect_to_phys(rot,p->x,p->y,p->width,p->height,&bpx,&bpy,&buf_pw,&buf_ph);
+    p->phys_x=px;p->phys_y=py;p->phys_w=disp_pw;p->phys_h=disp_ph;
+    g->x=px;g->y=py;g->width=buf_pw;g->height=buf_ph;g->z=p->z;
     g->visible=p->retired?0:p->visible;
-    void *(*create)(struct wl_surface*,int,int)=cached_wl_egl_window_create();
+    void *(*create)(struct wl_surface*,int,int)=want_egl_window?cached_wl_egl_window_create():NULL;
     if(subcompositor){
         g->surface=wl_compositor_create_surface(compositor);
         set_empty_input_region((struct wl_surface*)g->surface);
-        if(g->surface&&p->opaque)apply_opaque_region_locked((struct wl_surface*)g->surface,1,g->width,g->height);
+        if(g->surface&&p->opaque)apply_opaque_region_locked((struct wl_surface*)g->surface,1,disp_pw,disp_ph);
+        if(g->surface&&apply_viewport_locked((struct wl_surface*)g->surface,(struct wp_viewport**)&g->viewport,&g->vp_w,&g->vp_h,buf_pw,buf_ph,disp_pw,disp_ph)){
+            wl_surface_commit((struct wl_surface*)g->surface);
+            fprintf(stderr,"SDSURFACEVIEW=viewport|id=%d|gen=%llu|buf=%dx%d|disp=%dx%d|pos=%d,%d|rot=%d\n",
+                    id,(unsigned long long)g->gen,buf_pw,buf_ph,disp_pw,disp_ph,px,py,rot);
+        }
         if(g->surface&&!p->retired){
             g->subsurface=wl_subcompositor_get_subsurface(subcompositor,(struct wl_surface*)g->surface,surface);
             g->stack_order=++gpu_stack_order;
@@ -1328,19 +2723,30 @@ void *sd_window_gpu_window_acquire(int id,uint64_t *gen_out){
         wl_surface_commit(surface);
         wl_display_flush(display);
     }
-    if(create&&g->surface)g->egl_window=create((struct wl_surface*)g->surface,g->width,g->height);
+    if(want_egl_window&&create&&g->surface)g->egl_window=create((struct wl_surface*)g->surface,g->width,g->height);
     g->layer_next=p->gens;
     p->gens=g;
     p->current=g;
     p->pending=1;
     atomic_store_explicit(&gpu_steady_fastpath,0,memory_order_release);
     if(gen_out)*gen_out=g->gen;
-    void *result=g->egl_window;
-    fprintf(stderr,"SDHWUI=wayland_egl_window|id=%d|gen=%llu|logical=%dx%d|physical=%dx%d|rot=%d|window=%p\n",
-            id,(unsigned long long)g->gen,p->width,p->height,g->width,g->height,rot,result);
+    void *result=want_egl_window?g->egl_window:g->surface;
+    fprintf(stderr,"SDHWUI=%s|id=%d|gen=%llu|logical=%dx%d|physical=%dx%d|disp=%dx%d|rot=%d|z=%d|pos=%d,%d|vis=%d|window=%p\n",
+            want_egl_window?"wayland_egl_window":"wayland_wl_surface",
+            id,(unsigned long long)g->gen,p->width,p->height,g->width,g->height,disp_pw,disp_ph,rot,g->z,g->x,g->y,g->visible,result);
     pthread_mutex_unlock(&lock);
     wake_host();
     return result;
+}
+void *sd_window_gpu_window_acquire(int id,uint64_t *gen_out){
+    return sd_window_gpu_acquire_impl(id,gen_out,1);
+}
+void *sd_window_gpu_wl_surface_acquire(int id,uint64_t *gen_out){
+    return sd_window_gpu_acquire_impl(id,gen_out,0);
+}
+void sd_window_gpu_wl_surface_release(int id,uint64_t gen){
+    if(id<1||gen==0)return;
+    sd_window_gpu_release(id,gen,NULL,NULL,NULL);
 }
 void *sd_window_gpu_window(int id){
     uint64_t unused=0;
@@ -1353,6 +2759,32 @@ static struct wl_shell *native_shell;
 static struct wl_shell_surface *native_shell_surface;
 static struct qt_surface_extension *surface_extension;
 static struct qt_extended_surface *extended_surface;
+static char window_category[32];
+
+static void sd_send_qt_string_property(struct qt_extended_surface *ext, const char *name, const char *val) {
+    if (!ext || !name || !val || !val[0]) return;
+    size_t len = strlen(val);
+    if (len > 31) len = 31;
+    /* Qt 5 QDataStream << QVariant(QString(val)) wire format (big-endian):
+     * uint32(10 = QMetaType::QString) + uint8(0 = not null) + uint32(2*len) + UTF-16BE chars */
+    uint8_t buf[9 + 64];
+    uint32_t byte_len = (uint32_t)(len * 2);
+    buf[0] = 0; buf[1] = 0; buf[2] = 0; buf[3] = 10;
+    buf[4] = 0;
+    buf[5] = (uint8_t)((byte_len >> 24) & 0xff);
+    buf[6] = (uint8_t)((byte_len >> 16) & 0xff);
+    buf[7] = (uint8_t)((byte_len >> 8) & 0xff);
+    buf[8] = (uint8_t)(byte_len & 0xff);
+    for (size_t i = 0; i < len; ++i) {
+        buf[9 + i * 2] = 0;
+        buf[9 + i * 2 + 1] = (uint8_t)val[i];
+    }
+    struct wl_array arr;
+    arr.size = 9 + len * 2;
+    arr.alloc = arr.size;
+    arr.data = buf;
+    qt_extended_surface_update_generic_property(ext, name, &arr);
+}
 static struct wl_callback *frame_callback;
 /* Diagnostic switches for the "the app is starved of frame callbacks" question.
    Default (unset) keeps the historical behaviour: one commit is issued whenever the
@@ -1388,7 +2820,8 @@ static uint32_t *cover_pixels;
 static int cover_width,cover_height,cover_pending;
 static struct wl_buffer *parent_backdrop;
 static int parent_backdrop_width,parent_backdrop_height;
-static int cover_attached,cover_lifecycle_complete;
+static int cover_attached,cover_lifecycle_complete,cover_clear_requested;
+static int last_cover_slot=-1,last_cover_valid=0;
 static uint64_t cover_cancel_sequence;
 
 /* Lightweight native Wayland edge-swipe Back gesture indicator subsurface.
@@ -1615,6 +3048,197 @@ static void back_ind_apply_locked(void) {
     wl_surface_commit(back_ind_surface);
     wl_surface_commit(surface);
     back_ind_visible = 1;
+}
+
+/* Lightweight native Wayland status bar overlay subsurface.
+ * Pixels arrive from Java as unpremultiplied ARGB8888 (Bitmap.getPixels) and
+ * are premultiplied into on-demand double-buffered WL_SHM_FORMAT_ARGB8888 with
+ * an empty input region so touches pass through to Lipstick and Android. */
+static struct wl_surface *status_bar_surface;
+static struct wl_subsurface *status_bar_sub;
+static struct buffer status_bar_bufs[2];
+static int status_bar_cur_slot = -1;
+static uint32_t *status_bar_pending_pixels;
+static int status_bar_pending_w, status_bar_pending_h;
+static int status_bar_wanted, status_bar_pixels_dirty, status_bar_dirty, status_bar_visible;
+static uint64_t status_bar_stack_order;
+static const struct wl_buffer_listener buffer_listener;
+
+static void status_bar_free_slot_locked(struct buffer *slot) {
+    if (slot->object) { wl_buffer_destroy(slot->object); slot->object = NULL; }
+    if (slot->pixels) { munmap(slot->pixels, slot->size); slot->pixels = NULL; }
+    slot->size = 0;
+    slot->buf_w = 0;
+    slot->buf_h = 0;
+    slot->busy = 0;
+}
+
+static int status_bar_ensure_slot_locked(struct buffer *slot, int bw, int bh) {
+    if (slot->object && slot->buf_w == bw && slot->buf_h == bh) return 0;
+    status_bar_free_slot_locked(slot);
+    if (bw < 1 || bh < 1 || !shm) return -1;
+    size_t sz = (size_t)bw * (size_t)bh * 4u;
+    int fd = memfd_create("saildroid-status-bar", MFD_CLOEXEC);
+    if (fd < 0) return -1;
+    if (ftruncate(fd, (off_t)sz) < 0) { close(fd); return -1; }
+    uint32_t *mem = mmap(NULL, sz, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (mem == MAP_FAILED) { close(fd); return -1; }
+    struct wl_shm_pool *pool = wl_shm_create_pool(shm, fd, (int)sz);
+    close(fd);
+    if (!pool) { munmap(mem, sz); return -1; }
+    struct wl_buffer *buf = wl_shm_pool_create_buffer(pool, 0, bw, bh, bw * 4, WL_SHM_FORMAT_ARGB8888);
+    wl_shm_pool_destroy(pool);
+    if (!buf) { munmap(mem, sz); return -1; }
+    wl_buffer_add_listener(buf, &buffer_listener, slot);
+    slot->object = buf;
+    slot->pixels = mem;
+    slot->size = sz;
+    slot->buf_w = bw;
+    slot->buf_h = bh;
+    slot->busy = 0;
+    slot->perf_sample = -1;
+    return 0;
+}
+
+static void status_bar_hide_locked(void) {
+    if (status_bar_visible && status_bar_surface) {
+        if (status_bar_sub) {
+            int ow = width > 0 ? width : source_w;
+            int oh = height > 0 ? height : source_h;
+            wl_subsurface_set_position(status_bar_sub, -4 * ow, -4 * oh);
+        }
+        wl_surface_attach(status_bar_surface, NULL, 0, 0);
+        wl_surface_commit(status_bar_surface);
+        if (status_bar_sub && legacy_subsurface_stack) {
+            wl_subsurface_destroy(status_bar_sub);
+            status_bar_sub = NULL;
+            status_bar_stack_order = 0;
+        }
+        if (surface) wl_surface_commit(surface);
+        status_bar_visible = 0;
+    }
+}
+
+static void status_bar_destroy_locked(void) {
+    if (status_bar_sub) { wl_subsurface_destroy(status_bar_sub); status_bar_sub = NULL; }
+    if (status_bar_surface) { wl_surface_destroy(status_bar_surface); status_bar_surface = NULL; }
+    for (unsigned i = 0; i < 2; i++) status_bar_free_slot_locked(&status_bar_bufs[i]);
+    free(status_bar_pending_pixels);
+    status_bar_pending_pixels = NULL;
+    status_bar_pending_w = 0;
+    status_bar_pending_h = 0;
+    status_bar_cur_slot = -1;
+    status_bar_wanted = 0;
+    status_bar_pixels_dirty = 0;
+    status_bar_dirty = 0;
+    status_bar_visible = 0;
+    status_bar_stack_order = 0;
+}
+
+static void status_bar_apply_locked(void) {
+    int mapped = gpu_parent_mapped || (!hardware_mode() && software_first_frame);
+    int rot = atomic_load_explicit(&display_rotation, memory_order_acquire);
+    int embedded_hides = !atomic_load_explicit(&embedded_mode, memory_order_acquire)
+            && atomic_load_explicit(&embedded_child_active, memory_order_acquire) != 0
+            && embedded_above_flag;
+    int should_show = status_bar_wanted && !cover_attached && !cover_pending
+            && !embedded_hides
+            && mapped && !is_visibility_background(cached_visibility) && cached_focus != 0 && rot == 0
+            && (status_bar_pending_w > 0 || status_bar_cur_slot >= 0);
+    if (!compositor || !subcompositor || !shm || !surface || !should_show) {
+        status_bar_hide_locked();
+        status_bar_dirty = 0;
+        return;
+    }
+    int need_restack = status_bar_visible && status_bar_sub && !embedded_hides
+            && status_bar_stack_order < gpu_stack_order;
+    if (!status_bar_dirty && !status_bar_pixels_dirty && status_bar_visible && !need_restack) {
+        return;
+    }
+    int pixels_uploaded = 0;
+    if (status_bar_pixels_dirty && status_bar_pending_pixels
+            && status_bar_pending_w > 0 && status_bar_pending_h > 0) {
+        int chosen = -1;
+        for (int i = 0; i < 2; i++) {
+            if (!status_bar_bufs[i].busy) { chosen = i; break; }
+        }
+        if (chosen < 0) return;
+        int bw = status_bar_pending_w, bh = status_bar_pending_h;
+        if (status_bar_ensure_slot_locked(&status_bar_bufs[chosen], bw, bh) != 0) {
+            return;
+        }
+        size_t count = (size_t)bw * (size_t)bh;
+        const uint32_t *src = status_bar_pending_pixels;
+        uint32_t *dst = status_bar_bufs[chosen].pixels;
+        for (size_t i = 0; i < count; i++) {
+            uint32_t px = src[i];
+            uint8_t a = (uint8_t)(px >> 24);
+            if (a == 0) dst[i] = 0u;
+            else if (a == 255) dst[i] = px;
+            else dst[i] = premul_argb(a, (uint8_t)(px >> 16), (uint8_t)(px >> 8), (uint8_t)px);
+        }
+        status_bar_cur_slot = chosen;
+        free(status_bar_pending_pixels);
+        status_bar_pending_pixels = NULL;
+        status_bar_pixels_dirty = 0;
+        pixels_uploaded = 1;
+    }
+    if (status_bar_cur_slot < 0 || !status_bar_bufs[status_bar_cur_slot].object) {
+        status_bar_dirty = 0;
+        return;
+    }
+    if (!status_bar_surface) {
+        status_bar_surface = wl_compositor_create_surface(compositor);
+        if (!status_bar_surface) return;
+        set_empty_input_region(status_bar_surface);
+    }
+    int raised = 0;
+    int recreated_sub = 0;
+    if (status_bar_sub && legacy_subsurface_stack && !embedded_hides
+            && status_bar_stack_order < gpu_stack_order) {
+        wl_subsurface_destroy(status_bar_sub);
+        status_bar_sub = NULL;
+    }
+    if (!status_bar_sub) {
+        status_bar_sub = wl_subcompositor_get_subsurface(subcompositor, status_bar_surface, surface);
+        if (!status_bar_sub) return;
+        wl_subsurface_set_desync(status_bar_sub);
+        status_bar_stack_order = ++gpu_stack_order;
+        raised = 1;
+        recreated_sub = 1;
+    }
+    if (!legacy_subsurface_stack && !embedded_hides) {
+        struct wl_surface *top_surf = surface;
+        uint64_t best_order = 0;
+        for (struct gpu_layer *p = gpu_layers; p; p = p->next) {
+            if (p->retired) continue;
+            if ((p->color_layer || p->cpu_layer) && p->surface && p->stack_order > best_order) {
+                best_order = p->stack_order;
+                top_surf = p->surface;
+            }
+            for (struct sd_gpu_gen *g = p->gens; g; g = g->layer_next) {
+                if (g->surface && g->state <= SD_GPU_GEN_R0_KEEP && g->stack_order > best_order) {
+                    best_order = g->stack_order;
+                    top_surf = (struct wl_surface *)g->surface;
+                }
+            }
+        }
+        wl_subsurface_place_above(status_bar_sub, top_surf);
+        status_bar_stack_order = ++gpu_stack_order;
+        raised = 1;
+    }
+    struct buffer *slot = &status_bar_bufs[status_bar_cur_slot];
+    wl_subsurface_set_position(status_bar_sub, 0, 0);
+    if (pixels_uploaded || !status_bar_visible || recreated_sub) {
+        slot->busy = 1;
+        wl_surface_attach(status_bar_surface, slot->object, 0, 0);
+        wl_surface_damage(status_bar_surface, 0, 0, slot->buf_w, slot->buf_h);
+        wl_surface_commit(status_bar_surface);
+    }
+    wl_surface_commit(surface);
+    status_bar_visible = 1;
+    status_bar_dirty = 0;
+    if (raised && back_ind_visible) back_ind_dirty = 1;
 }
 
 /* Direct-to-shm mode (SAILDROID_DIRECT_SHM=1): the UI thread copies the Java pixel
@@ -1952,7 +3576,32 @@ static void perf_dump(void){
             perf_count,perf_lost,(long long)perf_dropped,(long long)perf_touch_events,path?path:"(none)");
     fflush(stderr);
 }
-static void wake_host(void){uint64_t one=1;if(wake_fd>=0){ssize_t result;do{result=write(wake_fd,&one,sizeof(one));}while(result<0&&errno==EINTR);}}
+static void wake_host(void){
+    uint64_t one=1;
+    pthread_mutex_lock(&wake_lock);
+    int fd=wake_fd;
+    if(fd>=0){ssize_t result;do{result=write(fd,&one,sizeof(one));}while(result<0&&errno==EINTR);}
+    pthread_mutex_unlock(&wake_lock);
+}
+static void close_wake_fd(void){
+    pthread_mutex_lock(&wake_lock);
+    if(wake_fd>=0){close(wake_fd);wake_fd=-1;}
+    pthread_mutex_unlock(&wake_lock);
+}
+static void free_main_buffers_locked(void){
+    for(int i=0;i<MAX_BUFFERS;i++){
+        if(buffers[i].object){wl_buffer_destroy(buffers[i].object);buffers[i].object=NULL;}
+        if(buffers[i].pixels&&buffers[i].pixels!=MAP_FAILED){munmap(buffers[i].pixels,buffers[i].size);}
+        buffers[i].pixels=NULL;
+        buffers[i].size=0;
+        buffers[i].buf_w=0;
+        buffers[i].buf_h=0;
+        buffers[i].busy=0;
+        buffers[i].ready=0;
+        buffers[i].reserved=0;
+        buffers[i].direct_view=NULL;
+    }
+}
 void sd_window_wake(void){wake_host();}
 static int callbacks_available(void){
  if(!atomic_load_explicit(&callbacks_ready,memory_order_acquire))return 0;
@@ -1968,12 +3617,18 @@ static void arm_surfaceview_cover_capture(void){
     int ids[16];
     int count=0;
     uint64_t gen=0;
+    int rot=atomic_load_explicit(&display_rotation,memory_order_relaxed);
     pthread_mutex_lock(&lock);
     gen=cover_cancel_sequence+1;
+    int screen_w=(rot==1||rot==3)?source_h:source_w;
+    int screen_h=(rot==1||rot==3)?source_w:source_h;
     for(struct gpu_layer *p=gpu_layers;p&&count<16;p=p->next){
         if(!p->is_app_window&&!p->retired&&p->visible&&
            !p->color_layer&&!p->cpu_layer&&p->current!=NULL&&
            p->width>0&&p->height>0){
+            int eff_w=p->disp_w>0?p->disp_w:p->width;
+            int eff_h=p->disp_h>0?p->disp_h:p->height;
+            if(screen_w>0&&screen_h>0&&(p->x+eff_w<=0||p->x>=screen_w||p->y+eff_h<=0||p->y>=screen_h))continue;
             ids[count++]=p->id;
         }
     }
@@ -1988,7 +3643,13 @@ static void cancel_cover(void){
     drop_pending_cover_locked();
     if(cover_attached&&!cover_restore_requested){
         cover_restore_requested=1;
-        cover_resume_frame=0;
+        if(atomic_load_explicit(&embedded_child_active,memory_order_acquire)!=0){
+            /* Active embedded child retained its live subsurface buffer across backgrounding. */
+            cover_resume_frame=1;
+        }else{
+            cover_resume_frame=0;
+            atomic_store_explicit(&host_needs_child_frame_wake,1,memory_order_release);
+        }
         want_frame=1;
         atomic_store_explicit(&gpu_steady_fastpath,0,memory_order_release);
     }
@@ -2000,7 +3661,45 @@ static void cancel_cover(void){
     wake_host();
 }
 static void check_callback(void){if((*thread_env)->ExceptionCheck(thread_env)){(*thread_env)->ExceptionDescribe(thread_env);(*thread_env)->ExceptionClear(thread_env);}}
-static void emit_focus(int value){if(value)cancel_cover();else{arm_surfaceview_cover_capture();pthread_mutex_lock(&lock);if(back_ind_side!=0){back_ind_side=0;back_ind_dirty=1;}pthread_mutex_unlock(&lock);wake_host();}sd_clipboard_note_window_focus(value);if(cached_focus!=value)host_window_event("focus",value);cached_focus=value;if(callbacks_available()){(*thread_env)->CallStaticVoidMethod(thread_env,host_class,focus_event,(jboolean)value);check_callback();}}
+static _Atomic int close_requested;
+static void emit_focus(int value){
+    int prev_focus,vis,flush_wl=0,back_ind_cleared=0;
+    pthread_mutex_lock(&lock);
+    if(atomic_load_explicit(&close_requested,memory_order_acquire)||teardown_requested){
+        pthread_mutex_unlock(&lock);
+        return;
+    }
+    prev_focus=cached_focus;
+    if(prev_focus==value){
+        pthread_mutex_unlock(&lock);
+        return;
+    }
+    cached_focus=value;
+    vis=cached_visibility;
+    if(!value){
+        if(back_ind_side!=0){back_ind_side=0;back_ind_dirty=1;back_ind_cleared=1;}
+        if(status_bar_visible){status_bar_hide_locked();flush_wl=1;}
+    }else if(status_bar_wanted&&!status_bar_visible){
+        status_bar_dirty=1;
+    }
+    pthread_mutex_unlock(&lock);
+    if(flush_wl&&display)wl_display_flush(display);
+    int child_handoff=!value
+        &&!atomic_load_explicit(&embedded_mode,memory_order_acquire)
+        &&atomic_load_explicit(&embedded_child_active,memory_order_acquire)!=0
+        &&!is_visibility_background(vis);
+    if(value){
+        if(!is_visibility_background(vis))cancel_cover();
+    }else if(!child_handoff){
+        arm_surfaceview_cover_capture();
+        wake_host();
+    }else if(back_ind_cleared){
+        wake_host();
+    }
+    sd_clipboard_note_window_focus(value);
+    if(prev_focus!=value&&!child_handoff)host_window_event("focus",value);
+    if(callbacks_available()){(*thread_env)->CallStaticVoidMethod(thread_env,host_class,focus_event,(jboolean)value);check_callback();}
+}
 static void emit_input(int action,int id,float x,float y){
     if(!callbacks_available())return;
     perf_mark_input();
@@ -2026,24 +3725,58 @@ static void emit_input(int action,int id,float x,float y){
             lx,ly,(jlong)now);
     check_callback();
 }
-static int request_activation(void){uint64_t new_gen=0;pthread_mutex_lock(&lock);int available=running&&extended_surface;if(available){++cover_cancel_sequence;new_gen=cover_cancel_sequence+1;drop_pending_cover_locked();want_raise=1;want_lower=0;}pthread_mutex_unlock(&lock);if(available){egl_cover_cancel(new_gen);host_window_event("task-background",0);wake_host();}return available;}
+static int request_activation(void){
+    uint64_t new_gen=0;
+    pthread_mutex_lock(&lock);
+    int available=running&&extended_surface;
+    if(available){
+        ++cover_cancel_sequence;
+        new_gen=cover_cancel_sequence+1;
+        drop_pending_cover_locked();
+        want_raise=1;
+        want_lower=0;
+        atomic_store(&close_requested,0);
+    }
+    pthread_mutex_unlock(&lock);
+    if(available){
+        egl_cover_cancel(new_gen);
+        host_window_event("task-background",0);
+        wake_host();
+        if(atomic_load(&callbacks_ready)&&activated_event&&vm){
+            JNIEnv *env=NULL;
+            int attached=(*vm)->GetEnv(vm,(void**)&env,JNI_VERSION_1_6)!=JNI_OK;
+            if(!attached||(*vm)->AttachCurrentThreadAsDaemon(vm,(void**)&env,NULL)==JNI_OK){
+                (*env)->CallStaticVoidMethod(env,host_class,activated_event);
+                if((*env)->ExceptionCheck(env)){(*env)->ExceptionDescribe(env);(*env)->ExceptionClear(env);}
+                if(attached)(*vm)->DetachCurrentThread(vm);
+            }
+        }
+    }
+    return available;
+}
 static int request_dump(void){
     if(!atomic_load(&callbacks_ready))return 0;
-    JNIEnv *env=NULL;if((*vm)->AttachCurrentThreadAsDaemon(vm,(void**)&env,NULL)!=JNI_OK)return 0;
+    JNIEnv *env=NULL;
+    int attached=(*vm)->GetEnv(vm,(void**)&env,JNI_VERSION_1_6)!=JNI_OK;
+    if(attached&&(*vm)->AttachCurrentThreadAsDaemon(vm,(void**)&env,NULL)!=JNI_OK)return 0;
     (*env)->CallStaticVoidMethod(env,diagnostics_class,dump_method);int success=!(*env)->ExceptionCheck(env);
     if(!success){(*env)->ExceptionDescribe(env);(*env)->ExceptionClear(env);}
-    (*vm)->DetachCurrentThread(vm);return success;
+    if(attached)(*vm)->DetachCurrentThread(vm);return success;
 }
 static int request_trim(int level){
     if(!atomic_load(&callbacks_ready)||!trim_method)return 0;
-    JNIEnv *env=NULL;if((*vm)->AttachCurrentThreadAsDaemon(vm,(void**)&env,NULL)!=JNI_OK)return 0;
+    JNIEnv *env=NULL;
+    int attached=(*vm)->GetEnv(vm,(void**)&env,JNI_VERSION_1_6)!=JNI_OK;
+    if(attached&&(*vm)->AttachCurrentThreadAsDaemon(vm,(void**)&env,NULL)!=JNI_OK)return 0;
     (*env)->CallStaticVoidMethod(env,diagnostics_class,trim_method,(jint)level);int success=!(*env)->ExceptionCheck(env);
     if(!success){(*env)->ExceptionDescribe(env);(*env)->ExceptionClear(env);}
-    (*vm)->DetachCurrentThread(vm);return success;
+    if(attached)(*vm)->DetachCurrentThread(vm);return success;
 }
 static int request_host_event(const char *payload){
     if(!atomic_load(&callbacks_ready)||!host_event_method||!payload)return 0;
-    JNIEnv *env=NULL;if((*vm)->AttachCurrentThreadAsDaemon(vm,(void**)&env,NULL)!=JNI_OK)return 0;
+    JNIEnv *env=NULL;
+    int attached=(*vm)->GetEnv(vm,(void**)&env,JNI_VERSION_1_6)!=JNI_OK;
+    if(attached&&(*vm)->AttachCurrentThreadAsDaemon(vm,(void**)&env,NULL)!=JNI_OK)return 0;
     jstring value=(*env)->NewStringUTF(env,payload);
     int success=0;
     if(value){
@@ -2052,36 +3785,92 @@ static int request_host_event(const char *payload){
         if(!success){(*env)->ExceptionDescribe(env);(*env)->ExceptionClear(env);}
         (*env)->DeleteLocalRef(env,value);
     }
-    (*vm)->DetachCurrentThread(vm);return success;
+    if(attached)(*vm)->DetachCurrentThread(vm);return success;
 }
 static int request_open(const char *uri){
-    if(!atomic_load(&callbacks_ready)||!running||strcmp(title,"org.saildroid.manager"))return 0;
+    pthread_mutex_lock(&lock);
+    int active=running&&!teardown_done;
+    int is_mgr=!strcmp(title,"org.saildroid.manager");
+    pthread_mutex_unlock(&lock);
+    if(!atomic_load(&callbacks_ready)||!active||!is_mgr)return 0;
     JNIEnv *env=NULL;
-    if((*vm)->AttachCurrentThreadAsDaemon(vm,(void**)&env,NULL)!=JNI_OK)return 0;
+    int attached=(*vm)->GetEnv(vm,(void**)&env,JNI_VERSION_1_6)!=JNI_OK;
+    if(attached&&(*vm)->AttachCurrentThreadAsDaemon(vm,(void**)&env,NULL)!=JNI_OK)return 0;
     jstring value=(*env)->NewStringUTF(env,uri);
     int success=value&&(*env)->CallStaticBooleanMethod(env,host_class,open_event,value);
     if((*env)->ExceptionCheck(env)){(*env)->ExceptionDescribe(env);(*env)->ExceptionClear(env);success=0;}
     if(value)(*env)->DeleteLocalRef(env,value);
-    (*vm)->DetachCurrentThread(vm);return success;
+    if(attached)(*vm)->DetachCurrentThread(vm);return success;
 }
-static _Atomic int close_requested;
 static int request_close(void){
-    int active=running;
+    pthread_mutex_lock(&lock);
+    int active=running&&!teardown_done;
+    if(active){
+        status_bar_wanted=0;
+        status_bar_dirty=1;
+        if(!hardware_mode())running=0;
+    }
+    pthread_mutex_unlock(&lock);
     if(!active)return 0;
     fprintf(stderr,"SDWINDOW=close_requested\n");
     if(!atomic_load(&callbacks_ready)){fprintf(stderr,"SDHOST=closed_before_art_ready\n");fflush(stderr);_exit(0);}
     if(hardware_mode()){
         if(!atomic_exchange(&close_requested,1)){
+            pthread_mutex_lock(&proxy_lock);
+            if(wl_proxy)sd_wl_proxy_set_host_closing(wl_proxy);
+            pthread_mutex_unlock(&proxy_lock);
+            wake_host();
             JNIEnv *env=NULL;int attached=(*vm)->GetEnv(vm,(void**)&env,JNI_VERSION_1_6)!=JNI_OK;
             if(attached&&(*vm)->AttachCurrentThreadAsDaemon(vm,(void**)&env,NULL)!=JNI_OK)return 0;
             (*env)->CallStaticVoidMethod(env,host_class,closed_event);
             if((*env)->ExceptionCheck(env)){(*env)->ExceptionDescribe(env);(*env)->ExceptionClear(env);}
             if(attached)(*vm)->DetachCurrentThread(vm);
         }
-    }else{running=0;wake_host();}
+    }else{wake_host();}
     return active;
 }
-static void visibility_changed(void *data,struct qt_extended_surface *ext,int32_t visible){(void)data;(void)ext;fprintf(stderr,"SDWINDOW=visibility|value=%d\n",visible);if(visible==0||visible==3){emit_focus(0);}else if(cached_visibility!=visible){cancel_cover();}if(cached_visibility!=visible)host_window_event("visibility",visible);cached_visibility=visible;if(visible!=0&&visible!=3)wake_host();if(callbacks_available()){(*thread_env)->CallStaticVoidMethod(thread_env,host_class,visibility_event,(jint)visible);check_callback();}}
+static void visibility_changed(void *data,struct qt_extended_surface *ext,int32_t visible){
+    (void)data;(void)ext;
+    fprintf(stderr,"SDWINDOW=visibility|value=%d\n",visible);
+    int prev,need_wake=0,flush_wl=0;
+    int bg=is_visibility_background(visible);
+    pthread_mutex_lock(&lock);
+    prev=cached_visibility;
+    cached_visibility=visible;
+    if(bg){
+        if(status_bar_visible){status_bar_hide_locked();flush_wl=1;}
+        if(cover_attached&&cover_restore_requested){
+            cover_restore_requested=0;
+            cover_resume_frame=0;
+            if(!cover_lifecycle_complete)cover_lifecycle_complete=1;
+            need_wake=1;
+        }else if(!cover_attached&&!cover_pending&&!cover_clear_requested&&gpu_parent_mapped
+                 &&prev>=0&&!is_visibility_background(prev)
+                 &&last_cover_valid&&(last_cover_slot==0||last_cover_slot==1)){
+            struct buffer *slot=&cover_buffers[last_cover_slot];
+            if(slot->object&&!slot->reserved){
+                slot->ready=1;
+                cover_pending=1;
+                cover_width=slot->src_w>0?slot->src_w:slot->buf_w;
+                cover_height=slot->src_h>0?slot->src_h:slot->buf_h;
+                cover_restore_requested=0;
+                cover_resume_frame=0;
+                need_wake=1;
+            }
+        }
+    }
+    pthread_mutex_unlock(&lock);
+    if(flush_wl&&display)wl_display_flush(display);
+    if(bg){
+        emit_focus(0);
+        if(need_wake)wake_host();
+    }else if(prev!=visible){
+        cancel_cover();
+    }
+    if(prev!=visible)host_window_event("visibility",visible);
+    if(!bg)wake_host();
+    if(callbacks_available()){(*thread_env)->CallStaticVoidMethod(thread_env,host_class,visibility_event,(jint)visible);check_callback();}
+}
 static void generic_property(void *data,struct qt_extended_surface *ext,const char *name,struct wl_array *value){(void)data;(void)ext;(void)name;(void)value;}
 static void extended_close(void *data,struct qt_extended_surface *ext){(void)data;(void)ext;request_close();}
 static const struct qt_extended_surface_listener extended_listener={visibility_changed,generic_property,extended_close};
@@ -2120,10 +3909,12 @@ static int prepare_display(void) {
         snprintf(failure, sizeof(failure), "Invalid display dimensions");
         return -1;
     }
-    latest = calloc((size_t)source_w * source_h, sizeof(uint32_t));
-    if (!latest) {
-        snprintf(failure, sizeof(failure), "Display allocation failed");
-        return -1;
+    if (!hardware_mode()) {
+        latest = calloc((size_t)source_w * source_h, sizeof(uint32_t));
+        if (!latest) {
+            snprintf(failure, sizeof(failure), "Display allocation failed");
+            return -1;
+        }
     }
     char pixels[32];
     snprintf(pixels, sizeof(pixels), "%d", source_w);
@@ -2201,9 +3992,16 @@ static struct touch_origin *touch_origin(int id,int create) {
     for(unsigned i=0;i<32;i++){if(touch_origins[i].active&&touch_origins[i].id==id)return &touch_origins[i];if(!touch_origins[i].active)empty=&touch_origins[i];}
     if(create&&empty){empty->id=id;empty->active=1;empty->x=empty->y=0;return empty;}return NULL;
 }
+static int trace_input_enabled(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        cached = (getenv("SAILDROID_TRACE_INPUT") != NULL || getenv("SAILDROID_DIAG_INPUT") != NULL) ? 1 : 0;
+    }
+    return cached;
+}
 static void touch_down(void*d,struct wl_touch*t,uint32_t s,uint32_t tm,struct wl_surface*su,int32_t id,wl_fixed_t x,wl_fixed_t y){
  (void)d;(void)t;(void)tm;
- fprintf(stderr,"SDINPUT=touch_down|match=%d|id=%d|x=%d|y=%d|su=%p|surface=%p\n",su==surface,id,wl_fixed_to_int(x),wl_fixed_to_int(y),(void*)su,(void*)surface);
+ if(trace_input_enabled())fprintf(stderr,"SDINPUT=touch_down|match=%d|id=%d|x=%d|y=%d|su=%p|surface=%p\n",su==surface,id,wl_fixed_to_int(x),wl_fixed_to_int(y),(void*)su,(void*)surface);
  if(su!=surface&&!hardware_mode())return;
  sd_clipboard_note_serial(s,1);
  struct touch_origin *origin=touch_origin(id,1);float ox=0,oy=0;gpu_surface_origin(su,&ox,&oy);
@@ -2226,7 +4024,7 @@ static int pointer_button_down;
 static void pointer_enter(void*d,struct wl_pointer*p,uint32_t serial,struct wl_surface*s,wl_fixed_t x,wl_fixed_t y){(void)d;(void)p;if(s==surface||hardware_mode())sd_clipboard_note_serial(serial,0);gpu_surface_origin(s,&pointer_origin_x,&pointer_origin_y);pointer_x=wl_fixed_to_double(x)+pointer_origin_x;pointer_y=wl_fixed_to_double(y)+pointer_origin_y;}
 static void pointer_leave(void*d,struct wl_pointer*p,uint32_t serial,struct wl_surface*s){(void)d;(void)p;(void)serial;(void)s;if(pointer_button_down){pointer_button_down=0;emit_input(3,-100,0,0);}}
 static void pointer_motion(void*d,struct wl_pointer*p,uint32_t tm,wl_fixed_t x,wl_fixed_t y){(void)d;(void)p;(void)tm;pointer_x=wl_fixed_to_double(x)+pointer_origin_x;pointer_y=wl_fixed_to_double(y)+pointer_origin_y;if(pointer_button_down)emit_input(2,-100,pointer_x,pointer_y);}
-static void pointer_button(void*d,struct wl_pointer*p,uint32_t serial,uint32_t tm,uint32_t button,uint32_t state){(void)d;(void)p;(void)tm;sd_clipboard_note_serial(serial,state!=0);fprintf(stderr,"SDINPUT=pointer_button|button=%u|state=%u|x=%d|y=%d\n",button,state,wl_fixed_to_int(pointer_x),wl_fixed_to_int(pointer_y));fflush(stderr);if(button==272){pointer_button_down=state!=0;if(state){emit_focus(1);}emit_input(state?0:1,-100,pointer_x,pointer_y);}}
+static void pointer_button(void*d,struct wl_pointer*p,uint32_t serial,uint32_t tm,uint32_t button,uint32_t state){(void)d;(void)p;(void)tm;sd_clipboard_note_serial(serial,state!=0);if(trace_input_enabled()){fprintf(stderr,"SDINPUT=pointer_button|button=%u|state=%u|x=%d|y=%d\n",button,state,wl_fixed_to_int(pointer_x),wl_fixed_to_int(pointer_y));fflush(stderr);}if(button==272){pointer_button_down=state!=0;if(state){emit_focus(1);}emit_input(state?0:1,-100,pointer_x,pointer_y);}}
 static void pointer_axis(void*d,struct wl_pointer*p,uint32_t tm,uint32_t a,wl_fixed_t v){(void)d;(void)p;(void)tm;(void)a;(void)v;}
 static const struct wl_pointer_listener pointer_listener={pointer_enter,pointer_leave,pointer_motion,pointer_button,pointer_axis};
 static void keyboard_keymap(void *data,struct wl_keyboard *key,uint32_t format,int fd,uint32_t size){(void)data;(void)key;(void)format;(void)size;close(fd);}
@@ -2302,6 +4100,10 @@ static void global(void *d, struct wl_registry *r, uint32_t name, const char *if
         subcompositor = wl_registry_bind(r, name, &wl_subcompositor_interface, 1);
         return;
     }
+    if (!strcmp(iface, "wp_viewporter")) {
+        viewporter = wl_registry_bind(r, name, &wp_viewporter_interface, 1);
+        return;
+    }
     if (!strcmp(iface, "wl_compositor")) {
         compositor = wl_registry_bind(r, name, &wl_compositor_interface, version < 3 ? version : 3);
     } else if (!strcmp(iface, "wl_output") && !primary_output) {
@@ -2339,6 +4141,9 @@ static void buffer_released(void *data, struct wl_buffer *b) {
     if (cover_pending && (slot == &cover_buffers[0] || slot == &cover_buffers[1])) {
         wake_host();
     }
+    if (status_bar_pixels_dirty && (slot == &status_bar_bufs[0] || slot == &status_bar_bufs[1])) {
+        wake_host();
+    }
 }
 static const struct wl_buffer_listener buffer_listener={buffer_released};
 static int allocate_sized_buffer(struct buffer *b, int bw, int bh) {
@@ -2352,13 +4157,27 @@ static int allocate_sized_buffer(struct buffer *b, int bw, int bh) {
     }
     b->pixels = mmap(NULL, b->size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (b->pixels == MAP_FAILED) {
+        b->pixels = NULL;
+        b->size = 0;
         close(fd);
         return -1;
     }
-    struct wl_shm_pool *pool = wl_shm_create_pool(shm, fd, b->size);
+    struct wl_shm_pool *pool = shm ? wl_shm_create_pool(shm, fd, b->size) : NULL;
+    close(fd);
+    if (!pool) {
+        munmap(b->pixels, b->size);
+        b->pixels = NULL;
+        b->size = 0;
+        return -1;
+    }
     b->object = wl_shm_pool_create_buffer(pool, 0, bw, bh, bw * 4, buffer_format());
     wl_shm_pool_destroy(pool);
-    close(fd);
+    if (!b->object) {
+        munmap(b->pixels, b->size);
+        b->pixels = NULL;
+        b->size = 0;
+        return -1;
+    }
     wl_buffer_add_listener(b->object, &buffer_listener, b);
     for (size_t i = 0; i < b->size / 4; i++) {
         b->pixels[i] = swizzle_if_needed(0xff101820);
@@ -2398,6 +4217,7 @@ static void commit_parent_backdrop_locked(void){
     wl_surface_commit(surface);
 }
 static void restore_cover_backdrop_locked(void){
+    if(is_visibility_background(cached_visibility))return;
     if(!cover_restore_requested||(hardware_mode()&&!cover_resume_frame))return;
     /* Focus can arrive while the resumed GPU child still has no usable
      * buffer. Keep the last app frame on the parent until a visible child
@@ -2450,13 +4270,19 @@ static void apply_orientation_locked(void){
   qt_extended_surface_set_content_orientation_mask(extended_surface,mask);
  }
  if(changed){
+  int land=(rot==1||rot==3);
   for(struct gpu_layer *p=gpu_layers;p;p=p->next){
+   if(p->id==SD_DIM_LAYER_ID){
+    p->width=land?source_h:source_w;
+    p->height=land?source_w:source_h;
+   }
    p->pending=1;
-   if(p->color_layer)p->color_pending=1;
-   if(p->cpu_layer&&p->cpu_ready)p->cpu_frame_pending=1;
+   if(p->color_layer&&p->visible)p->color_pending=1;
+   if(p->cpu_layer&&cpu_has_frame_locked(p))p->cpu_frame_pending=1;
    for(struct sd_gpu_gen *g=p->gens;g;g=g->layer_next)g->pending=1;
   }
   if(back_ind_side!=0){back_ind_side=0;back_ind_dirty=1;}
+  if(status_bar_visible||status_bar_wanted)status_bar_dirty=1;
   fprintf(stderr,"SDWINDOW=orientation|rot=%d|wl_transform=0|qt_mask=%d\n",rot,mask);
  }
 }
@@ -2467,7 +4293,7 @@ static void publish(void){
   if(cached_visibility>=0){(*thread_env)->CallStaticVoidMethod(thread_env,host_class,visibility_event,(jint)cached_visibility);check_callback();}
  }
  sd_clipboard_pump(callbacks_available()?thread_env:NULL);
- int emit_cover_ready=0,emit_gpu_busy=0,gpu_busy_val=0;
+ int emit_cover_ready=0,emit_gpu_busy=0,gpu_busy_val=0,emit_unmapped=0;
  pthread_mutex_lock(&lock);
  if(early_gpu&&!hardware_mode()){
   gpu_enqueue_parent_locked();early_gpu=0;
@@ -2476,14 +4302,25 @@ static void publish(void){
   fprintf(stderr,"SDHOST=backend_handoff|target=software|same_surface=true\n");
  }
  apply_orientation_locked();
+ if(cover_clear_requested){
+  cover_clear_requested=0;
+  if(cover_attached&&surface&&ensure_parent_backdrop_locked()==0){
+   commit_parent_backdrop_locked();
+   cover_attached=0;
+   cover_restore_requested=0;
+   cover_resume_frame=0;
+   fprintf(stderr,"SDCOVER=cleared|reason=secure-or-reset\n");
+  }
+ }
  restore_cover_backdrop_locked();
  gpu_apply_layout();
+ status_bar_apply_locked();
  back_ind_apply_locked();
  emit_gpu_busy=sync_gpu_busy_locked(&gpu_busy_val);
  /* Lipstick's WindowPixmapItem samples only the top-level wl_surface, never
   * child wl_subsurfaces. Commit one app-render-tree snapshot to double-buffered
   * wl_shm on background transitions, with zero per-frame foreground readback. */
- if(cover_pending&&cached_focus==1&&cached_visibility>0&&cached_visibility!=3)drop_pending_cover_locked();
+ if(cover_pending&&cached_focus==1&&cached_visibility>0&&!is_visibility_background(cached_visibility))drop_pending_cover_locked();
  if(cover_pending&&ensure_parent_backdrop_locked()!=0){
   fprintf(stderr,"SDCOVER=failed|reason=backdrop-allocation\n");
   drop_pending_cover_locked();
@@ -2498,26 +4335,41 @@ static void publish(void){
    direct_cover->ready=0;direct_cover->busy=1;
    wl_surface_attach(surface,direct_cover->object,0,0);wl_surface_damage(surface,0,0,bw,bh);wl_surface_commit(surface);
    cover_attached=1;
+   cover_clear_requested=0;
    cover_restore_requested=0;
    cover_resume_frame=0;
+   last_cover_slot=(int)(direct_cover-cover_buffers);
+   last_cover_valid=1;
    fprintf(stderr,"SDCOVER=committed|source=hwui-rendernode|width=%d|height=%d|buf=%dx%d|wayland=shm|buffer_slot=%ld|per_frame_readback=0\n",cw,ch,bw,bh,(long)(direct_cover-cover_buffers));
    drop_pending_cover_locked();
   }else if(cover_pixels){
    struct buffer *target=NULL;
-   for(unsigned i=0;i<2;i++)if(!cover_buffers[i].busy&&!cover_buffers[i].reserved){target=&cover_buffers[i];break;}
+   for(unsigned pass=0;pass<2&&!target;pass++){
+    for(unsigned i=0;i<2;i++){
+     if(cover_buffers[i].busy||cover_buffers[i].reserved)continue;
+     if(pass==0&&last_cover_valid&&(int)i==last_cover_slot)continue;
+     target=&cover_buffers[i];break;
+    }
+   }
    if(target){
     int bw=0,bh=0;
     cover_buffer_dimensions(&bw,&bh);
+    int slot_idx=(int)(target-cover_buffers);
+    if(last_cover_valid&&slot_idx==last_cover_slot){last_cover_valid=0;last_cover_slot=-1;}
     if(!target->object&&allocate_sized_buffer(target,bw,bh)!=0){fprintf(stderr,"SDCOVER=failed|reason=shm-allocation\n");drop_pending_cover_locked();}
     else{
      bw=target->buf_w>0?target->buf_w:bw;
      bh=target->buf_h>0?target->buf_h:bh;
      copy_cover_fit(target->pixels,cover_pixels,cover_width,cover_height,bw,bh);
+     target->src_w=cover_width;target->src_h=cover_height;
      target->busy=1;wl_surface_attach(surface,target->object,0,0);wl_surface_damage(surface,0,0,bw,bh);wl_surface_commit(surface);
      cover_attached=1;
+     cover_clear_requested=0;
      cover_restore_requested=0;
      cover_resume_frame=0;
-     fprintf(stderr,"SDCOVER=committed|source=hwui-rendernode|width=%d|height=%d|buf=%dx%d|wayland=shm|buffer_slot=%ld|per_frame_readback=0\n",cover_width,cover_height,bw,bh,(long)(target-cover_buffers));
+     last_cover_slot=slot_idx;
+     last_cover_valid=1;
+     fprintf(stderr,"SDCOVER=committed|source=hwui-rendernode|width=%d|height=%d|buf=%dx%d|wayland=shm|buffer_slot=%ld|per_frame_readback=0\n",cover_width,cover_height,bw,bh,(long)slot_idx);
      drop_pending_cover_locked();
     }
    }
@@ -2525,15 +4377,65 @@ static void publish(void){
  }
  /* A visible Cover and Android's background lifecycle are separate.
   * The manager can freeze this family once both have completed. */
+ if(cover_attached&&status_bar_visible)status_bar_hide_locked();
  if(cover_attached&&cover_lifecycle_complete&&!cover_ready_reported){
   cover_ready_reported=1;
   emit_cover_ready=1;
+ }
+ if(want_unmap_idle&&surface){
+  want_unmap_idle=0;
+  want_lower=0;
+  want_raise=0;
+  drop_pending_cover_locked();
+  cover_attached=0;
+  cover_clear_requested=0;
+  cover_restore_requested=0;
+  cover_resume_frame=0;
+  last_cover_valid=0;
+  last_cover_slot=-1;
+  status_bar_hide_locked();
+  for(struct gpu_layer *p=gpu_layers;p;p=p->next){
+   if(p->id==SD_DIM_LAYER_ID&&p->color_layer){
+    p->visible=0;p->color_pending=0;
+    if(p->surface){wl_surface_attach(p->surface,NULL,0,0);wl_surface_commit(p->surface);}
+    color_buffer_drop(p);
+   }
+   if(p->subsurface)wl_subsurface_set_position(p->subsurface,-4*source_w,-4*source_h);
+   for(struct sd_gpu_gen *g=p->gens;g;g=g->layer_next){
+    if(g->subsurface)wl_subsurface_set_position((struct wl_subsurface*)g->subsurface,-4*source_w,-4*source_h);
+   }
+  }
+  if(extended_surface)qt_extended_surface_lower(extended_surface);
+  if(native_shell_surface||xdg_surface||atomic_load_explicit(&embedded_mode,memory_order_acquire)){
+   wl_surface_attach(surface,NULL,0,0);
+   wl_surface_commit(surface);
+   gpu_parent_mapped=0;
+   gpu_startup_mapped=0;
+   gpu_first_frame_pending=0;
+   defer_startup_backdrop=1;
+   atomic_store_explicit(&gpu_steady_fastpath,0,memory_order_release);
+   atomic_store(&close_requested,0);
+   emit_unmapped=1;
+  }
+ }
+ if(want_restore_embed_layers&&surface){
+  want_restore_embed_layers=0;
+  int restored=0;
+  for(struct gpu_layer *p=gpu_layers;p;p=p->next){
+   if(p->retired||!p->visible)continue;
+   if(p->subsurface){wl_subsurface_set_position(p->subsurface,p->phys_x,p->phys_y);restored=1;}
+   for(struct sd_gpu_gen *g=p->gens;g;g=g->layer_next){
+    if(g->subsurface&&g->state<=SD_GPU_GEN_R0_KEEP){wl_subsurface_set_position((struct wl_subsurface*)g->subsurface,g->x,g->y);restored=1;}
+   }
+  }
+  status_bar_dirty=1;
+  if(restored)wl_surface_commit(surface);
  }
  if(want_lower&&extended_surface){qt_extended_surface_lower(extended_surface);want_lower=0;}
  if(want_raise&&extended_surface&&(!hardware_mode()||gpu_startup_mapped||gpu_parent_mapped)){qt_extended_surface_raise(extended_surface);want_raise=0;}
  int frame=want_frame,has_frame=0,bootstrap=0;struct buffer*b=NULL;
  const char *synthetic_frame_source="startup";
- int is_bg=(cached_visibility==0||cached_visibility==3)&&cached_focus!=1&&(gpu_parent_mapped||software_first_frame);
+ int is_bg=is_visibility_background(cached_visibility)&&cached_focus!=1&&(gpu_parent_mapped||software_first_frame);
  int64_t now_vsync=monotonic_ns();
  if(is_bg){
   synthetic_frame_source="background";
@@ -2571,7 +4473,7 @@ static void publish(void){
  }else{
   int changed=dirty;
   for(int i=0;i<buffer_count;i++)if(!buffers[i].busy){b=&buffers[i];break;}
-  if(changed&&b){
+  if(changed&&b&&latest){
    int64_t copy_started=perf_on?monotonic_ns():0;
    int lw=latest_w>0?latest_w:source_w,lh=latest_h>0?latest_h:source_h;
    copy_scaled(b->pixels,latest,lw,lh,width,height);
@@ -2588,7 +4490,7 @@ static void publish(void){
     gpu_clock_event("arm",now_vsync);
  }
  force_commit_init();
- if(has_frame&&b){if(early_window&&!software_first_frame){software_first_frame=1;host_window_event("first-frame",1);}b->busy=1;b->ready=0;wl_surface_attach(surface,b->object,0,0);wl_surface_damage(surface,0,0,width,height);last_attached=b;}
+ if(has_frame&&b){if(!software_first_frame){software_first_frame=1;if(status_bar_wanted)status_bar_dirty=1;if(early_window)host_window_event("first-frame",1);}b->busy=1;b->ready=0;wl_surface_attach(surface,b->object,0,0);wl_surface_damage(surface,0,0,width,height);last_attached=b;}
  int commit_needed=has_frame||frame;
  if(commit_needed){
   if(!has_frame&&force_commit_mode==1&&last_attached){wl_surface_attach(surface,last_attached->object,0,0);wl_surface_damage(surface,0,0,1,1);}
@@ -2596,6 +4498,7 @@ static void publish(void){
  if(perf_on){if(has_frame)perf_frame_commits++;else if(commit_needed)perf_empty_commits++;}
  if(perf_on&&has_frame&&b)perf_record_commit(b);
  pthread_mutex_unlock(&lock);
+ if(emit_unmapped)host_window_event("unmapped",1);
  if(emit_gpu_busy)host_window_event("gpu-busy",gpu_busy_val);
  if(emit_cover_ready)host_window_event("cover-ready",1);
  if(bootstrap){
@@ -2608,46 +4511,123 @@ static void publish(void){
 }
 static void *run_window(void *unused) {
     (void)unused;
+    struct wl_registry *r = NULL;
+    pthread_once(&ready_cond_once, init_ready_condition);
+    set_start_phase("connect");
     if (!early_window) callbacks_available();
-    if (hardware_mode()) {
+    if (!display) {
         sd_window_gpu_display();
-    } else {
-        display = wl_display_connect(NULL);
     }
     if (!display) {
-        snprintf(failure, sizeof(failure), "Wayland connection failed: %s", strerror(errno));
+        char msg[256];
+        snprintf(msg, sizeof(msg), "Wayland connection failed: %s", strerror(errno));
+        set_failure_if_empty(msg);
         goto failed;
     }
-    struct wl_registry *r = wl_display_get_registry(display);
+    set_start_phase("registry");
+    r = wl_display_get_registry(display);
+    if (!r) {
+        set_failure_if_empty("Wayland registry unavailable");
+        goto failed;
+    }
     wl_registry_add_listener(r, &registry_listener, NULL);
     if (wl_display_roundtrip(display) < 0 || !compositor || !shm || (!shell && !(surface_extension && native_shell))) {
-        snprintf(failure, sizeof(failure), "Required Wayland globals unavailable");
+        set_failure_if_empty("Required Wayland globals unavailable");
         goto failed;
     }
     if (primary_output) (void)wl_display_roundtrip(display);
     sd_clipboard_ensure_device(display, seat, keyboard != NULL);
+    set_start_phase("surface");
     surface = wl_compositor_create_surface(compositor);
+    if (!surface) {
+        set_failure_if_empty("Wayland surface creation failed");
+        goto failed;
+    }
     if (surface_extension) {
         extended_surface = qt_surface_extension_get_extended_surface(surface_extension, surface);
-        qt_extended_surface_add_listener(extended_surface, &extended_listener, NULL);
-        int init_rot = atomic_load_explicit(&display_rotation, memory_order_acquire);
-        int32_t init_mask = (init_rot == 1) ? 2 : (init_rot == 3) ? 8 : 1;
-        qt_extended_surface_set_content_orientation_mask(extended_surface, init_mask);
-        applied_display_rotation = init_rot;
+        if (extended_surface) {
+            qt_extended_surface_add_listener(extended_surface, &extended_listener, NULL);
+            if (window_category[0]) {
+                sd_send_qt_string_property(extended_surface, "CATEGORY", window_category);
+                fprintf(stderr, "SDWINDOW=category|value=%s\n", window_category);
+            }
+            int init_rot = atomic_load_explicit(&display_rotation, memory_order_acquire);
+            int32_t init_mask = (init_rot == 1) ? 2 : (init_rot == 3) ? 8 : 1;
+            qt_extended_surface_set_content_orientation_mask(extended_surface, init_mask);
+            applied_display_rotation = init_rot;
+        }
     }
     create_window_role();
     wl_surface_commit(surface);
-    while (!configured) {
-        if (wl_display_dispatch(display) < 0) goto failed;
+    set_start_phase("configure");
+    while (!configured && running) {
+        while (wl_display_prepare_read(display) != 0) {
+            if (wl_display_dispatch_pending(display) < 0) {
+                set_failure_if_empty("Wayland dispatch failed during configure");
+                goto failed;
+            }
+        }
+        if (wl_display_flush(display) < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+            wl_display_cancel_read(display);
+            set_failure_if_empty("Wayland flush failed during configure");
+            goto failed;
+        }
+        struct pollfd cfd = { wl_display_get_fd(display), POLLIN, 0 };
+        int cn = poll(&cfd, 1, 250);
+        if (cn > 0 && (cfd.revents & POLLIN)) {
+            if (wl_display_read_events(display) < 0 || wl_display_dispatch_pending(display) < 0) {
+                set_failure_if_empty("Wayland read failed during configure");
+                goto failed;
+            }
+        } else {
+            wl_display_cancel_read(display);
+            if (cn > 0 && (cfd.revents & (POLLHUP | POLLERR | POLLNVAL))) {
+                set_failure_if_empty("Wayland compositor disconnected during configure");
+                goto failed;
+            }
+            if (cn < 0 && errno != EINTR) {
+                set_failure_if_empty("Wayland poll failed during configure");
+                goto failed;
+            }
+        }
     }
-    if (prepare_display() < 0) goto failed;
-    if (hardware_mode() && create_gpu_background() < 0) {
-        snprintf(failure, sizeof(failure), "GPU host background failed");
+    if (!configured) {
+        set_failure_if_empty("timeout|phase=configure");
         goto failed;
     }
-    if (hardware_mode()) {
+    set_start_phase("prepare");
+    if (prepare_display() < 0) {
+        set_failure_if_empty("Wayland display preparation failed");
+        goto failed;
+    }
+    if (wl_proxy) {
+        set_start_phase("proxy");
+        sd_wl_proxy_set_host_objects(
+            wl_proxy,
+            wl_proxy_get_id((struct wl_proxy *)surface),
+            subcompositor ? wl_proxy_get_id((struct wl_proxy *)subcompositor) : 0,
+            extended_surface ? wl_proxy_get_id((struct wl_proxy *)extended_surface) : 0,
+            legacy_subsurface_stack);
+        sd_wl_proxy_set_host_size(wl_proxy, width, height);
+        char psock[108];
+        if (compute_embed_socket_path(psock, sizeof(psock))) {
+            if (sd_wl_proxy_listen(wl_proxy, psock) < 0) {
+                fprintf(stderr, "SDWLPROXY=listen_failed|path=%s|errno=%d\n", psock, errno);
+            }
+        }
+    }
+    int is_emb_start = atomic_load_explicit(&embedded_mode, memory_order_acquire);
+    if (hardware_mode() && !is_emb_start) {
+        set_start_phase("gpu-bg");
+        if (create_gpu_background() < 0) {
+            set_failure_if_empty("GPU host background failed");
+            goto failed;
+        }
+    }
+    if (hardware_mode() && !is_emb_start && !defer_startup_backdrop) {
+        set_start_phase("gpu-startup");
         if (sd_hwui_background_startup(getenv("SAILDROID_STARTUP_ICON"), source_w, source_h) != 0) {
-            snprintf(failure, sizeof(failure), "GPU initial presentation failed");
+            set_failure_if_empty("GPU initial presentation failed");
             goto failed;
         }
         gpu_startup_mapped = 1;
@@ -2656,6 +4636,7 @@ static void *run_window(void *unused) {
     }
     int64_t alloc_started = monotonic_ns();
     if (!hardware_mode()) {
+        set_start_phase("shm");
         for (int i = 0; i < buffer_count; i++) {
             if (allocate_buffer(&buffers[i])) {
                 snprintf(failure, sizeof(failure), "SHM allocation failed");
@@ -2663,10 +4644,12 @@ static void *run_window(void *unused) {
             }
         }
         if (perf_on) perf_alloc_ns = monotonic_ns() - alloc_started;
-        buffers[0].busy = 1;
-        wl_surface_attach(surface, buffers[0].object, 0, 0);
-        wl_surface_damage(surface, 0, 0, width, height);
-        wl_surface_commit(surface);
+        if (!(is_emb_start && defer_startup_backdrop)) {
+            buffers[0].busy = 1;
+            wl_surface_attach(surface, buffers[0].object, 0, 0);
+            wl_surface_damage(surface, 0, 0, width, height);
+            wl_surface_commit(surface);
+        }
     }
     wl_display_flush(display);
     pthread_mutex_lock(&lock);
@@ -2680,12 +4663,16 @@ static void *run_window(void *unused) {
         while (wl_display_prepare_read(display) != 0) {
             if (wl_display_dispatch_pending(display) < 0) { wayland_io_broken = 1; goto done; }
         }
-        wl_display_flush(display);
+        if (wl_display_flush(display) < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+            wl_display_cancel_read(display);
+            wayland_io_broken = 1;
+            goto done;
+        }
         struct pollfd fds[] = {{wl_display_get_fd(display), POLLIN, 0}, {wake_fd, POLLIN, 0}};
         /* Perf #1: sleep indefinitely (-1) when no timer is armed (0 idle wakeups/sec). */
         int wait_ms = -1;
         pthread_mutex_lock(&lock);
-        int bg_poll = (cached_visibility == 0 || cached_visibility == 3) && cached_focus != 1 && (gpu_parent_mapped || software_first_frame);
+        int bg_poll = is_visibility_background(cached_visibility) && cached_focus != 1 && (gpu_parent_mapped || software_first_frame);
         if (((hardware_mode() && !gpu_parent_mapped) || bg_poll) && want_frame) {
             int64_t left = bootstrap_next_ns - monotonic_ns();
             int ms = left > 0 ? (int)((left + 999999) / 1000000) : 0;
@@ -2714,6 +4701,7 @@ static void *run_window(void *unused) {
             if (wl_display_read_events(display) < 0) { wayland_io_broken = 1; break; }
         } else {
             wl_display_cancel_read(display);
+            if (fds[0].revents & (POLLHUP | POLLERR | POLLNVAL)) { wayland_io_broken = 1; break; }
         }
         if (fds[1].revents & POLLIN) {
             uint64_t value;
@@ -2748,6 +4736,8 @@ done:
     }
     pthread_mutex_lock(&lock);
     back_ind_destroy_locked();
+    status_bar_destroy_locked();
+    free_main_buffers_locked();
     pthread_mutex_unlock(&lock);
     if (extended_surface) {
         qt_extended_surface_destroy(extended_surface);
@@ -2760,27 +4750,41 @@ done:
     if (toplevel) { xdg_toplevel_destroy(toplevel); toplevel = NULL; }
     if (xdg_surface) { xdg_surface_destroy(xdg_surface); xdg_surface = NULL; }
     if (old_surface) { wl_surface_destroy(old_surface); }
+    if (viewporter) { wp_viewporter_destroy(viewporter); viewporter = NULL; }
     if (primary_output) { wl_output_destroy(primary_output); primary_output = NULL; output_refresh_mhz = 0; }
     if (parent_backdrop) { wl_buffer_destroy(parent_backdrop); parent_backdrop = NULL; }
     sd_clipboard_shutdown();
+    if (r) { wl_registry_destroy(r); r = NULL; }
     if (old_display) {
         wl_display_flush(old_display);
         wl_display_disconnect(old_display);
     }
+    pthread_mutex_lock(&proxy_lock);
+    if (wl_proxy) {
+        struct sd_wl_proxy *old_proxy = wl_proxy;
+        wl_proxy = NULL;
+        wl_proxy_upstream_fd = -1;
+        sd_wl_proxy_destroy(old_proxy);
+    }
+    pthread_mutex_unlock(&proxy_lock);
     int requested = 0;
     pthread_mutex_lock(&lock);
     ++cover_cancel_sequence;
     uint64_t teardown_gen=cover_cancel_sequence+1;
     drop_pending_cover_locked();
     cover_attached=0;
+    cover_clear_requested=0;
     cover_restore_requested=0;
     cover_resume_frame=0;
+    last_cover_valid=0;
+    last_cover_slot=-1;
     atomic_store_explicit(&gpu_steady_fastpath,0,memory_order_release);
     cover_lifecycle_complete=0;
     cover_ready_reported=0;
     requested = teardown_requested;
     teardown_done = 1;
     running = 0;
+    close_wake_fd();
     pthread_cond_broadcast(&ready_condition);
     pthread_mutex_unlock(&lock);
     egl_cover_cancel(teardown_gen);
@@ -2798,22 +4802,67 @@ done:
     return NULL;
 failed:
     perf_dump();
+    pthread_mutex_lock(&lock);
+    struct wl_surface *fail_surface = surface;
+    struct wl_display *fail_display = display;
+    surface = NULL;
+    display = NULL;
+    if (seat_touch) { wl_touch_destroy(seat_touch); seat_touch = NULL; }
+    if (seat_pointer) { wl_pointer_destroy(seat_pointer); seat_pointer = NULL; }
+    if (keyboard) { wl_keyboard_destroy(keyboard); keyboard = NULL; keyboard_focus_known = 0; }
+    back_ind_destroy_locked();
+    status_bar_destroy_locked();
+    free_main_buffers_locked();
+    pthread_mutex_unlock(&lock);
+    if (frame_callback) { wl_callback_destroy(frame_callback); frame_callback = NULL; frame_callback_armed_ns = 0; }
+    if (extended_surface) { qt_extended_surface_destroy(extended_surface); extended_surface = NULL; }
+    if (native_shell_surface) { wl_shell_surface_destroy(native_shell_surface); native_shell_surface = NULL; }
+    if (toplevel) { xdg_toplevel_destroy(toplevel); toplevel = NULL; }
+    if (xdg_surface) { xdg_surface_destroy(xdg_surface); xdg_surface = NULL; }
+    if (fail_surface) { wl_surface_destroy(fail_surface); }
+    if (viewporter) { wp_viewporter_destroy(viewporter); viewporter = NULL; }
+    if (primary_output) { wl_output_destroy(primary_output); primary_output = NULL; output_refresh_mhz = 0; }
+    if (parent_backdrop) { wl_buffer_destroy(parent_backdrop); parent_backdrop = NULL; }
     sd_clipboard_shutdown();
+    if (r) { wl_registry_destroy(r); r = NULL; }
+    if (fail_display) wl_display_disconnect(fail_display);
+    pthread_mutex_lock(&proxy_lock);
+    if (wl_proxy) {
+        struct sd_wl_proxy *old_proxy = wl_proxy;
+        wl_proxy = NULL;
+        wl_proxy_upstream_fd = -1;
+        sd_wl_proxy_destroy(old_proxy);
+    }
+    pthread_mutex_unlock(&proxy_lock);
     pthread_mutex_lock(&lock);
     ready = -1;
     running = 0;
+    teardown_done = 1;
+    close_wake_fd();
     pthread_cond_broadcast(&ready_condition);
     pthread_mutex_unlock(&lock);
-    if (display) wl_display_disconnect(display);
     if (thread_env) (*vm)->DetachCurrentThread(vm);
     return NULL;
+}
+JNIEXPORT jint JNICALL Java_SdWindowHost_nativeVulkanApiVersion(JNIEnv*e,jclass c){
+ (void)e;(void)c;
+ if(!hardware_mode())return 0;
+ int (*fn)(void)=(int(*)(void))dlsym(RTLD_DEFAULT,"sd_vulkan_api_version");
+ return fn?(jint)fn():0;
+}
+JNIEXPORT jint JNICALL Java_SdWindowHost_nativeVulkanLevel(JNIEnv*e,jclass c){
+ (void)e;(void)c;
+ if(!hardware_mode())return -1;
+ int (*fn)(void)=(int(*)(void))dlsym(RTLD_DEFAULT,"sd_vulkan_hardware_level");
+ return fn?(jint)fn():-1;
 }
 JNIEXPORT void JNICALL Java_SdWindowHost_nativeSelectHardware(JNIEnv*e,jclass c,jboolean enabled){
  (void)c;
  const char *prev_hwui=getenv("SAILDROID_HWUI");
  if(!enabled&&prev_hwui&&!strcmp(prev_hwui,"1"))atomic_store(&headless_had_hwui,1);
  atomic_store(&selected_hardware,enabled?1:0);setenv("SAILDROID_HWUI",enabled?"1":"0",1);wake_host();
- pthread_mutex_lock(&lock);struct timespec deadline;clock_gettime(CLOCK_REALTIME,&deadline);deadline.tv_sec+=8;
+ pthread_once(&ready_cond_once,init_ready_condition);
+ pthread_mutex_lock(&lock);struct timespec deadline;set_mono_deadline(&deadline,8000);
  while(early_gpu&&!enabled){if(pthread_cond_timedwait(&ready_condition,&lock,&deadline)==ETIMEDOUT){pthread_mutex_unlock(&lock);(*e)->ThrowNew(e,(*e)->FindClass(e,"java/lang/IllegalStateException"),"Software backend handoff timed out");return;}}
  pthread_mutex_unlock(&lock);
 }
@@ -2839,29 +4888,64 @@ static int start_window(const char *ts, const char *as, int w, int h) {
     configured = 0;
     snprintf(title, sizeof(title), "%s", ts);
     snprintf(app_id, sizeof(app_id), "%s", as);
+    pthread_once(&ready_cond_once, init_ready_condition);
+    pthread_mutex_lock(&wake_lock);
+    if (wake_fd >= 0) { close(wake_fd); wake_fd = -1; }
     wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-    if (wake_fd < 0) {
+    int wfd_ok = wake_fd >= 0;
+    pthread_mutex_unlock(&wake_lock);
+    if (!wfd_ok) {
         pthread_mutex_unlock(&lock);
         return JNI_FALSE;
     }
+    ready = 0;
+    failure[0] = '\0';
+    start_phase = "spawn";
     teardown_requested = 0;
     teardown_done = 0;
     wayland_io_broken = 0;
+    atomic_store_explicit(&close_requested, 0, memory_order_release);
     running = 1;
-    pthread_create(&thread, NULL, run_window, NULL);
+    int create_rc = pthread_create(&thread, NULL, run_window, NULL);
+    if (create_rc != 0) {
+        char local_fail[256];
+        snprintf(failure, sizeof(failure), "pthread_create failed: %s", strerror(create_rc));
+        snprintf(local_fail, sizeof(local_fail), "%s", failure);
+        ready = -1;
+        running = 0;
+        teardown_done = 1;
+        close_wake_fd();
+        pthread_mutex_unlock(&lock);
+        fprintf(stderr, "SDWINDOW=start_failed|%s\n", local_fail);
+        return JNI_FALSE;
+    }
+    pthread_detach(thread);
+    long timeout_ms = 25000;
+    const char *env_to = getenv("SAILDROID_WINDOW_START_TIMEOUT_MS");
+    if (env_to && env_to[0]) {
+        long parsed = strtol(env_to, NULL, 10);
+        if (parsed >= 2000 && parsed <= 60000) timeout_ms = parsed;
+    }
     struct timespec deadline;
-    clock_gettime(CLOCK_REALTIME, &deadline);
-    deadline.tv_sec += 8;
+    set_mono_deadline(&deadline, timeout_ms);
     while (!ready) {
         if (pthread_cond_timedwait(&ready_condition, &lock, &deadline) == ETIMEDOUT) {
+            if (failure[0] == '\0') {
+                snprintf(failure, sizeof(failure), "timeout|ms=%ld|phase=%s",
+                         timeout_ms, start_phase ? start_phase : "unknown");
+            }
             running = 0;
             break;
         }
     }
     int success = ready == 1;
+    char fail_copy[256];
+    snprintf(fail_copy, sizeof(fail_copy), "%s", failure);
     pthread_mutex_unlock(&lock);
     if (success) {
-        if (early_window) host_window_event("mapped", 1);
+        if (atomic_load_explicit(&embedded_mode, memory_order_acquire)) {
+            host_window_event("embedded", 1);
+        } else if (early_window) host_window_event("mapped", 1);
         else {
             void (*watch_wl)(int) = dlsym(RTLD_DEFAULT, "sd_host_watch_wayland_fd");
             int wfd = sd_window_display_fd();
@@ -2875,7 +4959,7 @@ static int start_window(const char *ts, const char *as, int w, int h) {
             fprintf(stderr, "SDWINDOW=activation_unavailable|errno=%d\n", errno);
         }
     } else {
-        fprintf(stderr, "SDWINDOW=start_failed|%s\n", failure);
+        fprintf(stderr, "SDWINDOW=start_failed|%s\n", fail_copy);
     }
     return success;
 }
@@ -2897,9 +4981,13 @@ JNIEXPORT jlong JNICALL Java_SdWindowHost_nativeCoverFrame(JNIEnv*e,jclass c,jin
  uint64_t sequence=cover_cancel_sequence;
  if(width>0&&height>0){
   cover_buffer_dimensions(&dst_w,&dst_h);
-  for(unsigned i=0;i<2;i++){
-   if(cover_buffers[i].object&&cover_buffers[i].buf_w==dst_w&&cover_buffers[i].buf_h==dst_h&&!cover_buffers[i].busy&&!cover_buffers[i].reserved){
-    direct=&cover_buffers[i];direct->reserved=1;direct->ready=0;break;
+  for(unsigned pass=0;pass<2&&!direct;pass++){
+   for(unsigned i=0;i<2;i++){
+    if(!cover_buffers[i].object||cover_buffers[i].buf_w!=dst_w||cover_buffers[i].buf_h!=dst_h||cover_buffers[i].busy||cover_buffers[i].reserved)continue;
+    if(pass==0&&last_cover_valid&&(int)i==last_cover_slot)continue;
+    direct=&cover_buffers[i];direct->reserved=1;direct->ready=0;
+    if(last_cover_valid&&(int)i==last_cover_slot){last_cover_valid=0;last_cover_slot=-1;}
+    break;
    }
   }
  }
@@ -2911,11 +4999,16 @@ JNIEXPORT jlong JNICALL Java_SdWindowHost_nativeCoverFrame(JNIEnv*e,jclass c,jin
    (*e)->ReleasePrimitiveArrayCritical(e,data,java_pixels,JNI_ABORT);
    pthread_mutex_lock(&lock);
    direct->reserved=0;
-   if(sequence!=cover_cancel_sequence){pthread_mutex_unlock(&lock);return -1;}
+   if(sequence!=cover_cancel_sequence){
+    if(cover_clear_requested||!is_visibility_background(cached_visibility)||cached_focus==1){
+     pthread_mutex_unlock(&lock);return -1;
+    }
+    sequence=cover_cancel_sequence;
+   }
    free(cover_pixels);cover_pixels=NULL;
    for(unsigned i=0;i<2;i++)if(&cover_buffers[i]!=direct)cover_buffers[i].ready=0;
    direct->src_w=w;direct->src_h=h;direct->ready=1;
-   cover_width=w;cover_height=h;cover_pending=1;cover_lifecycle_complete=0;
+   cover_width=w;cover_height=h;cover_pending=1;cover_clear_requested=0;cover_lifecycle_complete=0;
    if(cover_ready_reported){cover_ready_reported=0;emit_clear=1;}
    pthread_mutex_unlock(&lock);
    if(emit_clear)host_window_event("cover-ready",0);
@@ -2928,9 +5021,14 @@ JNIEXPORT jlong JNICALL Java_SdWindowHost_nativeCoverFrame(JNIEnv*e,jclass c,jin
  (*e)->GetIntArrayRegion(e,data,0,w*h,(jint*)pixels);
  if((*e)->ExceptionCheck(e)){free(pixels);return -1;}
  pthread_mutex_lock(&lock);
- if(sequence!=cover_cancel_sequence){pthread_mutex_unlock(&lock);free(pixels);return -1;}
+ if(sequence!=cover_cancel_sequence){
+  if(cover_clear_requested||!is_visibility_background(cached_visibility)||cached_focus==1){
+   pthread_mutex_unlock(&lock);free(pixels);return -1;
+  }
+  sequence=cover_cancel_sequence;
+ }
  for(unsigned i=0;i<2;i++)cover_buffers[i].ready=0;
- free(cover_pixels);cover_pixels=pixels;cover_width=w;cover_height=h;cover_pending=1;cover_lifecycle_complete=0;
+ free(cover_pixels);cover_pixels=pixels;cover_width=w;cover_height=h;cover_pending=1;cover_clear_requested=0;cover_lifecycle_complete=0;
  if(cover_ready_reported){cover_ready_reported=0;emit_clear=1;}
  pthread_mutex_unlock(&lock);
  if(emit_clear)host_window_event("cover-ready",0);
@@ -2947,7 +5045,84 @@ JNIEXPORT void JNICALL Java_SdWindowHost_nativeCoverLifecycleComplete(JNIEnv*e,j
 }
 JNIEXPORT void JNICALL Java_SdWindowHost_nativeCoverCancel(JNIEnv*e,jclass c){
  (void)e;(void)c;
+ pthread_mutex_lock(&lock);
+ int bg=is_visibility_background(cached_visibility);
+ pthread_mutex_unlock(&lock);
+ if(bg)return;
  cancel_cover();
+}
+JNIEXPORT jlong JNICALL Java_SdWindowHost_nativeCoverRestoreRetained(JNIEnv*e,jclass c){
+ (void)e;(void)c;
+ pthread_mutex_lock(&lock);
+ int in_bg=is_visibility_background(cached_visibility)||(cached_visibility<0&&cached_focus!=1);
+ if(!running||teardown_done||!in_bg||!surface||!gpu_parent_mapped||cover_clear_requested){
+  pthread_mutex_unlock(&lock);
+  return -1;
+ }
+ uint64_t seq=cover_cancel_sequence;
+ if(cover_pending){
+  int done=cover_lifecycle_complete;
+  pthread_mutex_unlock(&lock);
+  return done?-1:(jlong)seq;
+ }
+ if(cover_attached){
+  if(!cover_restore_requested&&cover_lifecycle_complete&&cover_ready_reported){
+   pthread_mutex_unlock(&lock);
+   return -1;
+  }
+  cover_restore_requested=0;
+  cover_resume_frame=0;
+  cover_lifecycle_complete=0;
+  fprintf(stderr,"SDCOVER=retained|mode=keep-attached|seq=%llu\n",(unsigned long long)seq);
+  pthread_mutex_unlock(&lock);
+  wake_host();
+  return (jlong)seq;
+ }
+ if(last_cover_valid&&(last_cover_slot==0||last_cover_slot==1)){
+  struct buffer *slot=&cover_buffers[last_cover_slot];
+  if(slot->object&&!slot->reserved){
+   drop_pending_cover_locked();
+   slot->ready=1;
+   cover_pending=1;
+   cover_width=slot->src_w>0?slot->src_w:slot->buf_w;
+   cover_height=slot->src_h>0?slot->src_h:slot->buf_h;
+   cover_restore_requested=0;
+   cover_resume_frame=0;
+   cover_lifecycle_complete=0;
+   int emit_clear=0;
+   if(cover_ready_reported){cover_ready_reported=0;emit_clear=1;}
+   fprintf(stderr,"SDCOVER=retained|mode=reattach|slot=%d|seq=%llu\n",last_cover_slot,(unsigned long long)seq);
+   pthread_mutex_unlock(&lock);
+   if(emit_clear)host_window_event("cover-ready",0);
+   wake_host();
+   return (jlong)seq;
+  }
+ }
+ pthread_mutex_unlock(&lock);
+ return -1;
+}
+JNIEXPORT void JNICALL Java_SdWindowHost_nativeCoverClearRetained(JNIEnv*e,jclass c){
+ (void)e;(void)c;
+ int emit_clear=0;
+ uint64_t new_gen=0;
+ pthread_mutex_lock(&lock);
+ ++cover_cancel_sequence;
+ new_gen=cover_cancel_sequence+1;
+ drop_pending_cover_locked();
+ last_cover_valid=0;
+ last_cover_slot=-1;
+ cover_lifecycle_complete=0;
+ if(cover_attached){
+  cover_clear_requested=1;
+  cover_restore_requested=0;
+  cover_resume_frame=0;
+  atomic_store_explicit(&gpu_steady_fastpath,0,memory_order_release);
+ }
+ if(cover_ready_reported){cover_ready_reported=0;emit_clear=1;}
+ pthread_mutex_unlock(&lock);
+ egl_cover_purge(new_gen);
+ if(emit_clear)host_window_event("cover-ready",0);
+ wake_host();
 }
 JNIEXPORT void JNICALL Java_SdWindowHost_nativeMarkAppWindow(JNIEnv*e,jclass c,jint id){
  (void)e;(void)c;
@@ -2965,21 +5140,27 @@ JNIEXPORT jintArray JNICALL Java_SdWindowHost_nativeCoverSubsurfaces(JNIEnv*e,jc
  int egl_ids[16];
  int count = 0, egl_count = 0;
  uint64_t gen = 0;
+ int rot = atomic_load_explicit(&display_rotation, memory_order_relaxed);
  pthread_mutex_lock(&lock);
  gen = cover_cancel_sequence + 1;
+ int screen_w = (rot == 1 || rot == 3) ? source_h : source_w;
+ int screen_h = (rot == 1 || rot == 3) ? source_w : source_h;
  for (struct gpu_layer *p = gpu_layers; p && count < MAX_ITEMS; p = p->next) {
-  if (p->is_app_window || p->retired || !p->visible || p->width < 1 || p->height < 1) continue;
+  if (p->id <= 0 || p->is_app_window || p->retired || !p->visible || p->width < 1 || p->height < 1) continue;
+  int eff_w = p->disp_w > 0 ? p->disp_w : p->width;
+  int eff_h = p->disp_h > 0 ? p->disp_h : p->height;
+  if (screen_w > 0 && screen_h > 0 && (p->x + eff_w <= 0 || p->x >= screen_w || p->y + eff_h <= 0 || p->y >= screen_h)) continue;
   int kind = 0;
   if (p->color_layer) kind = 1;
-  else if (p->cpu_layer && p->cpu_ready && p->cpu_ready_w > 0 && p->cpu_ready_h > 0) kind = 2;
+  else if (p->cpu_layer && cpu_has_frame_locked(p)) kind = 2;
   else if (!p->cpu_layer && p->current != NULL) kind = 3;
   if (kind == 0) continue;
   jint *dst = items + count * STRIDE;
   dst[0] = p->id;
   dst[1] = p->x;
   dst[2] = p->y;
-  dst[3] = p->width;
-  dst[4] = p->height;
+  dst[3] = p->disp_w > 0 ? p->disp_w : p->width;
+  dst[4] = p->disp_h > 0 ? p->disp_h : p->height;
   dst[5] = p->z;
   dst[6] = kind;
   dst[7] = (jint)p->color;
@@ -3009,9 +5190,35 @@ JNIEXPORT jintArray JNICALL Java_SdWindowHost_nativeCoverCaptureLayer(JNIEnv*e,j
  struct gpu_layer *p=find_gpu_layer(id);
  if(p&&!p->retired){
   opaque=p->opaque;
-  if(p->cpu_layer&&p->cpu_ready&&p->cpu_ready_w>0&&p->cpu_ready_h>0){
+  const uint8_t *cbuf=NULL;
+  void *dmb_cap=NULL;
+  if(p->cpu_layer){
+   if(p->cpu_ready_is_dmb&&p->cpu_dmb_ready_slot>=0&&p->cpu_dmb[p->cpu_dmb_ready_slot].valid&&
+      p->cpu_dmb_ready_slot!=p->cpu_dmb_locked_slot){
+    struct sd_cpu_dmb_slot *sl=&p->cpu_dmb[p->cpu_dmb_ready_slot];
+    dmb_cap=sl->buf;src_w=sl->w;src_h=sl->h;fmt=sl->fmt;
+   }else if(!p->cpu_ready_is_dmb&&p->cpu_ready&&p->cpu_ready_w>0&&p->cpu_ready_h>0){
+    cbuf=p->cpu_ready;src_w=p->cpu_ready_w;src_h=p->cpu_ready_h;fmt=p->cpu_ready_fmt;
+   }else if(p->cpu_present_is_dmb&&p->cpu_dmb_present_slot>=0&&p->cpu_dmb[p->cpu_dmb_present_slot].valid&&
+            p->cpu_dmb_present_slot!=p->cpu_dmb_locked_slot){
+    struct sd_cpu_dmb_slot *sl=&p->cpu_dmb[p->cpu_dmb_present_slot];
+    dmb_cap=sl->buf;src_w=sl->w;src_h=sl->h;fmt=sl->fmt;
+   }else if(!p->cpu_present_is_dmb&&p->cpu_present_buf&&p->cpu_present_w>0&&p->cpu_present_h>0){
+    cbuf=p->cpu_present_buf;src_w=p->cpu_present_w;src_h=p->cpu_present_h;fmt=p->cpu_present_fmt;
+   }
+  }
+  int dmb_mapped=0;
+  if(!cbuf&&dmb_cap&&g_cpu_dmb.ready){
+   if(fmt==SD_HAL_PIXEL_FORMAT_YV12||fmt==SD_HAL_PIXEL_FORMAT_YCrCb_420_SP){
+    sd_dm_ycbcr_t yuv={0};
+    if(g_cpu_dmb.lock_ycbcr(dmb_cap,1 /* READ */,&yuv)&&yuv.y){cbuf=yuv.y;dmb_mapped=1;}
+   }else{
+    cbuf=g_cpu_dmb.lock(dmb_cap,1 /* READ */);
+    dmb_mapped=(cbuf!=NULL);
+   }
+  }
+  if(cbuf){
    is_cpu=1;
-   src_w=p->cpu_ready_w;src_h=p->cpu_ready_h;fmt=p->cpu_ready_fmt;
    dst_w=src_w;dst_h=src_h;
    if(dst_w>maxW){dst_h=(int)(((int64_t)dst_h*maxW+dst_w/2)/dst_w);dst_w=maxW;}
    if(dst_h>maxH){dst_w=(int)(((int64_t)dst_w*maxH+dst_h/2)/dst_h);dst_h=maxH;}
@@ -3019,12 +5226,13 @@ JNIEXPORT jintArray JNICALL Java_SdWindowHost_nativeCoverCaptureLayer(JNIEnv*e,j
    if(dst_h<1)dst_h=1;
    cpu_argb=malloc((size_t)dst_w*(size_t)dst_h*4u);
    if(cpu_argb){
-    cpu_copy_frame(cpu_argb,dst_w,dst_h,p->cpu_ready,src_w,src_h,fmt);
+    cpu_copy_frame(cpu_argb,dst_w,dst_h,cbuf,src_w,src_h,fmt);
     if(opaque){
      size_t total=(size_t)dst_w*(size_t)dst_h;
      for(size_t i=0;i<total;i++)cpu_argb[i]|=0xff000000u;
     }
    }
+   if(dmb_mapped)g_cpu_dmb.unlock(dmb_cap);
   }else if(!p->color_layer&&!p->cpu_layer&&p->current!=NULL){
    is_egl=1;
   }
@@ -3045,7 +5253,7 @@ JNIEXPORT jintArray JNICALL Java_SdWindowHost_nativeCoverCaptureLayer(JNIEnv*e,j
  if(is_egl){
   int w=0,h=0;
   uint32_t *px=NULL;
-  if(egl_cover_wait(gen,id,70,&w,&h,&px)==0&&px&&w>0&&h>0){
+  if(egl_cover_wait(gen,id,120,&w,&h,&px)==0&&px&&w>0&&h>0){
    jintArray arr=(*e)->NewIntArray(e,w*h);
    if(arr){
     (*e)->SetIntArrayRegion(e,arr,0,w*h,(const jint*)px);
@@ -3090,6 +5298,10 @@ JNIEXPORT void JNICALL Java_SdWindowHost_nativePresent(JNIEnv*e,jclass c,jintArr
     if(!dim_ok||(*e)->GetArrayLength(e,data)!=w*h){(*e)->ThrowNew(e,(*e)->FindClass(e,"java/lang/IllegalArgumentException"),"Frame dimensions differ from display");return;}
     if(!direct_shm){
         pthread_mutex_lock(&lock);
+        if(!latest){
+            latest=calloc((size_t)source_w*source_h,sizeof(uint32_t));
+            if(!latest){pthread_mutex_unlock(&lock);return;}
+        }
         if(perf_on){perf_mutex_wait_ns=monotonic_ns()-perf_present_ns;perf_presents++;}
         (*e)->GetIntArrayRegion(e,data,0,w*h,(jint*)latest);
         latest_w=w;latest_h=h;
@@ -3159,11 +5371,9 @@ static void stop_window_sync(int wait_ms) {
     pthread_mutex_unlock(&lock);
     wake_host();
     if (wait_ms <= 0) return;
+    pthread_once(&ready_cond_once, init_ready_condition);
     struct timespec deadline;
-    clock_gettime(CLOCK_REALTIME, &deadline);
-    deadline.tv_nsec += (long)(wait_ms % 1000) * 1000000L;
-    deadline.tv_sec += wait_ms / 1000 + deadline.tv_nsec / 1000000000L;
-    deadline.tv_nsec %= 1000000000L;
+    set_mono_deadline(&deadline, wait_ms);
     pthread_mutex_lock(&lock);
     while (!teardown_done) {
         if (pthread_cond_timedwait(&ready_condition, &lock, &deadline) == ETIMEDOUT) break;
@@ -3207,6 +5417,44 @@ JNIEXPORT void JNICALL Java_SdWindowHost_nativeUpdateBackIndicator(
     }
     pthread_mutex_unlock(&lock);
     wake_host();
+}
+JNIEXPORT jboolean JNICALL Java_SdWindowHost_nativeUpdateStatusBar(
+        JNIEnv *e, jclass c, jboolean visible, jintArray pixels, jint w, jint h) {
+    (void)c;
+    uint32_t *copy = NULL;
+    if (visible && pixels != NULL) {
+        if (w < 1 || h < 1 || w > 4096 || h > 512) return JNI_FALSE;
+        jsize len = (*e)->GetArrayLength(e, pixels);
+        if ((int64_t)len != (int64_t)w * (int64_t)h) return JNI_FALSE;
+        copy = (uint32_t *)malloc((size_t)len * sizeof(uint32_t));
+        if (!copy) return JNI_FALSE;
+        (*e)->GetIntArrayRegion(e, pixels, 0, len, (jint *)copy);
+        if ((*e)->ExceptionCheck(e)) { free(copy); return JNI_FALSE; }
+    }
+    jboolean accepted = JNI_FALSE;
+    pthread_mutex_lock(&lock);
+    if (running && !teardown_done) {
+        accepted = JNI_TRUE;
+        if (!visible) {
+            status_bar_wanted = 0;
+            status_bar_dirty = 1;
+        } else {
+            status_bar_wanted = 1;
+            status_bar_dirty = 1;
+            if (copy) {
+                free(status_bar_pending_pixels);
+                status_bar_pending_pixels = copy;
+                status_bar_pending_w = w;
+                status_bar_pending_h = h;
+                status_bar_pixels_dirty = 1;
+                copy = NULL;
+            }
+        }
+    }
+    pthread_mutex_unlock(&lock);
+    free(copy);
+    if (accepted) wake_host();
+    return accepted;
 }
 static unsigned test_destroy_shm_buf(void *dpy, void *buf) {
     (void)dpy;
@@ -3339,6 +5587,176 @@ JNIEXPORT jboolean JNICALL Java_SdWindowHost_nativeMoveTaskToBack(JNIEnv*e,jclas
  if(available){host_window_event("task-background",1);wake_host();}
  return available?JNI_TRUE:JNI_FALSE;
 }
+JNIEXPORT void JNICALL Java_SdWindowHost_nativeUnmapIdle(JNIEnv*e,jclass c){
+ (void)e;(void)c;
+ pthread_mutex_lock(&lock);
+ int available=running&&surface!=NULL;
+ if(available){want_unmap_idle=1;want_raise=0;}
+ pthread_mutex_unlock(&lock);
+ if(available)wake_host();
+}
+JNIEXPORT void JNICALL Java_SdWindowHost_nativeDeferStartupBackdrop(JNIEnv*e,jclass c,jboolean defer){
+ (void)e;(void)c;
+ pthread_mutex_lock(&lock);
+ defer_startup_backdrop=defer?1:0;
+ pthread_mutex_unlock(&lock);
+}
+JNIEXPORT void JNICALL Java_SdWindowHost_nativeSetWindowCategory(JNIEnv*e,jclass c,jstring cat){
+ (void)c;
+ pthread_mutex_lock(&lock);
+ window_category[0]='\0';
+ if(cat){
+  const char *s=(*e)->GetStringUTFChars(e,cat,NULL);
+  if(s){
+   snprintf(window_category,sizeof(window_category),"%s",s);
+   (*e)->ReleaseStringUTFChars(e,cat,s);
+  }
+ }
+ pthread_mutex_unlock(&lock);
+}
+JNIEXPORT jboolean JNICALL Java_SdWindowHost_nativeSetEmbeddedMode(JNIEnv*e,jclass c,jboolean enabled,jstring sock){
+ (void)c;
+ pthread_mutex_lock(&lock);
+ if(display!=NULL||running){
+  int cur=atomic_load_explicit(&embedded_mode,memory_order_acquire);
+  pthread_mutex_unlock(&lock);
+  return (cur==(enabled?1:0))?JNI_TRUE:JNI_FALSE;
+ }
+ embed_socket_path[0]='\0';
+ int ok=0;
+ if(enabled){
+  if(sock){
+   const char *s=(*e)->GetStringUTFChars(e,sock,NULL);
+   if(s){
+    int n=snprintf(embed_socket_path,sizeof(embed_socket_path),"%s",s);
+    ok=(n>0&&(size_t)n<sizeof(embed_socket_path));
+    (*e)->ReleaseStringUTFChars(e,sock,s);
+   }
+  }else{
+   ok=compute_embed_socket_path(embed_socket_path,sizeof(embed_socket_path));
+  }
+  atomic_store_explicit(&embedded_mode,ok?1:0,memory_order_release);
+ }else{
+  atomic_store_explicit(&embedded_mode,0,memory_order_release);
+  ok=1;
+ }
+ pthread_mutex_unlock(&lock);
+ return ok?JNI_TRUE:JNI_FALSE;
+}
+JNIEXPORT jboolean JNICALL Java_SdWindowHost_nativeIsEmbeddedMode(JNIEnv*e,jclass c){
+ (void)e;(void)c;
+ return atomic_load_explicit(&embedded_mode,memory_order_acquire)?JNI_TRUE:JNI_FALSE;
+}
+JNIEXPORT void JNICALL Java_SdWindowHost_nativeRaiseEmbedded(JNIEnv*e,jclass c){
+ (void)e;(void)c;
+ pthread_mutex_lock(&lock);
+ int wake=running&&atomic_load_explicit(&embedded_mode,memory_order_acquire)&&extended_surface;
+ if(wake){
+  if(!gpu_parent_mapped)want_restore_embed_layers=1;
+  gpu_parent_mapped=1;
+  want_raise=1;
+  want_lower=0;
+ }
+ pthread_mutex_unlock(&lock);
+ if(wake)wake_host();
+}
+JNIEXPORT void JNICALL Java_SdWindowHost_nativeSetEmbeddedAbove(JNIEnv*e,jclass c,jboolean above){
+ (void)e;(void)c;
+ pthread_mutex_lock(&lock);
+ embedded_above_flag=above?1:0;
+ if(!above)status_bar_dirty=1;
+ pthread_mutex_unlock(&lock);
+ pthread_mutex_lock(&proxy_lock);
+ if(wl_proxy)sd_wl_proxy_set_embed_above(wl_proxy,above?1:0);
+ pthread_mutex_unlock(&proxy_lock);
+ wake_host();
+}
+JNIEXPORT jboolean JNICALL Java_SdWindowHost_nativeIsEmbeddedActive(JNIEnv*e,jclass c){
+ (void)e;(void)c;
+ return atomic_load_explicit(&embedded_child_active,memory_order_acquire)?JNI_TRUE:JNI_FALSE;
+}
+JNIEXPORT jint JNICALL Java_SdWindowHost_nativePackCoverFd(JNIEnv*e,jclass c,jintArray pixels){
+ (void)c;
+ if(!pixels)return -1;
+ jsize len=(*e)->GetArrayLength(e,pixels);
+ if(len<1||len>2160*4096)return -1;
+ size_t bytes=(size_t)len*sizeof(uint32_t);
+ int fd=memfd_create("saildroid-embed-cover",MFD_CLOEXEC);
+ if(fd<0)return -1;
+ if(ftruncate(fd,(off_t)bytes)<0){close(fd);return -1;}
+ void *map=mmap(NULL,bytes,PROT_READ|PROT_WRITE,MAP_SHARED,fd,0);
+ if(map==MAP_FAILED){close(fd);return -1;}
+ (*e)->GetIntArrayRegion(e,pixels,0,len,(jint*)map);
+ munmap(map,bytes);
+ if((*e)->ExceptionCheck(e)){close(fd);return -1;}
+ return (jint)fd;
+}
+JNIEXPORT jintArray JNICALL Java_SdWindowHost_nativeUnpackCoverFd(JNIEnv*e,jclass c,jint fd,jint count){
+ (void)c;
+ if(fd<0||count<1||count>2160*4096)return NULL;
+ size_t bytes=(size_t)count*sizeof(uint32_t);
+ struct stat st;
+ if(fstat((int)fd,&st)<0||st.st_size<(off_t)bytes)return NULL;
+ void *map=mmap(NULL,bytes,PROT_READ,MAP_SHARED,(int)fd,0);
+ if(map==MAP_FAILED)return NULL;
+ jintArray arr=(*e)->NewIntArray(e,count);
+ if(arr)(*e)->SetIntArrayRegion(e,arr,0,count,(const jint*)map);
+ munmap(map,bytes);
+ return arr;
+}
+JNIEXPORT void JNICALL Java_SdWindowHost_nativeSetDimLayer(JNIEnv*e,jclass c,jint below_z,jfloat dim_amount){
+ (void)e;(void)c;
+ if(!hardware_mode())return;
+ int alpha=0;
+ if(dim_amount>0.005f){
+  float clamped=dim_amount>0.92f?0.92f:dim_amount;
+  alpha=(int)(clamped*255.0f+0.5f);
+  if(alpha<1)alpha=1;
+  if(alpha>240)alpha=240;
+ }
+ int wake=0;
+ pthread_mutex_lock(&lock);
+ if(alpha<=0){
+  struct gpu_layer *p=find_gpu_layer(SD_DIM_LAYER_ID);
+  if(p&&(p->visible||p->color_buffer)){
+   p->visible=0;
+   p->color_pending=0;
+   p->pending=1;
+   if(p->surface){
+    wl_surface_attach(p->surface,NULL,0,0);
+    wl_surface_commit(p->surface);
+   }
+   color_buffer_drop(p);
+   wake=1;
+  }
+ }else if(source_w>0&&source_h>0){
+  struct gpu_layer *p=gpu_layer(SD_DIM_LAYER_ID);
+  if(p){
+   int rot=atomic_load_explicit(&display_rotation,memory_order_acquire);
+   int land=(rot==1||rot==3);
+   int lw=land?source_h:source_w;
+   int lh=land?source_w:source_h;
+   uint32_t argb=((uint32_t)alpha)<<24;
+   int z=(int)below_z-5000;
+   p->color_layer=1;
+   p->x=0;p->y=0;
+   if(p->width!=lw||p->height!=lh||p->color!=argb||!p->color_buffer){
+    p->width=lw;p->height=lh;
+    p->color=argb;
+    p->color_pending=1;
+    wake=1;
+   }
+   if(!p->visible||p->z!=z){
+    p->visible=1;
+    p->z=z;
+    p->pending=1;
+    wake=1;
+   }
+  }
+ }
+ pthread_mutex_unlock(&lock);
+ if(wake)wake_host();
+}
 static jlong display_init(JNIEnv *e, jclass c, jobject weak, jobject queue, jint source) {
     (void)c;
     if (perf_on) perf_display_init_calls++;
@@ -3461,6 +5879,7 @@ JNIEXPORT void JNICALL Java_SdWindowHost_nativeInstall(JNIEnv *e, jclass c) {
     closed_event = (*e)->GetStaticMethodID(e, c, "onNativeClosed", "()V");
     visibility_event = (*e)->GetStaticMethodID(e, c, "onNativeVisibility", "(I)V");
     open_event = (*e)->GetStaticMethodID(e, c, "onNativeOpenUri", "(Ljava/lang/String;)Z");
+    activated_event = (*e)->GetStaticMethodID(e, c, "onNativeActivated", "()V");
     JNINativeMethod dm[] = {
         {"nativeInit", "(Ljava/lang/ref/WeakReference;Landroid/os/MessageQueue;I)J", display_init},
         {"nativeDispose", "(J)V", display_dispose},

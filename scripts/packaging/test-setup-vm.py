@@ -255,7 +255,7 @@ for case,error in [('directory-mode','immutable'),('directory-group','kernel-bin
 with fixture()as host:
  release(host,'rel-a');owned(host.path('/home/art'));owned(host.path('/home/art/apps'))
  must_fail('unrelated-root-owned-app-storage-still-refused',lambda:action(host,'change','rel-a'),'Existing storage ownership differs')
-for declared in (None, 'cap_sys_resource=ep', 'cap_dac_override,cap_sys_resource=ep'):
+for declared in (None, 'cap_sys_resource=ep', 'cap_dac_override,cap_sys_resource=ep', 'cap_dac_override,cap_sys_admin,cap_sys_resource=ep', 'cap_chown,cap_dac_override,cap_sys_admin,cap_sys_resource=ep'):
  with fixture() as host:
   root = release(host, 'api28-cap-policy', api=28)
   runtime = m.document(root / 'runtime.json')
@@ -319,6 +319,29 @@ with fixture() as host:
  assert m.LEGACY_LINK_NAME not in sys_desk.read_text() and '/home/art/current/libexec/saildroid-app' in sys_desk.read_text()
  assert user_desk.stat().st_uid == 65534 and m.LEGACY_LINK_NAME not in user_desk.read_text() and '/home/art/current/share/icons/saildroid.svg' in user_desk.read_text()
  record('one-time-legacy-root-migration')
+with fixture() as host:
+ root = release(host, 'api28-devprops', api=28)
+ (root / 'build.prop').write_text('ro.build.version.release=9\nro.build.id=SAILDROID28\nro.build.version.incremental=saidroid-api28-pr7\nro.build.type=user\nro.build.tags=dev-keys\nro.product.model=Pixel 3a XL\n')
+ (root / 'build.prop').chmod(0o644); os.chown(root / 'build.prop', 0, 0)
+ owned(host.path('/etc')); hw = host.path('/etc/hw-release')
+ hw.write_text('NAME="Xiaomi Redmi Note 12 Turbo"\nID=marble\nPRETTY_NAME="Redmi Note 12 Turbo"\nMER_HA_DEVICE=marble\n')
+ hw.chmod(0o644); os.chown(hw, 0, 0)
+ owned(host.path('/sys/devices/soc0')); soc = host.path('/sys/devices/soc0/machine')
+ soc.write_text('KALAMA\n'); soc.chmod(0o644); os.chown(soc, 0, 0)
+ assert host.prepare_device_props(root) is True
+ sp = host.path('/opt/saildroid/device-props/system-build.prop')
+ vp = host.path('/opt/saildroid/device-props/vendor-build.prop')
+ cp = host.path('/opt/saildroid/device-props/cmdline.restricted')
+ assert sp.is_file() and vp.is_file() and cp.is_file()
+ assert cp.stat().st_uid == 0 and stat.S_IMODE(cp.stat().st_mode) == 0o400 and cp.read_bytes() == b''
+ st = sp.read_text(); vt = vp.read_text()
+ assert 'ro.product.model=Redmi Note 12 Turbo' in st and 'ro.board.platform=kalama' in st
+ assert 'ro.product.vendor.model=Redmi Note 12 Turbo' in vt and 'ro.product.vendor.device=marble' in vt
+ assert int(sp.stat().st_mtime) == 1567641600
+ # Halium host with existing /system stays untouched
+ owned(host.path('/system'))
+ assert host.prepare_device_props(root) is False
+ record('non-halium-device-props-generated-and-halium-skipped')
 if args.legacy_bootstrap_root:
  # Exercise actual getcap output from real, never-executed native bootstrap
  # copies. The VM's local temporary filesystem preserves security.capability.

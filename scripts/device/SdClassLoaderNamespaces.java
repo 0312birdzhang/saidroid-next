@@ -69,8 +69,10 @@ public final class SdClassLoaderNamespaces {
         String propData = System.getProperty("saidroid.data");
         if (propData == null || propData.isEmpty()) return;
         try {
+            String rawSplits = System.getProperty("saidroid.split.apks", "");
+            String[] splits = (rawSplits != null && !rawSplits.isEmpty()) ? rawSplits.split(":") : null;
             allowApplicationPaths(propData, propData + "/device-protected",
-                    System.getProperty("saidroid.native"), System.getProperty("saidroid.apk"), null);
+                    System.getProperty("saidroid.native"), System.getProperty("saidroid.apk"), splits);
         } catch (java.io.IOException ignored) { }
     }
 

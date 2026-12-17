@@ -82,14 +82,31 @@ public final class SdServices {
         registerOptionalStub("dropbox", "com.android.internal.os.IDropBoxManagerService");
         registerOptionalStub("autofill", "android.view.autofill.IAutoFillManager");
         registerOptionalStub("media_projection", "android.media.projection.IMediaProjectionManager");
-        registerOptionalStub("uimode", "android.app.IUiModeManager");
+        register("uimode", SdUiModeManager.binder());
         registerOptionalStub("wallpaper", "android.app.IWallpaperManager");
         registerOptionalStub("search", "android.app.ISearchManager");
-        registerOptionalStub("android.security.keystore", "android.security.IKeystoreService");
+        register("android.security.keystore", SdKeystoreService.binder());
         registerOptionalStub("netpolicy", "android.net.INetworkPolicyManager");
-        registerOptionalStub("isub", "com.android.internal.telephony.ISub");
-        registerOptionalStub("phone", "com.android.internal.telephony.ITelephony");
+        register("isub", SdTelephonyService.subBinder());
+        register("phone", SdTelephonyService.phoneBinder());
+        register("media.camera", SdCameraService.binder());
         registerOptionalStub("iphonesubinfo", "com.android.internal.telephony.IPhoneSubInfo");
+        registerOptionalStub("fingerprint", "android.hardware.fingerprint.IFingerprintService");
+        registerOptionalStub("accessibility", "android.view.accessibility.IAccessibilityManager");
+        registerOptionalStub("usb", "android.hardware.usb.IUsbManager");
+        registerOptionalStub("device_policy", "android.app.admin.IDevicePolicyManager");
+        registerOptionalStub("hardware_properties", "android.os.IHardwarePropertiesManager");
+        registerOptionalStub("telecom", "com.android.internal.telecom.ITelecomService");
+        registerOptionalStub("statusbar", "com.android.internal.statusbar.IStatusBarService");
+        registerOptionalStub("launcherapps", "android.content.pm.ILauncherApps");
+        registerOptionalStub("restrictions", "android.content.IRestrictionsManager");
+        registerOptionalStub("servicediscovery", "android.net.nsd.INsdManager");
+        registerOptionalStub("country_detector", "android.location.ICountryDetector");
+        registerOptionalStub("network_management", "android.os.INetworkManagementService");
+        registerOptionalStub("midi", "android.media.midi.IMidiManager");
+        registerOptionalStub("crossprofileapps", "android.content.pm.ICrossProfileApps");
+        registerOptionalStub("network_score", "android.net.INetworkScoreService");
+        SdTelephonyService.warmUpAsync();
 
         StringBuilder sb = new StringBuilder("服务表: ");
         sb.append("activity/package/window/display/mount");
@@ -116,9 +133,107 @@ public final class SdServices {
         android.content.pm.ApplicationInfo current=new android.content.pm.ApplicationInfo(info);current.processName=SdApkPackage.processName();activityManager.bindApplication(current);
     }
 
+    private static final Object HOST_POWER_LOCK = new Object();
+    private static long lastHostPowerSeq = -1L;
+    private static boolean lastHostInteractive = true;
+    private static boolean lastHostLocked = false;
+    private static final long FAMILY_RESYNC_DEBOUNCE_NS = 200_000_000L;
+    private static long lastFamilyResyncNs;
+
     public static void setActivityResumed(boolean resumed) {
         if (!installed) throw new IllegalStateException("Services are not installed");
         activityManager.setActivityResumed(resumed);
+    }
+
+    public static void reportActivityResumed(IBinder token, boolean resumed) {
+        if (!installed || activityManager == null) return;
+        activityManager.reportActivityResumed(token, resumed);
+    }
+
+    public static void notifyConnectivityChanged(android.content.Intent intent) {
+        if (!installed || activityManager == null || intent == null) return;
+        if (SdActivityManagerService.currentSnapshot() == null) return;
+        try {
+            activityManager.deliverBroadcast(intent, null, 0, null, null, null,
+                    android.os.Process.myUid() / 100000, false);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void deliverSystemBroadcast(String action, boolean registeredOnly) {
+        if (!installed || activityManager == null) return;
+        if (SdActivityManagerService.currentSnapshot() == null) return;
+        try {
+            android.content.Intent intent = new android.content.Intent(action);
+            if (registeredOnly) {
+                intent.addFlags(android.content.Intent.FLAG_RECEIVER_REGISTERED_ONLY);
+            }
+            activityManager.deliverBroadcast(intent, null, 0, null, null, null,
+                    android.os.Process.myUid() / 100000, false);
+        } catch (Throwable failure) {
+            System.err.println("SDBROADCAST=system_failed|action=" + action
+                    + "|type=" + failure.getClass().getName());
+        }
+    }
+
+    public static void onFamilyResumed() {
+        SdRemoteServices.invalidateProcessCache();
+        long now = System.nanoTime();
+        synchronized (HOST_POWER_LOCK) {
+            if (lastFamilyResyncNs != 0L && (now - lastFamilyResyncNs) < FAMILY_RESYNC_DEBOUNCE_NS) {
+                return;
+            }
+            lastFamilyResyncNs = now;
+        }
+        SdAlarmManager.resync();
+        SdConnectivity.refreshNow();
+    }
+
+    public static void onProcessVisibilityChanged(boolean foreground) {
+        if (foreground) {
+            onFamilyResumed();
+            SdRemoteServices.notifyFamilyState(true);
+        } else {
+            SdRemoteServices.notifyFamilyState(false);
+        }
+    }
+
+    public static void onHostPowerState(long seq, boolean interactive, boolean locked, boolean isResume) {
+        if (!installed || activityManager == null) return;
+        boolean applyState = false;
+        boolean seqCurrent = false;
+        boolean prevInteractive;
+        boolean prevLocked;
+        synchronized (HOST_POWER_LOCK) {
+            prevInteractive = lastHostInteractive;
+            prevLocked = lastHostLocked;
+            if (seq >= lastHostPowerSeq) {
+                seqCurrent = true;
+                applyState = (seq > lastHostPowerSeq)
+                        || (prevInteractive != interactive)
+                        || (prevLocked != locked);
+                lastHostPowerSeq = seq;
+                lastHostInteractive = interactive;
+                lastHostLocked = locked;
+            }
+        }
+        boolean turnedOff = applyState && prevInteractive && !interactive;
+        boolean turnedOn = applyState && !prevInteractive && interactive;
+        boolean unlocked = applyState && interactive && ((prevLocked && !locked) || (!prevInteractive && !locked));
+        if (isResume || turnedOn || unlocked) {
+            onFamilyResumed();
+        }
+        if (turnedOn) {
+            deliverSystemBroadcast(android.content.Intent.ACTION_SCREEN_ON, true);
+        }
+        if ((applyState || (isResume && seqCurrent)) && SdWindowHost.isStarted()) {
+            SdWindowSession.hostScreenState(interactive, locked);
+        }
+        if (turnedOff) {
+            deliverSystemBroadcast(android.content.Intent.ACTION_SCREEN_OFF, true);
+        } else if (applyState && interactive && prevLocked && !locked) {
+            deliverSystemBroadcast(android.content.Intent.ACTION_USER_PRESENT, false);
+        }
     }
 
     public static void registerActivity(IBinder token, android.content.pm.ActivityInfo info,
@@ -147,6 +262,9 @@ public final class SdServices {
         if ("android.content.pm.ParceledListSlice".equals(rt.getName())) {
             return new android.content.pm.ParceledListSlice<android.os.Parcelable>(
                     Collections.<android.os.Parcelable>emptyList());
+        }
+        if (rt == android.os.Bundle.class) {
+            return new android.os.Bundle();
         }
         return null;
     }
@@ -518,15 +636,6 @@ public final class SdServices {
                                         return null;
                                     }
                                 }
-                            } else if ("android.security.keystore".equals(serviceName)) {
-                                if ("state".equals(n) || "isEmpty".equals(n) || "del".equals(n)
-                                        || "clear_uid".equals(n)) {
-                                    return Integer.valueOf(1);
-                                }
-                                if ("exist".equals(n)) return Integer.valueOf(7);
-                                if ("get".equals(n)) return null;
-                                if ("list".equals(n)) return new String[0];
-                                if (m.getReturnType() == Integer.TYPE) return Integer.valueOf(4);
                             } else if ("netpolicy".equals(serviceName)) {
                                 if ("getRestrictBackgroundByCaller".equals(n)) return Integer.valueOf(1);
                                 if ("getRestrictBackground".equals(n) || "isUidNetworkingBlocked".equals(n))
@@ -543,6 +652,25 @@ public final class SdServices {
                                             + " has no READ_PHONE_STATE identifier grant");
                                 }
                                 if ("isIdle".equals(n) || "isIdleForSubscriber".equals(n)) return Boolean.TRUE;
+                            } else if ("fingerprint".equals(serviceName)) {
+                                if ("isHardwareDetected".equals(n) || "hasEnrolledFingerprints".equals(n)) {
+                                    return Boolean.FALSE;
+                                }
+                            } else if ("country_detector".equals(serviceName)) {
+                                if ("detectCountry".equals(n)) {
+                                    String iso = java.util.Locale.getDefault().getCountry();
+                                    if (iso == null || iso.length() != 2) iso = "CN";
+                                    return new android.location.Country(iso.toUpperCase(java.util.Locale.US), 3);
+                                }
+                            } else if ("device_policy".equals(serviceName)) {
+                                if ("getStorageEncryptionStatus".equals(n)) {
+                                    return Integer.valueOf(3); // ENCRYPTION_STATUS_ACTIVE
+                                }
+                            } else if ("telecom".equals(serviceName)) {
+                                if ("isInCall".equals(n) || "isRinging".equals(n)
+                                        || "isInManagedCall".equals(n)) {
+                                    return Boolean.FALSE;
+                                }
                             }
                             return safeStubDefault(m.getReturnType());
                         }
@@ -560,17 +688,26 @@ public final class SdServices {
         f.set(null, SdServiceManagerStub.service());
     }
 
+    private static java.util.HashMap<String, IBinder> serviceManagerCache;
+    private static boolean serviceManagerCacheResolved;
+
     private static void register(String name, IBinder binder) {
         SdServiceManagerStub.put(name, binder);
         try {
-            Class<?> sm = Class.forName("android.os.ServiceManager");
-            Field c = sm.getDeclaredField("sCache");
-            c.setAccessible(true);
-            Object cache = c.get(null);
-            if (cache instanceof java.util.HashMap) {
-                @SuppressWarnings("unchecked")
-                java.util.HashMap<String, IBinder> m = (java.util.HashMap<String, IBinder>) cache;
-                m.put(name, binder);
+            if (!serviceManagerCacheResolved) {
+                serviceManagerCacheResolved = true;
+                Class<?> sm = Class.forName("android.os.ServiceManager");
+                Field c = sm.getDeclaredField("sCache");
+                c.setAccessible(true);
+                Object cache = c.get(null);
+                if (cache instanceof java.util.HashMap) {
+                    @SuppressWarnings("unchecked")
+                    java.util.HashMap<String, IBinder> m = (java.util.HashMap<String, IBinder>) cache;
+                    serviceManagerCache = m;
+                }
+            }
+            if (serviceManagerCache != null) {
+                serviceManagerCache.put(name, binder);
             }
         } catch (Throwable ignored) {
             /* 缓存塞不进也没关系，走 sServiceManager 一样能查到 */

@@ -37,7 +37,7 @@ static int classify(char *name,int *sub,int *swappable){
     else if(ends(name,".oat"))type=OAT;
     else if(ends(name,".art")||ends(name,".art]")){type=ART;*sub=strstr(name,"@boot")||strstr(name,"/boot")?BOOT_ART:APP_ART;}
     if(type!=UNKNOWN){*swappable=1;return type;}
-    if(!strncmp(name,"/dev/kgsl-3d0",13))return GL_DEV;
+    if(!strncmp(name,"/dev/kgsl-3d0",13)||!strncmp(name,"/dev/dri/",9)||!strncmp(name,"/dev/mali",9))return GL_DEV;
     if(!strncmp(name,"/dev/ashmem/CursorWindow",23))return CURSOR;
     if(!strncmp(name,"/dev/ashmem",11)||!strncmp(name,"/memfd:sd_ashmem",16))return ASHMEM;
     if(!strncmp(name,"/dev/",5))return UNKNOWN_DEV;

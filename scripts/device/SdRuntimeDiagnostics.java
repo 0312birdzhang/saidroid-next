@@ -7,6 +7,7 @@ import java.io.FileDescriptor;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.PrintStream;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.StandardCopyOption;
@@ -149,6 +150,7 @@ public final class SdRuntimeDiagnostics {
     private static final int TOMBSTONE_VERSION = 1;
     private static final int MAX_TOMBSTONE_ENTRIES = 6;
     private static final int MAX_PARCEL_BYTES = 512 * 1024;
+    private static final int MAX_SNAPSHOT_BYTES = MAX_TOMBSTONE_ENTRIES * (2 * MAX_PARCEL_BYTES + 16) + 1024;
 
     private static File tombstoneDir() {
         if (SdApkPackage.DATA == null || SdApkPackage.DATA.isEmpty()) return null;
@@ -196,34 +198,48 @@ public final class SdRuntimeDiagnostics {
             if (!apk.isFile()) return;
             int total = intents.size();
             int startIdx = Math.max(0, total - MAX_TOMBSTONE_ENTRIES);
-            int count = total - startIdx;
-            File tmp = File.createTempFile(".saildroid-tombstone-", ".tmp", cache);
-            boolean ok = false;
-            try (DataOutputStream out = new DataOutputStream(new BufferedOutputStream(new FileOutputStream(tmp), 8192))) {
-                out.writeInt(TOMBSTONE_MAGIC);
-                out.writeInt(TOMBSTONE_VERSION);
-                out.writeLong(apk.length());
-                out.writeLong(apk.lastModified());
-                out.writeInt(count);
-                for (int i = startIdx; i < total; i++) {
-                    byte[] intentBytes = marshallSafe(intents.get(i));
-                    byte[] bundleBytes = (bundles != null && i < bundles.size())
-                            ? marshallSafe(bundles.get(i)) : new byte[0];
-                    out.writeInt(intentBytes.length);
-                    if (intentBytes.length > 0) out.write(intentBytes);
-                    out.writeInt(bundleBytes.length);
-                    if (bundleBytes.length > 0) out.write(bundleBytes);
-                }
-                out.flush();
-                ok = true;
-            } finally {
-                if (!ok) tmp.delete();
+            ArrayList<byte[]> encodedIntents = new ArrayList<byte[]>(total - startIdx);
+            ArrayList<byte[]> encodedBundles = new ArrayList<byte[]>(total - startIdx);
+            for (int i = startIdx; i < total; i++) {
+                byte[] intentBytes = marshallSafe(intents.get(i));
+                if (intentBytes.length == 0) continue;
+                byte[] bundleBytes = (bundles != null && i < bundles.size())
+                        ? marshallSafe(bundles.get(i)) : new byte[0];
+                encodedIntents.add(intentBytes);
+                encodedBundles.add(bundleBytes);
             }
-            if (ok) {
+            int count = encodedIntents.size();
+            if (count == 0) return;
+            File tmp = File.createTempFile(".saildroid-tombstone-", ".tmp", cache);
+            boolean moved = false;
+            try {
+                try (DataOutputStream out = new DataOutputStream(new BufferedOutputStream(new FileOutputStream(tmp), 8192))) {
+                    out.writeInt(TOMBSTONE_MAGIC);
+                    out.writeInt(TOMBSTONE_VERSION);
+                    out.writeLong(apk.length());
+                    out.writeLong(apk.lastModified());
+                    out.writeInt(count);
+                    for (int i = 0; i < count; i++) {
+                        byte[] intentBytes = encodedIntents.get(i);
+                        byte[] bundleBytes = encodedBundles.get(i);
+                        out.writeInt(intentBytes.length);
+                        out.write(intentBytes);
+                        out.writeInt(bundleBytes.length);
+                        if (bundleBytes.length > 0) out.write(bundleBytes);
+                    }
+                    out.flush();
+                }
                 File target = new File(cache, ".saildroid-tombstone-v1.bin");
-                Files.move(tmp.toPath(), target.toPath(),
-                        StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+                try {
+                    Files.move(tmp.toPath(), target.toPath(),
+                            StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+                } catch (AtomicMoveNotSupportedException fallback) {
+                    Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING);
+                }
+                moved = true;
                 write("SDTOMBSTONE=saved|package=" + SdApkPackage.NAME + "|activities=" + count);
+            } finally {
+                if (!moved) tmp.delete();
             }
         } catch (Throwable ignored) {
         }
@@ -248,11 +264,35 @@ public final class SdRuntimeDiagnostics {
             File snap = new File(cache, ".saildroid-tombstone-v1.bin");
             if (!Files.exists(armed.toPath(), LinkOption.NOFOLLOW_LINKS)) return false;
             Files.deleteIfExists(armed.toPath());
-            if (!Files.isRegularFile(snap.toPath(), LinkOption.NOFOLLOW_LINKS)) return false;
-            byte[] rawSnapshot = Files.readAllBytes(snap.toPath());
-            Files.deleteIfExists(snap.toPath());
+            java.nio.file.Path snapPath = snap.toPath();
+            byte[] rawSnapshot;
+            try {
+                if (!Files.isRegularFile(snapPath, LinkOption.NOFOLLOW_LINKS)) return false;
+                if (Files.size(snapPath) > MAX_SNAPSHOT_BYTES) return false;
+                try (java.io.InputStream is = Files.newInputStream(snapPath, LinkOption.NOFOLLOW_LINKS);
+                     java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream()) {
+                    byte[] buf = new byte[8192];
+                    int read;
+                    int totalRead = 0;
+                    while ((read = is.read(buf)) >= 0) {
+                        totalRead += read;
+                        if (totalRead > MAX_SNAPSHOT_BYTES) return false;
+                        baos.write(buf, 0, read);
+                    }
+                    rawSnapshot = baos.toByteArray();
+                }
+            } finally {
+                Files.deleteIfExists(snapPath);
+            }
             File apk = new File(SdApkPackage.APK);
-            if (!apk.isFile() || rawSnapshot.length > 4 * 1024 * 1024) return false;
+            if (!apk.isFile()) return false;
+            ClassLoader appLoader = SdRuntimeDiagnostics.class.getClassLoader();
+            try {
+                android.app.Application app = android.app.ActivityThread.currentApplication();
+                if (app != null && app.getClassLoader() != null) appLoader = app.getClassLoader();
+            } catch (Throwable ignored) {}
+            ArrayList<android.content.Intent> parsedIntents = new ArrayList<android.content.Intent>();
+            ArrayList<android.os.Bundle> parsedBundles = new ArrayList<android.os.Bundle>();
             try (DataInputStream in = new DataInputStream(
                     new BufferedInputStream(new java.io.ByteArrayInputStream(rawSnapshot)))) {
                 if (in.readInt() != TOMBSTONE_MAGIC || in.readInt() != TOMBSTONE_VERSION) return false;
@@ -273,6 +313,8 @@ public final class SdRuntimeDiagnostics {
                     } finally {
                         ip.recycle();
                     }
+                    if (intent == null) return false;
+                    intent.setExtrasClassLoader(appLoader);
                     int blen = in.readInt();
                     if (blen < 0 || blen > MAX_PARCEL_BYTES) return false;
                     android.os.Bundle bundle = null;
@@ -284,18 +326,23 @@ public final class SdRuntimeDiagnostics {
                             bp.unmarshall(bbytes, 0, blen);
                             bp.setDataPosition(0);
                             bundle = android.os.Bundle.CREATOR.createFromParcel(bp);
+                            if (bundle != null) bundle.setClassLoader(appLoader);
                         } catch (Throwable ignored) {
                             bundle = null;
                         } finally {
                             bp.recycle();
                         }
                     }
-                    outIntents.add(intent);
-                    outBundles.add(bundle);
+                    parsedIntents.add(intent);
+                    parsedBundles.add(bundle);
                 }
+                if (in.read() != -1) return false;
             }
-            write("SDTOMBSTONE=restored|package=" + SdApkPackage.NAME + "|activities=" + outIntents.size());
-            return !outIntents.isEmpty();
+            if (parsedIntents.isEmpty()) return false;
+            outIntents.addAll(parsedIntents);
+            outBundles.addAll(parsedBundles);
+            write("SDTOMBSTONE=restored|package=" + SdApkPackage.NAME + "|activities=" + parsedIntents.size());
+            return true;
         } catch (Throwable failure) {
             outIntents.clear();
             outBundles.clear();
@@ -317,6 +364,8 @@ public final class SdRuntimeDiagnostics {
         } catch (Throwable ignored) {
         }
     }
+
+    private static volatile android.os.Handler mainHandler;
 
     public static void trimMemory(final int level) {
         final android.os.Looper main = android.os.Looper.getMainLooper();
@@ -355,7 +404,12 @@ public final class SdRuntimeDiagnostics {
         if (android.os.Looper.myLooper() == main) {
             task.run();
         } else {
-            android.os.Message msg = android.os.Message.obtain(new android.os.Handler(main), task);
+            android.os.Handler h = mainHandler;
+            if (h == null) {
+                h = new android.os.Handler(main);
+                mainHandler = h;
+            }
+            android.os.Message msg = android.os.Message.obtain(h, task);
             msg.setAsynchronous(true);
             msg.getTarget().sendMessage(msg);
         }
@@ -363,6 +417,20 @@ public final class SdRuntimeDiagnostics {
 
     public static void onHostEvent(final String payload) {
         if (payload == null || payload.isEmpty()) return;
+        if (payload.startsWith("cross_intent:")) {
+            String token = payload.substring("cross_intent:".length());
+            try {
+                Class<?> cls = Class.forName("SdExternalIntents");
+                Boolean buffered = (Boolean) cls.getMethod("tryBufferEarlyCrossAppIntent", String.class)
+                        .invoke(null, token);
+                if (Boolean.TRUE.equals(buffered)) {
+                    write("SDCROSS_INTENT=buffered_cold|token=" + token);
+                    return;
+                }
+            } catch (Throwable failure) {
+                write("SDHOST_EVENT=error|payload=" + payload + "|error=" + failure);
+            }
+        }
         final android.os.Looper main = android.os.Looper.getMainLooper();
         if (main == null) return;
         Runnable task = new Runnable() {
@@ -396,6 +464,20 @@ public final class SdRuntimeDiagnostics {
                         String cmd = payload.substring("media_cmd:".length());
                         Class<?> cls = Class.forName("SdServices");
                         cls.getMethod("onHostMediaCommand", String.class).invoke(null, cmd);
+                    } else if (payload.startsWith("host_power:") || payload.startsWith("host_resume:")) {
+                        boolean isResume = payload.startsWith("host_resume:");
+                        String rest = payload.substring(isResume ? "host_resume:".length() : "host_power:".length());
+                        int c1 = rest.indexOf(':');
+                        int c2 = c1 >= 0 ? rest.indexOf(':', c1 + 1) : -1;
+                        if (c1 > 0 && c2 > c1 + 1 && c2 + 1 < rest.length()) {
+                            long seq = Long.parseLong(rest.substring(0, c1));
+                            boolean interactive = "1".equals(rest.substring(c1 + 1, c2));
+                            boolean locked = "1".equals(rest.substring(c2 + 1));
+                            Class<?> cls = Class.forName("SdServices");
+                            cls.getMethod("onHostPowerState", long.class, boolean.class, boolean.class, boolean.class)
+                                    .invoke(null, Long.valueOf(seq), Boolean.valueOf(interactive),
+                                            Boolean.valueOf(locked), Boolean.valueOf(isResume));
+                        }
                     }
                 } catch (Throwable failure) {
                     write("SDHOST_EVENT=error|payload=" + payload + "|error=" + failure);
@@ -405,7 +487,12 @@ public final class SdRuntimeDiagnostics {
         if (android.os.Looper.myLooper() == main) {
             task.run();
         } else {
-            android.os.Message msg = android.os.Message.obtain(new android.os.Handler(main), task);
+            android.os.Handler h = mainHandler;
+            if (h == null) {
+                h = new android.os.Handler(main);
+                mainHandler = h;
+            }
+            android.os.Message msg = android.os.Message.obtain(h, task);
             msg.setAsynchronous(true);
             msg.getTarget().sendMessage(msg);
         }

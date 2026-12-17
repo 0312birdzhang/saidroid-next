@@ -79,14 +79,92 @@ public final class ImeInsetsPanProbe {
         require(frame.equals(sheetBase) && content.bottom == 0 && visible.bottom == 0,
                 "Closing Maliit did not restore baseFrame: " + frame);
 
-        // 8. Non-focusable toast/overlay is never shifted
+        // 8. Non-focusable toast/overlay without FLAG_ALT_FOCUSABLE_IM is never shifted
         WindowManager.LayoutParams toast = new WindowManager.LayoutParams();
         toast.flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE;
         SdWindowSession.computeImeLayout(toast, sheetBase, H, TOP, KB, frame, content, visible);
         require(frame.equals(sheetBase) && content.bottom == 0 && visible.bottom == 0,
                 "Non-focusable window should not move: " + frame);
 
-        System.out.println("IME_INSETS_PAN=PASS|resize=true|unspecified=true|pan=true|bottom_sheet_shift=true|restore=true");
+        // 9. Focusable PopupWindow with INPUT_METHOD_NOT_NEEDED (FLAG_ALT_FOCUSABLE_IM alone) stays untouched
+        final int W = 1080;
+        Rect display = new Rect();
+        WindowManager.LayoutParams noIme = new WindowManager.LayoutParams();
+        noIme.type = WindowManager.LayoutParams.TYPE_APPLICATION_PANEL;
+        noIme.flags = WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM;
+        noIme.softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE;
+        SdWindowSession.computeImeLayout(noIme, sheetBase, W, H, 0, KB, frame, display, content, visible);
+        require(frame.equals(sheetBase) && display.bottom == H && content.bottom == 0 && visible.bottom == 0,
+                "INPUT_METHOD_NOT_NEEDED popup should not move: f=" + frame + " d=" + display);
+
+        // 10. WeChat KeyboardHeightProvider (TYPE_APPLICATION_ATTACHED_DIALOG, 0x20018, 0xMATCH_PARENT, ADJUST_RESIZE)
+        WindowManager.LayoutParams wxKb = new WindowManager.LayoutParams();
+        wxKb.type = WindowManager.LayoutParams.TYPE_APPLICATION_ATTACHED_DIALOG;
+        wxKb.flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                | WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM;
+        wxKb.softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE;
+        Rect probeBase = new Rect(0, 0, 1, H);
+        SdWindowSession.computeImeLayout(wxKb, probeBase, W, H, 0, KB, frame, display, content, visible);
+        require(frame.top == 0 && frame.bottom == H - KB && frame.width() == 1,
+                "WeChat KeyboardWindow frame should shrink to imeTop: " + frame);
+        require(display.equals(new Rect(0, 0, W, H - KB)),
+                "WeChat KeyboardWindow displayFrame should shrink to imeTop: " + display);
+        require(content.bottom == 0 && visible.bottom == 0,
+                "Shrunk KeyboardWindow should have zero remaining insets: c=" + content.bottom + " v=" + visible.bottom);
+        require(display.bottom - visible.bottom == H - KB,
+                "KeyboardWindow visible display bottom mismatch");
+        // Compare against host ADJUST_NOTHING Activity (WeChat computes host.bottom - probe.bottom)
+        Rect hostFrame = new Rect(), hostDisplay = new Rect(), hostContent = new Rect(), hostVisible = new Rect();
+        lp.softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING;
+        SdWindowSession.computeImeLayout(lp, full, W, H, TOP, KB, hostFrame, hostDisplay, hostContent, hostVisible);
+        int measuredKb = (hostDisplay.bottom - hostVisible.bottom) - (display.bottom - visible.bottom);
+        require(measuredKb == KB, "WeChat measured keyboard height mismatch: " + measuredKb + " vs " + KB);
+        // Closing IME restores full frame and displayFrame
+        SdWindowSession.computeImeLayout(wxKb, probeBase, W, H, 0, 0, frame, display, content, visible);
+        require(frame.equals(probeBase) && display.equals(new Rect(0, 0, W, H)),
+                "Closing IME did not restore KeyboardWindow: f=" + frame + " d=" + display);
+
+        // 11. Standard PopupWindow KeyboardHeightProvider WITH FLAG_LAYOUT_IN_SCREEN (0x20108)
+        WindowManager.LayoutParams inScreenPopup = new WindowManager.LayoutParams();
+        inScreenPopup.type = WindowManager.LayoutParams.TYPE_APPLICATION_PANEL;
+        inScreenPopup.flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                | WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM
+                | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN;
+        inScreenPopup.softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE;
+        SdWindowSession.computeImeLayout(inScreenPopup, probeBase, W, H, 0, KB, frame, display, content, visible);
+        require(frame.equals(probeBase) && display.bottom == H,
+                "FLAG_LAYOUT_IN_SCREEN popup frame/display should stay full: f=" + frame + " d=" + display);
+        require(content.bottom == KB && visible.bottom == KB,
+                "FLAG_LAYOUT_IN_SCREEN popup insets mismatch: c=" + content.bottom + " v=" + visible.bottom);
+        require(display.bottom - visible.bottom == H - KB,
+                "FLAG_LAYOUT_IN_SCREEN popup visible display bottom mismatch");
+
+        // 12. Floating BottomSheet & tall Dialog preserve visible display bottom == H - KB
+        SdWindowSession.computeImeLayout(sheet, sheetBase, W, H, TOP, KB, frame, display, content, visible);
+        require(display.bottom == H - KB && display.bottom - visible.bottom == H - KB,
+                "Shifted BottomSheet visible display bottom mismatch: d=" + display + " v=" + visible);
+        SdWindowSession.computeImeLayout(sheet, tallBase, W, H, TOP, KB, frame, display, content, visible);
+        require(display.bottom - visible.bottom == H - KB,
+                "Tall Dialog visible display bottom mismatch: d=" + display + " v=" + visible);
+
+        // 13. Non-focusable INPUT_METHOD_NEEDED PopupWindow below imeTop shifts upward instead of staying covered
+        WindowManager.LayoutParams dropdown = new WindowManager.LayoutParams();
+        dropdown.type = WindowManager.LayoutParams.TYPE_APPLICATION_PANEL;
+        dropdown.flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                | WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM;
+        dropdown.softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE;
+        Rect dropBase = new Rect(0, 1200, W, 1700);
+        SdWindowSession.computeImeLayout(dropdown, dropBase, W, H, 0, KB, frame, display, content, visible);
+        require(frame.top == 940 && frame.bottom == 1440 && display.bottom == 1440,
+                "INPUT_METHOD_NEEDED dropdown should shift above IME: f=" + frame + " d=" + display);
+
+        // 14. Extreme keyboard height clamps shrunk subwindow height >= 1 and visible bottom == 0
+        SdWindowSession.computeImeLayout(wxKb, probeBase, W, H, 0, H, frame, display, content, visible);
+        require(frame.height() >= 1 && display.bottom - visible.bottom == 0,
+                "Extreme IME clamp mismatch: f=" + frame + " d=" + display + " v=" + visible);
+
+        System.out.println("IME_INSETS_PAN=PASS|resize=true|unspecified=true|pan=true|bottom_sheet_shift=true|keyboard_provider=true|restore=true");
     }
 }
 '''

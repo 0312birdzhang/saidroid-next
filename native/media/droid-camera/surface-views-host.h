@@ -1,7 +1,7 @@
 // JNI additions for owned local SurfaceControl children. No SurfaceFlinger RPCs.
 static jclass view_controls;
 static jmethodID view_scoped_session,view_reparent_legacy,view_destroy_batched;
-static jmethodID view_session,view_session_release,view_create,view_position,view_size,view_layer,view_flags,view_relative,view_color,view_reparent,view_destroy,view_corner,view_defer,view_apply,view_merge,view_free,view_next,view_copy,view_release;
+static jmethodID view_session,view_session_release,view_create,view_position,view_size,view_layer,view_flags,view_matrix,view_crop,view_relative,view_color,view_reparent,view_destroy,view_corner,view_defer,view_apply,view_merge,view_free,view_next,view_copy,view_release;
 static jlong view_session_create(JNIEnv*e,jclass){return e->CallStaticLongMethod(view_controls,view_session);}
 static jlong view_session_create_scoped(JNIEnv*e,jclass,jlong surface){return e->CallStaticLongMethod(view_controls,view_scoped_session,surface);}
 static void view_session_free(JNIEnv*e,jclass,jlong id){e->CallStaticVoidMethod(view_controls,view_session_release,id,JNI_FALSE);}
@@ -15,6 +15,8 @@ static void view_set_position(JNIEnv*e,jclass,jlong t,jlong id,jfloat x,jfloat y
 static void view_set_size(JNIEnv*e,jclass,jlong t,jlong id,jint w,jint h){e->CallStaticVoidMethod(view_controls,view_size,t,id,w,h);}
 static void view_set_layer(JNIEnv*e,jclass,jlong t,jlong id,jint z){e->CallStaticVoidMethod(view_controls,view_layer,t,id,z);}
 static void view_set_flags(JNIEnv*e,jclass,jlong t,jlong id,jint value,jint mask){e->CallStaticVoidMethod(view_controls,view_flags,t,id,value,mask);}
+static void view_set_matrix(JNIEnv*e,jclass,jlong t,jlong id,jfloat dsdx,jfloat dtdx,jfloat dtdy,jfloat dsdy){e->CallStaticVoidMethod(view_controls,view_matrix,t,id,dsdx,dtdx,dtdy,dsdy);}
+static void view_set_crop(JNIEnv*e,jclass,jlong t,jlong id,jint left,jint top,jint right,jint bottom){e->CallStaticVoidMethod(view_controls,view_crop,t,id,left,top,right,bottom);}
 static void view_set_relative(JNIEnv*e,jclass,jlong t,jlong id,jobject relative,jint z){e->CallStaticVoidMethod(view_controls,view_relative,t,id,relative,z);}
 static void view_set_color(JNIEnv*e,jclass,jlong t,jlong id,jfloatArray value){e->CallStaticVoidMethod(view_controls,view_color,t,id,value);}
 static void view_set_parent(JNIEnv*e,jclass,jlong t,jlong id,jlong parent){e->CallStaticVoidMethod(view_controls,view_reparent,t,id,parent);}
@@ -59,7 +61,7 @@ extern "C" JNIEXPORT void JNICALL Java_SdSurfaceViews_nativeInstall(JNIEnv*e,jcl
  fprintf(stderr,"SDGLSURFACE=installed|api=%d|jni=upstream-egl10-glimpl|egl=process-owned-wayland\n",api);
  view_controls=(jclass)e->NewGlobalRef(type);
 #define VIEW_ID(name,sig) e->GetStaticMethodID(type,name,sig)
- view_session=VIEW_ID("session","()J");view_session_release=VIEW_ID("sessionRelease","(JZ)V");view_create=VIEW_ID("create","(JLjava/lang/String;IIIIJ)J");view_position=VIEW_ID("position","(JJFF)V");view_size=VIEW_ID("size","(JJII)V");view_layer=VIEW_ID("layer","(JJI)V");view_flags=VIEW_ID("flags","(JJII)V");view_relative=VIEW_ID("relative","(JJLandroid/os/IBinder;I)V");view_color=VIEW_ID("color","(JJ[F)V");view_reparent=VIEW_ID("reparent","(JJJ)V");view_destroy=VIEW_ID("destroy","(J)V");view_corner=VIEW_ID("corner","(JJF)V");view_defer=VIEW_ID("defer","(JJJJ)V");view_apply=VIEW_ID("apply","(JZ)V");view_merge=VIEW_ID("merge","(JJ)V");view_free=VIEW_ID("free","(J)V");view_next=VIEW_ID("nextFrame","(J)J");view_copy=VIEW_ID("copy","(J)J");view_release=VIEW_ID("release","(J)V");
+ view_session=VIEW_ID("session","()J");view_session_release=VIEW_ID("sessionRelease","(JZ)V");view_create=VIEW_ID("create","(JLjava/lang/String;IIIIJ)J");view_position=VIEW_ID("position","(JJFF)V");view_size=VIEW_ID("size","(JJII)V");view_layer=VIEW_ID("layer","(JJI)V");view_flags=VIEW_ID("flags","(JJII)V");view_matrix=VIEW_ID("matrix","(JJFFFF)V");view_crop=VIEW_ID("crop","(JJIIII)V");view_relative=VIEW_ID("relative","(JJLandroid/os/IBinder;I)V");view_color=VIEW_ID("color","(JJ[F)V");view_reparent=VIEW_ID("reparent","(JJJ)V");view_destroy=VIEW_ID("destroy","(J)V");view_corner=VIEW_ID("corner","(JJF)V");view_defer=VIEW_ID("defer","(JJJJ)V");view_apply=VIEW_ID("apply","(JZ)V");view_merge=VIEW_ID("merge","(JJ)V");view_free=VIEW_ID("free","(J)V");view_next=VIEW_ID("nextFrame","(J)J");view_copy=VIEW_ID("copy","(J)J");view_release=VIEW_ID("release","(J)V");
 #undef VIEW_ID
  if(e->ExceptionCheck())return;
  JNINativeMethod sessions[]={METHOD("nativeCreate","()J",view_session_create),METHOD("nativeDestroy","(J)V",view_session_free),METHOD("nativeKill","(J)V",view_session_kill)};
@@ -71,7 +73,7 @@ extern "C" JNIEXPORT void JNICALL Java_SdSurfaceViews_nativeInstall(JNIEnv*e,jcl
   if(e->RegisterNatives(session,&scoped,1)<0)return;
  }
  e->DeleteLocalRef(session);
- JNINativeMethod controls[]={METHOD("nativeSetPosition","(JJFF)V",view_set_position),METHOD("nativeSetSize","(JJII)V",view_set_size),METHOD("nativeSetLayer","(JJI)V",view_set_layer),METHOD("nativeSetFlags","(JJII)V",view_set_flags),METHOD("nativeSetRelativeLayer","(JJLandroid/os/IBinder;I)V",view_set_relative),METHOD("nativeSetColor","(JJ[F)V",view_set_color),METHOD("nativeDestroy","(J)V",view_control_destroy),METHOD("nativeDeferTransactionUntilSurface","(JJJJ)V",view_defer_frame),METHOD("nativeApplyTransaction","(JZ)V",view_apply_transaction),METHOD("nativeMergeTransaction","(JJ)V",view_merge_transaction),METHOD("nativeGetNativeTransactionFinalizer","()J",view_finalizer),METHOD("nativeRelease","(J)V",view_release_control)};
+ JNINativeMethod controls[]={METHOD("nativeSetPosition","(JJFF)V",view_set_position),METHOD("nativeSetSize","(JJII)V",view_set_size),METHOD("nativeSetLayer","(JJI)V",view_set_layer),METHOD("nativeSetFlags","(JJII)V",view_set_flags),METHOD("nativeSetMatrix","(JJFFFF)V",view_set_matrix),METHOD("nativeSetWindowCrop","(JJIIII)V",view_set_crop),METHOD("nativeSetRelativeLayer","(JJLandroid/os/IBinder;I)V",view_set_relative),METHOD("nativeSetColor","(JJ[F)V",view_set_color),METHOD("nativeDestroy","(J)V",view_control_destroy),METHOD("nativeDeferTransactionUntilSurface","(JJJJ)V",view_defer_frame),METHOD("nativeApplyTransaction","(JZ)V",view_apply_transaction),METHOD("nativeMergeTransaction","(JJ)V",view_merge_transaction),METHOD("nativeGetNativeTransactionFinalizer","()J",view_finalizer),METHOD("nativeRelease","(J)V",view_release_control)};
  jclass control=e->FindClass("android/view/SurfaceControl");if(!control||e->RegisterNatives(control,controls,sizeof(controls)/sizeof(controls[0]))<0)return;
  if(api<29){
   view_reparent_legacy=e->GetStaticMethodID(type,"reparent","(JJLandroid/os/IBinder;)V");
@@ -99,4 +101,17 @@ extern "C" JNIEXPORT void JNICALL Java_SdSurfaceViews_nativeOpaque(JNIEnv*,jclas
  auto set_opaque=library?(void(*)(int,int))dlsym(library,"sd_window_gpu_set_opaque"):nullptr;
  if(set_opaque)set_opaque(id,opaque?1:0);
  if(library)dlclose(library);
+}
+
+extern "C" JNIEXPORT void JNICALL Java_SdSurfaceViews_nativeViewport(JNIEnv*,jclass,jint id,jint dispW,jint dispH){
+ typedef void(*vp_fn_t)(int,int,int);
+ static vp_fn_t cached=nullptr;
+ vp_fn_t fn=__atomic_load_n(&cached,__ATOMIC_ACQUIRE);
+ if(__builtin_expect(!fn,0)){
+  void*library=dlopen("libsdwindow.so",RTLD_NOW|RTLD_LOCAL);
+  fn=library?(vp_fn_t)dlsym(library,"sd_window_gpu_viewport"):nullptr;
+  if(fn)__atomic_store_n(&cached,fn,__ATOMIC_RELEASE);
+  else if(library)dlclose(library);
+ }
+ if(fn)fn(id,dispW,dispH);
 }

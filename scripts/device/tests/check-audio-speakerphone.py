@@ -32,9 +32,9 @@ import java.util.concurrent.FutureTask;
 import sun.misc.Unsafe;
 
 public final class AudioSpeakerphoneProbe {
-    interface ForeignQuery { boolean isSpeakerphoneOn(); }
-    interface ArgumentQuery { boolean isSpeakerphoneOn(int value); }
-    interface WrongReturnQuery { int isSpeakerphoneOn(); }
+    interface ForeignQuery { boolean isSpeakerphoneOn(); void setSpeakerphoneOn(boolean on); }
+    interface ArgumentQuery { boolean isSpeakerphoneOn(int value); void setSpeakerphoneOn(int value); }
+    interface WrongReturnQuery { int isSpeakerphoneOn(); boolean setSpeakerphoneOn(boolean on); }
     static void require(boolean condition, String message) {
         if (!condition) throw new AssertionError(message);
     }
@@ -69,13 +69,12 @@ public final class AudioSpeakerphoneProbe {
         }
         require(!manager.isSpeakerphoneOn(), "Unapplied communication override enabled");
         require(!service.isSpeakerphoneOn(), "Binder communication override enabled");
-        for (boolean value : new boolean[]{true, false}) {
-            try {
-                manager.setSpeakerphoneOn(value);
-                throw new AssertionError("Unavailable transition accepted");
-            } catch (UnsupportedOperationException expected) {}
-            require(!manager.isSpeakerphoneOn(), "Rejected setter changed state");
-        }
+        manager.setSpeakerphoneOn(true);
+        require(manager.isSpeakerphoneOn(), "Speakerphone override did not enable");
+        require(service.isSpeakerphoneOn(), "Binder speakerphone override did not enable");
+        manager.setSpeakerphoneOn(false);
+        require(!manager.isSpeakerphoneOn(), "Speakerphone override did not disable");
+        require(!service.isSpeakerphoneOn(), "Binder speakerphone override did not disable");
         require(manager.getMode() == AudioManager.MODE_NORMAL, "Existing applied mode changed");
         require(service.getStreamMinVolume(AudioManager.STREAM_MUSIC) == 0, "Existing minimum volume changed");
         require(service.getStreamMaxVolume(AudioManager.STREAM_MUSIC) == 100, "Existing maximum volume changed");
@@ -83,6 +82,9 @@ public final class AudioSpeakerphoneProbe {
         reject(handler, service, ForeignQuery.class.getMethod("isSpeakerphoneOn"), null);
         reject(handler, service, ArgumentQuery.class.getMethod("isSpeakerphoneOn", int.class), new Object[]{0});
         reject(handler, service, WrongReturnQuery.class.getMethod("isSpeakerphoneOn"), null);
+        reject(handler, service, ForeignQuery.class.getMethod("setSpeakerphoneOn", boolean.class), new Object[]{true});
+        reject(handler, service, ArgumentQuery.class.getMethod("setSpeakerphoneOn", int.class), new Object[]{1});
+        reject(handler, service, WrongReturnQuery.class.getMethod("setSpeakerphoneOn", boolean.class), new Object[]{true});
         FutureTask<Void> worker = new FutureTask<Void>(() -> {
             for (int index = 0; index < 100; index++) {
                 require(!manager.isSpeakerphoneOn(), "Background public query changed");

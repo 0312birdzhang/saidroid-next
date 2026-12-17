@@ -12,6 +12,9 @@ public final class HostApi {
     public static native String audioSnapshot();
     public static native long awaitAudioRouteChange(long generation, long timeoutMs);
     public static native int ringerMode();
+    public static native boolean audioFocusAcquire(int usage);
+    public static native void audioFocusRelease();
+    public static native boolean setAudioEarpiece(boolean earpiece);
     public static native String networkSnapshot();
     public static native int wifiEnabledState();
     public static native String wifiConnectionInfo(boolean includeName);
@@ -59,4 +62,6 @@ public final class HostApi {
     public static native boolean ngfAvailable();
     public static native int ngfPlay(String eventName, int durationMs);
     public static native void ngfStop(int eventId);
+    public static native int hostColorScheme();
+    public static native String telephonySnapshot();
 }

@@ -203,7 +203,7 @@ public final class SdWebViewProvider {
         public void setUserAgentString(String v) { put("uaString", v); }
         public String getUserAgentString() {
             String v = string("uaString");
-            return v != null ? v : DEFAULT_UA;
+            return v != null ? v : defaultUserAgent();
         }
         public void setNeedInitialFocus(boolean v) { put("initialFocus", v); }
         public void setRenderPriority(RenderPriority v) { put("renderPriority", v); }
@@ -220,6 +220,26 @@ public final class SdWebViewProvider {
 
     static final String DEFAULT_UA =
             "Mozilla/5.0 (Linux; Android 9; SailDroid Build/PQ3A.190801.002; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/114.0.5735.196 Mobile Safari/537.36";
+
+    static String defaultUserAgent() {
+        String model = null;
+        try {
+            model = android.os.Build.MODEL;
+        } catch (Throwable ignored) {
+        }
+        if (model == null) return DEFAULT_UA;
+        StringBuilder clean = new StringBuilder(model.length());
+        for (int i = 0; i < model.length(); i++) {
+            char c = model.charAt(i);
+            if (c >= 0x20 && c <= 0x7E && c != ';' && c != '(' && c != ')') {
+                clean.append(c);
+            }
+        }
+        String trimmed = clean.toString().trim();
+        if (trimmed.isEmpty() || "unknown".equalsIgnoreCase(trimmed)) return DEFAULT_UA;
+        return "Mozilla/5.0 (Linux; Android 9; " + trimmed
+                + " Build/PQ3A.190801.002; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/114.0.5735.196 Mobile Safari/537.36";
+    }
 
     // ------------------------------------------------------------ diagnostics
 
@@ -295,7 +315,10 @@ public final class SdWebViewProvider {
         final SdWebInterfaces interfaces=new SdWebInterfaces();
         final SdWebCookies.Listener cookieListener;
         boolean commitPending;
+        boolean pageStartedDispatched;
+        boolean pendingReload;
         String url = "";
+        String committedUrl = "";
         String title = "";
         WebViewClient client;
         WebChromeClient chrome;
@@ -353,7 +376,8 @@ public final class SdWebViewProvider {
                 public void frame(Bitmap bitmap, long seq) {
                     if (destroyed) return;
                     webFrame = bitmap; view.postInvalidateOnAnimation();
-                    if(commitPending){commitPending=false;if(client!=null)client.onPageCommitVisible(view,url);}
+                    if (customFullscreenView != null) customFullscreenView.postInvalidateOnAnimation();
+                    if(commitPending){commitPending=false;if(client!=null)client.onPageCommitVisible(view,committedUrl.isEmpty()?url:committedUrl);}
 
                     if (seq <= 3 || seq % 60 == 0) log("frame|seq=" + seq + "|w=" + bitmap.getWidth() + "|h=" + bitmap.getHeight());
                 }
@@ -368,12 +392,33 @@ public final class SdWebViewProvider {
                         }});return;
                     }
                     if(kind.equals("js_dialog")){scriptDialog(event);return;}
+                    if(kind.equals("download")){handleDownloadEvent(event);return;}
+                    if(kind.equals("file_chooser")){handleNativeFileChooser(event);return;}
                     if(kind.equals("cookies")){cookies().nativeSnapshot(event.optJSONArray("entries"),event.optLong("version"));return;}
-                    if(kind.equals("document_committed")){commitPending=true;return;}
+                    if(kind.equals("document_committed")){
+                        String committed=event.optString("url","");
+                        if(!committed.isEmpty())url=committed;
+                        committedUrl=url;
+                        commitPending=true;phase=PHASE_LOADING;pageStartedDispatched=true;
+                        boolean isReload=pendingReload;pendingReload=false;
+                        if(client!=null){
+                            client.onPageStarted(view,committedUrl,null);
+                            client.doUpdateVisitedHistory(view,committedUrl,isReload);
+                        }
+                        log("engine_event|" + eventAudit(event));
+                        return;
+                    }
                     if (kind.equals("title")) {
                         title = event.optString("title");
                         if (chrome != null) chrome.onReceivedTitle(view, title);
-                    } else if (kind.equals("url")) url = event.optString("url",url);
+                    } else if (kind.equals("url")) {
+                        String prevUrl = url;
+                        url = event.optString("url", url);
+                        if (!committedUrl.isEmpty() && (pageStartedDispatched || phase == PHASE_READY)
+                                && !url.isEmpty() && !url.equals(prevUrl) && client != null) {
+                            client.doUpdateVisitedHistory(view, url, false);
+                        }
+                    }
                     else if (kind.equals("progress")) {
                         progress = event.optInt("value"); if (chrome != null) chrome.onProgressChanged(view,progress);
                     } else if (kind.equals("history")) {
@@ -385,17 +430,40 @@ public final class SdWebViewProvider {
                         if (callback != null) callback.onReceiveValue(event.optString("result","null"));
                     } else if (kind.equals("load")) {
                         int status=event.optInt("status");
-                        if (status == 0) { phase=PHASE_LOADING; if (client != null) client.onPageStarted(view,event.optString("url",url),null); }
-                        else if (status == 2 && phase != PHASE_ERROR_NO_RENDERER) { phase=PHASE_READY;progress=100; injectPageCompatShim(); if (client != null) client.onPageFinished(view,event.optString("url",url));
+                        if (status == 0) {
+                            // Defer onPageStarted until document_committed (WEBKIT_LOAD_COMMITTED):
+                            // WPE emits LoadStartedStatus provisionally while the outgoing document's
+                            // DOMWindow and URL are still active, so scripts evaluated in onPageStarted
+                            // would run on the old page and be discarded on commit.
+                            committedUrl="";commitPending=false;phase=PHASE_LOADING;pageStartedDispatched=false;
+                        } else if (status == 1) {
+                            commitPending=false;pageStartedDispatched=false;pendingReload=false;
+                        } else if (status == 2 && phase != PHASE_ERROR_NO_RENDERER) {
+                            String finishedUrl=event.optString("url","");
+                            if(!finishedUrl.isEmpty())url=finishedUrl;
+                            if(!pageStartedDispatched){
+                                committedUrl=url;
+                                boolean isReload=pendingReload;pendingReload=false;
+                                pageStartedDispatched=true;
+                                if(client!=null){
+                                    client.onPageStarted(view,url,null);
+                                    client.doUpdateVisitedHistory(view,url,isReload);
+                                }
+                            }
+                            phase=PHASE_READY;progress=100;pageStartedDispatched=false;injectPageCompatShim();
+                            if (client != null) client.onPageFinished(view,url);
                             if (System.getenv("SAILDROID_WEBVIEW_DIAGNOSTICS")!=null) {
                                 view.postDelayed(new Runnable(){public void run(){try{command(new JSONObject().put("op","stats"));}catch(Exception ignored){}}},3000);
                                 view.postDelayed(new Runnable(){public void run(){try{command(new JSONObject().put("op","stats"));}catch(Exception ignored){}}},6000);
                             }
-                        }
-                        else if (status == 3) {
+                        } else if (status == 3) {
                             String failedUrl = event.optString("url", url);
                             if (failedUrl != null && (failedUrl.startsWith("http://") || failedUrl.startsWith("https://")
                                     || failedUrl.startsWith("file://") || failedUrl.startsWith("data:") || failedUrl.startsWith("about:"))) {
+                                if (!pageStartedDispatched && phase != PHASE_ERROR_NO_RENDERER && client != null) {
+                                    pageStartedDispatched = true;url = failedUrl;client.onPageStarted(view, failedUrl, null);
+                                }
+                                commitPending = false;pendingReload = false;pageStartedDispatched = false;
                                 failLoad(failedUrl, WebViewClient.ERROR_UNKNOWN, event.optString("error", "page load failed"));
                             } else {
                                 log("load_ignored_custom_scheme|status=3");
@@ -409,6 +477,10 @@ public final class SdWebViewProvider {
             log("engine_started|renderer=qt-wpe|isolated=true");
             return true;
         }
+        private final Rect editorFocusRect = new Rect();
+        private float touchStartX, touchStartY;
+        private boolean touchInterceptReleased;
+
         private InputMethodManager inputManager(){return(InputMethodManager)view.getContext().getSystemService(Context.INPUT_METHOD_SERVICE);}
         private void editorState(JSONObject state){
             int epoch=state.optInt("epoch");boolean active=state.optBoolean("active");
@@ -416,11 +488,29 @@ public final class SdWebViewProvider {
             boolean changed=epoch!=editorEpoch||editorActive!=active||editorPurpose!=state.optInt("purpose")||editorHints!=state.optInt("hints");
             editorEpoch=epoch;editorActive=active;editorPurpose=state.optInt("purpose");editorHints=state.optInt("hints");
             editorText=state.optString("text");editorCursor=Math.max(0,Math.min(editorText.length(),state.optInt("cursor")));editorAnchor=Math.max(0,Math.min(editorText.length(),state.optInt("anchor")));
+            int rx=state.optInt("x",0),ry=state.optInt("y",0),rw=state.optInt("width",0),rh=state.optInt("height",0);
+            if(active&&(rx>0||ry>0||rw>0||rh>0)){
+                float density=Math.max(1f,view.getResources().getDisplayMetrics().density);
+                int vw=Math.max(1,view.getWidth()),vh=Math.max(1,view.getHeight());
+                // WPE WebKit cursor area is in CSS pixels when page uses deviceScale.
+                boolean cssCoords=(ry+Math.max(1,rh))<=Math.ceil(vh/density)+4;
+                float scale=cssCoords?density:1f;
+                int left=Math.max(0,Math.min(vw-1,Math.round(rx*scale)));
+                int top=Math.max(0,Math.min(vh-1,Math.round(ry*scale)));
+                int right=Math.max(left+1,Math.min(vw,Math.round((rx+Math.max(4,rw))*scale)));
+                int bottom=Math.max(top+1,Math.min(vh,Math.round((ry+Math.max(20,rh))*scale)));
+                editorFocusRect.set(left,top,right,bottom);
+            }else if(!active){
+                editorFocusRect.setEmpty();
+            }
             if(inputConnection!=null&&inputConnection.epoch==epoch)inputConnection.updateMirror();
             InputMethodManager imm=inputManager();
             if(active){
                 if(pendingImeHide!=null){view.removeCallbacks(pendingImeHide);pendingImeHide=null;}
                 view.setFocusableInTouchMode(true);view.requestFocusFromTouch();view.requestFocus();
+                if(!editorFocusRect.isEmpty()){
+                    try{view.requestRectangleOnScreen(new Rect(editorFocusRect),false);}catch(Throwable ignored){}
+                }
                 if(imm!=null){
                     if(changed||!imm.isActive(view))imm.restartInput(view);
                     imm.updateSelection(view,editorCursor,editorAnchor,-1,-1);
@@ -492,7 +582,7 @@ public final class SdWebViewProvider {
         }
         boolean command(JSONObject packet) { return engine != null && engine.send(packet); }
         static String sanitizeUserAgent(String raw) {
-            if (raw == null || raw.isEmpty()) return DEFAULT_UA;
+            if (raw == null || raw.isEmpty()) return defaultUserAgent();
             StringBuilder clean = new StringBuilder(raw.length());
             boolean changed = false;
             for (int i = 0; i < raw.length(); i++) {
@@ -507,7 +597,7 @@ public final class SdWebViewProvider {
                 }
             }
             String out = changed ? clean.toString().trim() : raw.trim();
-            return out.isEmpty() ? DEFAULT_UA : out;
+            return out.isEmpty() ? defaultUserAgent() : out;
         }
         void configureEngine() throws Exception {
             command(new JSONObject().put("op","settings").put("javascript",settings.getJavaScriptEnabled()).put("deviceScale",view.getResources().getDisplayMetrics().density)
@@ -526,7 +616,7 @@ public final class SdWebViewProvider {
                 JSONObject load=new JSONObject().put("op","load");
                 if(html != null)load.put("html",html).put("base",base == null ? "about:blank" : base);
                 else {load.put("url",target);if(headers!=null)load.put("headers",new JSONObject(headers));}
-                phase=PHASE_LOADING;progress=0;url=target;loadStartedAt=System.currentTimeMillis();
+                phase=PHASE_LOADING;progress=0;url=target;committedUrl="";commitPending=false;pageStartedDispatched=false;pendingReload=false;loadStartedAt=System.currentTimeMillis();
                 command(load);updateVisibility();log("load|renderer=qt-wpe|via="+(html==null?"url":"html"));return true;
             }catch(Exception failure){engineFailed(failure.getClass().getSimpleName());return true;}
         }
@@ -575,6 +665,53 @@ public final class SdWebViewProvider {
             }
         }
 
+        private final class FullscreenProxyView extends View {
+            private final Rect srcRect = new Rect();
+            private final Rect dstRect = new Rect();
+
+            FullscreenProxyView(Context ctx) {
+                super(ctx);
+                setBackgroundColor(0xFF000000);
+                setFocusable(true);
+                setFocusableInTouchMode(true);
+            }
+
+            @Override protected void onDraw(Canvas canvas) {
+                super.onDraw(canvas);
+                Bitmap bmp = webFrame;
+                if (bmp == null || bmp.isRecycled() || getWidth() < 1 || getHeight() < 1) return;
+                srcRect.set(0, 0, bmp.getWidth(), bmp.getHeight());
+                dstRect.set(0, 0, getWidth(), getHeight());
+                canvas.drawBitmap(bmp, srcRect, dstRect, null);
+            }
+
+            @Override protected void onSizeChanged(int w, int h, int oldw, int oldh) {
+                super.onSizeChanged(w, h, oldw, oldh);
+                if (engine != null && w > 0 && h > 0) {
+                    int[] sz = SdWebEngine.hostSize(w, h);
+                    try {
+                        command(new JSONObject().put("op", "resize").put("width", sz[0]).put("height", sz[1]));
+                    } catch (Exception ignored) {
+                    }
+                }
+            }
+
+            @Override public boolean onTouchEvent(MotionEvent event) {
+                if (engine == null || getWidth() < 1 || getHeight() < 1) return false;
+                int act = event.getActionMasked();
+                if (act == MotionEvent.ACTION_DOWN || act == MotionEvent.ACTION_MOVE
+                        || act == MotionEvent.ACTION_UP || act == MotionEvent.ACTION_CANCEL) {
+                    try {
+                        command(SdWebEngine.touchCommand(act, event.getX(), event.getY(),
+                                event.getEventTime(), getWidth(), getHeight()));
+                        return true;
+                    } catch (Exception ignored) {
+                    }
+                }
+                return super.onTouchEvent(event);
+            }
+        }
+
         private void handleFullscreenBridge(boolean active) {
             if (active == customFullscreenActive) return;
             customFullscreenActive = active;
@@ -582,12 +719,13 @@ public final class SdWebViewProvider {
             if (chrome == null) return;
             try {
                 if (active) {
-                    View placeholder = new View(view.getContext());
+                    View placeholder = new FullscreenProxyView(view.getContext());
                     customFullscreenView = placeholder;
                     chrome.onShowCustomView(placeholder, new WebChromeClient.CustomViewCallback() {
                         @Override public void onCustomViewHidden() {
                             customFullscreenActive = false;
                             customFullscreenView = null;
+                            resizeEngine();
                             try {
                                 command(new JSONObject().put("op", "eval").put("id", -1)
                                         .put("script", "if(document.exitFullscreen)document.exitFullscreen();else if(document.webkitExitFullscreen)document.webkitExitFullscreen();"));
@@ -597,10 +735,125 @@ public final class SdWebViewProvider {
                     });
                 } else {
                     customFullscreenView = null;
+                    resizeEngine();
                     chrome.onHideCustomView();
                 }
             } catch (Throwable failure) {
                 log("fullscreen_callback_failed|type=" + failure.getClass().getSimpleName());
+            }
+        }
+
+        private void handleDownloadEvent(JSONObject event) {
+            final String dlUrl = event.optString("url", "");
+            final String mime = event.optString("mimeType", "application/octet-stream");
+            final String disp = event.optString("contentDisposition", "");
+            final long len = event.optLong("contentLength", -1L);
+            final String ua = settings != null ? settings.getUserAgentString() : "";
+            log("download_start|mime=" + mime + "|len=" + len + "|listener=" + (download != null));
+            if (download != null) {
+                try {
+                    download.onDownloadStart(dlUrl, ua, disp, mime, len);
+                } catch (Throwable failure) {
+                    log("download_callback_failed|type=" + failure.getClass().getSimpleName());
+                }
+            }
+        }
+
+        private void handleNativeFileChooser(JSONObject event) {
+            final int id = event.optInt("id");
+            final boolean allowMultiple = event.optBoolean("multiple", false);
+            org.json.JSONArray acceptArr = event.optJSONArray("accept");
+            final String[] acceptTypes;
+            if (acceptArr != null && acceptArr.length() > 0) {
+                acceptTypes = new String[acceptArr.length()];
+                for (int i = 0; i < acceptArr.length(); i++) {
+                    acceptTypes[i] = acceptArr.optString(i, "*/*");
+                }
+            } else {
+                acceptTypes = new String[]{"*/*"};
+            }
+            if (chrome == null) {
+                try { command(new JSONObject().put("op", "file_chooser_reply").put("id", id).put("files", new org.json.JSONArray())); }
+                catch (Exception ignored) {}
+                return;
+            }
+            final WebChromeClient.FileChooserParams params = new WebChromeClient.FileChooserParams() {
+                @Override public int getMode() { return allowMultiple ? MODE_OPEN_MULTIPLE : MODE_OPEN; }
+                @Override public String[] getAcceptTypes() { return acceptTypes; }
+                @Override public boolean isCaptureEnabled() { return false; }
+                @Override public CharSequence getTitle() { return "选择文件"; }
+                @Override public String getFilenameHint() { return null; }
+                @Override public android.content.Intent createIntent() {
+                    android.content.Intent i = new android.content.Intent(android.content.Intent.ACTION_GET_CONTENT);
+                    i.addCategory(android.content.Intent.CATEGORY_OPENABLE);
+                    i.setType(acceptTypes.length > 0 && !acceptTypes[0].trim().isEmpty() ? acceptTypes[0].trim() : "*/*");
+                    if (allowMultiple) i.putExtra(android.content.Intent.EXTRA_ALLOW_MULTIPLE, true);
+                    return i;
+                }
+            };
+            ValueCallback<Uri[]> cb = new ValueCallback<Uri[]>() {
+                @Override public void onReceiveValue(final Uri[] uris) {
+                    if (destroyed) return;
+                    if (uris == null || uris.length == 0) {
+                        try { command(new JSONObject().put("op", "file_chooser_reply").put("id", id).put("files", new org.json.JSONArray())); }
+                        catch (Exception ignored) {}
+                        return;
+                    }
+                    Thread stager = new Thread(new Runnable() {
+                        @Override public void run() {
+                            final org.json.JSONArray paths = new org.json.JSONArray();
+                            try {
+                                android.content.ContentResolver cr = view.getContext().getContentResolver();
+                                java.io.File stageDir = new java.io.File(view.getContext().getCacheDir(), "webview-uploads");
+                                if (!stageDir.isDirectory()) stageDir.mkdirs();
+                                for (Uri u : uris) {
+                                    if (u == null) continue;
+                                    if ("file".equals(u.getScheme()) && u.getPath() != null) {
+                                        java.io.File f = new java.io.File(u.getPath());
+                                        if (f.isFile() && f.canRead()) { paths.put(f.getCanonicalPath()); continue; }
+                                    }
+                                    String fname = u.getLastPathSegment();
+                                    if (fname == null || fname.isEmpty()) fname = "upload.bin";
+                                    int slash = fname.lastIndexOf('/');
+                                    if (slash >= 0) fname = fname.substring(slash + 1);
+                                    fname = fname.replaceAll("[^A-Za-z0-9._-]", "_");
+                                    java.io.File out = new java.io.File(stageDir, System.nanoTime() + "-" + fname);
+                                    try (java.io.InputStream in = cr.openInputStream(u);
+                                         java.io.FileOutputStream os = new java.io.FileOutputStream(out)) {
+                                        if (in == null) continue;
+                                        byte[] buf = new byte[65536];
+                                        int n;
+                                        while ((n = in.read(buf)) > 0) os.write(buf, 0, n);
+                                    }
+                                    paths.put(out.getCanonicalPath());
+                                }
+                            } catch (Throwable failure) {
+                                log("native_file_chooser_stage_failed|type=" + failure.getClass().getSimpleName());
+                            }
+                            view.post(new Runnable() {
+                                @Override public void run() {
+                                    if (!destroyed) {
+                                        try { command(new JSONObject().put("op", "file_chooser_reply").put("id", id).put("files", paths)); }
+                                        catch (Exception ignored) {}
+                                    }
+                                }
+                            });
+                        }
+                    }, "SailDroid-webview-native-upload");
+                    stager.setDaemon(true);
+                    stager.start();
+                }
+            };
+            try {
+                boolean handled = chrome.onShowFileChooser(view, cb, params);
+                log("native_file_chooser|handled=" + handled + "|multiple=" + allowMultiple);
+                if (!handled) {
+                    command(new JSONObject().put("op", "file_chooser_reply").put("id", id).put("files", new org.json.JSONArray()));
+                }
+            } catch (Throwable failure) {
+                log("native_file_chooser_failed|type=" + failure.getClass().getSimpleName());
+                try { command(new JSONObject().put("op", "file_chooser_reply").put("id", id).put("files", new org.json.JSONArray())); }
+                catch (Exception ignored) {}
             }
         }
 
@@ -1049,7 +1302,7 @@ public final class SdWebViewProvider {
                 return null;
             }
             if (name.equals("postUrl")) {
-                if(startEngine())try{configureEngine();url=String.valueOf(args[0]);phase=PHASE_LOADING;command(new JSONObject().put("op","post").put("url",url).put("body",android.util.Base64.encodeToString((byte[])args[1],android.util.Base64.NO_WRAP)));return null;}catch(Exception failure){engineFailed("POST request failed");}
+                if(startEngine())try{configureEngine();url=String.valueOf(args[0]);committedUrl="";commitPending=false;phase=PHASE_LOADING;pageStartedDispatched=false;pendingReload=false;command(new JSONObject().put("op","post").put("url",url).put("body",android.util.Base64.encodeToString((byte[])args[1],android.util.Base64.NO_WRAP)));return null;}catch(Exception failure){engineFailed("POST request failed");}
                 else startLoad(String.valueOf(args[0]),"postUrl");return null;
             }
             if (name.equals("loadData") || name.equals("loadDataWithBaseURL")) {
@@ -1067,6 +1320,8 @@ public final class SdWebViewProvider {
                     || name.equals("goBackOrForward") || name.equals("stopLoading")) {
                 if(engine!=null)try {
                     String op=name.equals("reload")?"reload":name.equals("goBack")?"back":name.equals("goForward")?"forward":name.equals("stopLoading")?"stop":"unsupported";
+                    if(name.equals("reload"))pendingReload=true;
+                    else if(name.equals("goBack")||name.equals("goForward")||name.equals("stopLoading"))pendingReload=false;
                     command(new JSONObject().put("op",op));return null;
                 }catch(Exception failure){engineFailed("navigation");}
                 unsupported(name);return null;
@@ -1096,7 +1351,7 @@ public final class SdWebViewProvider {
             if(name.equals("getWebChromeClient"))return chrome;
             if (name.equals("setWebViewClient")) { client = (WebViewClient) args[0]; return null; }
             if (name.equals("setWebChromeClient")) { chrome = (WebChromeClient) args[0]; return null; }
-            if (name.equals("setDownloadListener")) { download = (DownloadListener) args[0]; unsupported("setDownloadListener"); return null; }
+            if (name.equals("setDownloadListener")) { download = (DownloadListener) args[0]; return null; }
             if (name.equals("setFindListener")) { unsupported("setFindListener"); return null; }
             if (name.equals("setPictureListener")) { unsupported("setPictureListener"); return null; }
             if (name.equals("setCertificate")) { unsupported("setCertificate"); return null; }
@@ -1235,8 +1490,17 @@ public final class SdWebViewProvider {
                             }
                             if (n.equals("shouldDelayChildPressedState")) return Boolean.FALSE;
                             if (n.equals("getAccessibilityNodeProvider")) return null;
+                            if (n.equals("getFocusedRect") && args != null && args.length == 1 && args[0] instanceof Rect) {
+                                Rect out = (Rect) args[0];
+                                if (editorActive && !editorFocusRect.isEmpty()) {
+                                    out.set(editorFocusRect);
+                                } else {
+                                    out.set(0, 0, Math.max(1, view.getWidth()), Math.max(1, view.getHeight()));
+                                }
+                                return null;
+                            }
                             if (n.equals("onCreateInputConnection")) {
-                                EditorInfo info=args!=null&&args.length>0?(EditorInfo)args[0]:null;
+                                EditorInfo info=args!=null&&args.length > 0?(EditorInfo)args[0]:null;
                                 return createInputConnection(info);
                             }
                             if (n.equals("onCheckIsTextEditor")) return Boolean.valueOf(editorActive);
@@ -1247,8 +1511,11 @@ public final class SdWebViewProvider {
                                 try {
                                     if(action==MotionEvent.ACTION_DOWN){
                                         activeTouchPointerId=event.getPointerId(0);
+                                        touchStartX=event.getX(0);
+                                        touchStartY=event.getY(0);
+                                        touchInterceptReleased=false;
                                         if(view.getParent()!=null)view.getParent().requestDisallowInterceptTouchEvent(true);
-                                        command(SdWebEngine.touchCommand(MotionEvent.ACTION_DOWN,event.getX(0),event.getY(0),event.getEventTime(),view.getWidth(),view.getHeight()));
+                                        command(SdWebEngine.touchCommand(MotionEvent.ACTION_DOWN,touchStartX,touchStartY,event.getEventTime(),view.getWidth(),view.getHeight()));
                                         return Boolean.TRUE;
                                     }
                                     if(action==MotionEvent.ACTION_POINTER_DOWN){
@@ -1268,8 +1535,21 @@ public final class SdWebViewProvider {
                                     int idx=event.findPointerIndex(activeTouchPointerId);
                                     if(idx<0)idx=0;
                                     float tx=event.getX(idx),ty=event.getY(idx);
+                                    if(action==MotionEvent.ACTION_MOVE&&!touchInterceptReleased&&event.getPointerCount()==1&&view.getParent()!=null){
+                                        float dx=tx-touchStartX,dy=ty-touchStartY;
+                                        float slop=8f*Math.max(1f,view.getResources().getDisplayMetrics().density);
+                                        if(Math.abs(dy)>slop&&Math.abs(dy)>Math.abs(dx)*1.25f){
+                                            boolean atTop=(dy>0f&&scrollY<=0);
+                                            boolean atBottom=(dy<0f&&contentHeight>0&&(scrollY+view.getHeight())>=contentHeight-2);
+                                            if(atTop||atBottom){
+                                                touchInterceptReleased=true;
+                                                view.getParent().requestDisallowInterceptTouchEvent(false);
+                                            }
+                                        }
+                                    }
                                     if(action==MotionEvent.ACTION_UP||action==MotionEvent.ACTION_CANCEL){
                                         activeTouchPointerId=MotionEvent.INVALID_POINTER_ID;
+                                        touchInterceptReleased=false;
                                     }
                                     command(SdWebEngine.touchCommand(action,tx,ty,event.getEventTime(),view.getWidth(),view.getHeight()));
                                     return Boolean.TRUE;
@@ -1386,7 +1666,7 @@ public final class SdWebViewProvider {
                         if (n.equals("toString")) return "SdWebViewProvider.Statics";
                         if (n.equals("hashCode")) return Integer.valueOf(System.identityHashCode(p));
                         if (n.equals("equals")) return Boolean.valueOf(p == args[0]);
-                        if (n.equals("getDefaultUserAgent")) return DEFAULT_UA;
+                        if (n.equals("getDefaultUserAgent")) return defaultUserAgent();
                         if (n.equals("findAddress")) return defaultValue(m.getReturnType());
                         if (n.equals("freeMemoryForTests")) return defaultValue(m.getReturnType());
                         return defaultValue(m.getReturnType());
@@ -1505,7 +1785,7 @@ public final class SdWebViewProvider {
         } catch (Throwable ignored) {
         }
         log("provider_installed|mode=" + (SdWebEngine.available() ? "isolated-qt-wpe" : "diagnostic-only")
-                + (suffix != null ? "|suffix=" + suffix : "") + "|ua=" + DEFAULT_UA);
+                + (suffix != null ? "|suffix=" + suffix : "") + "|ua=" + defaultUserAgent());
         return instance;
     }
 

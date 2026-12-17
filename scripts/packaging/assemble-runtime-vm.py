@@ -23,7 +23,7 @@ for name,value in manifest['symlinks'].items():
  relative=PurePosixPath(name);assert not relative.is_absolute()and '..'not in relative.parts
  target=root/name;target.parent.mkdir(parents=True,exist_ok=True);target.symlink_to(value)
  assert str(target.resolve()).startswith(str(root.resolve())+'/'),name
-for directory in ['empty-libs','apex/com.android.tzdata/etc/tz']:(root/directory).mkdir(parents=True,exist_ok=True)
+for directory in ['empty-libs','mntroot','apex/com.android.tzdata/etc/tz']:(root/directory).mkdir(parents=True,exist_ok=True)
 compiler_info=None
 if a.compiler:
  c=json.loads((a.compiler/'manifest.json').read_text())

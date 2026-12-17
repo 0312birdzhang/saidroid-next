@@ -72,3 +72,34 @@ void sd_codec_session_output_format(SdCodecSession *s, int *width, int *height,
 const char *sd_codec_session_name(SdCodecSession *s);
 const char *sd_codec_session_mime(SdCodecSession *s);
 const char *sd_codec_session_backend(SdCodecSession *s);
+
+// Optional encoder parameters (<= 0 leaves default / auto).
+struct SdCodecEncoderParams {
+  int32_t bitrate = 0;
+  int32_t frame_rate = 0;
+  int32_t color_format = 0;
+  int32_t i_frame_interval = 0;
+  int32_t bitrate_mode = 0;
+  int32_t profile = 0;
+  int32_t level = 0;
+  int32_t stride = 0;
+  int32_t slice_height = 0;
+};
+void sd_codec_session_set_encoder_params(SdCodecSession *s, const SdCodecEncoderParams &params);
+int sd_codec_session_signal_eos(SdCodecSession *s);
+int sd_codec_session_set_parameters(SdCodecSession *s, int32_t video_bitrate, bool request_sync);
+
+// Internal helpers shared inside libsdmediaplayer-host.so (used by player-host.cpp)
+// for zero-copy DroidMediaQueueBuffer -> EGLImage rendering and NEON 4:2:0 fallback.
+struct SdDroidEglBlitter;
+bool sd_droid_egl_available();
+bool sd_droid_egl_has_buffer(void *gst_buffer);
+bool sd_droid_egl_get_size(void *gst_buffer, int *out_w, int *out_h);
+SdDroidEglBlitter *sd_droid_egl_create();
+bool sd_droid_egl_render_buffer(SdDroidEglBlitter *blitter, void *anative_window,
+                                void *gst_buffer, int vis_w, int vis_h, int64_t pts_us);
+void sd_droid_egl_detach(SdDroidEglBlitter *blitter);
+void sd_droid_egl_destroy(SdDroidEglBlitter *blitter);
+void sd_convert_yuv420_to_rgba_direct(const void *gst_video_frame, int gst_video_format,
+                                      bool bt709, uint8_t *dst_base, int dst_stride,
+                                      int cols, int rows);

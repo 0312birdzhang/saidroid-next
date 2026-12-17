@@ -79,12 +79,14 @@ public final class SdDocumentsProvider extends ContentProvider {
             } catch (IOException failure) {
                 throw new IllegalStateException("Cannot locate document grants", failure);
             }
-            database = new SQLiteOpenHelper(context, path.getName(), null, 1) {
+            database = new SQLiteOpenHelper(context, path.getName(), null, 2) {
                 @Override public void onCreate(SQLiteDatabase db) {
-                    db.execSQL("CREATE TABLE grants (token TEXT PRIMARY KEY,path TEXT NOT NULL,persistable INTEGER NOT NULL,persisted INTEGER NOT NULL DEFAULT 0)");
+                    db.execSQL("CREATE TABLE grants (token TEXT PRIMARY KEY,path TEXT NOT NULL,persistable INTEGER NOT NULL,persisted INTEGER NOT NULL DEFAULT 0,writable INTEGER NOT NULL DEFAULT 0)");
                 }
                 @Override public void onUpgrade(SQLiteDatabase db, int oldVersion, int newVersion) {
-                    throw new IllegalStateException("Unknown document grants schema");
+                    if (oldVersion < 2) {
+                        db.execSQL("ALTER TABLE grants ADD COLUMN writable INTEGER NOT NULL DEFAULT 0");
+                    }
                 }
             }.getWritableDatabase();
         }
@@ -120,36 +122,86 @@ public final class SdDocumentsProvider extends ContentProvider {
         return uri.getLastPathSegment();
     }
 
-    private static File selected(Uri uri) throws FileNotFoundException {
-        try (Cursor row = database().query("grants", new String[]{"path"}, "token=?",
+    static Uri grantCreate(File directory, String fileName) throws IOException {
+        if (directory == null || fileName == null) throw new FileNotFoundException("Invalid target");
+        String safe = fileName.trim();
+        if (safe.isEmpty() || safe.equals(".") || safe.equals("..")
+                || safe.indexOf('/') >= 0 || safe.indexOf('\0') >= 0) {
+            throw new IOException("Invalid filename");
+        }
+        File dir = checked(directory);
+        if (!dir.isDirectory()) throw new FileNotFoundException("Target is not a directory");
+        File target = new File(dir, safe);
+        FileDescriptor fd = null;
+        try {
+            fd = Os.open(target.getPath(),
+                    OsConstants.O_CREAT | OsConstants.O_RDWR | OsConstants.O_CLOEXEC | OsConstants.O_NOFOLLOW,
+                    0644);
+            if (!OsConstants.S_ISREG(Os.fstat(fd).st_mode)) {
+                throw new FileNotFoundException("Created document is not a regular file");
+            }
+        } catch (ErrnoException err) {
+            throw new IOException("Cannot create document: " + err.getMessage(), err);
+        } finally {
+            if (fd != null) try { Os.close(fd); } catch (ErrnoException ignored) {}
+        }
+        File canonical = checked(target);
+        String token = UUID.randomUUID().toString();
+        ContentValues row = new ContentValues();
+        row.put("token", token);
+        row.put("path", canonical.getPath());
+        row.put("persistable", 1);
+        row.put("writable", 1);
+        database().insertOrThrow("grants", null, row);
+        return new Uri.Builder().scheme("content").authority(AUTHORITY).appendPath("file").appendPath(token).build();
+    }
+
+    private static final class GrantRow {
+        final File file;
+        final boolean writable;
+        GrantRow(File file, boolean writable) { this.file = file; this.writable = writable; }
+    }
+
+    private static GrantRow selectedRow(Uri uri) throws FileNotFoundException {
+        try (Cursor row = database().query("grants", new String[]{"path", "writable"}, "token=?",
                 new String[]{token(uri)}, null, null, null)) {
             if (!row.moveToFirst()) throw new FileNotFoundException("Document was not selected by this application");
             File file = checked(new File(row.getString(0)));
             if (!file.isFile()) throw new FileNotFoundException("Selected document is unavailable");
-            return file;
+            return new GrantRow(file, row.getInt(1) != 0);
         } catch (IOException failure) {
             throw new FileNotFoundException(failure.getMessage());
         }
     }
 
+    private static File selected(Uri uri) throws FileNotFoundException {
+        return selectedRow(uri).file;
+    }
+
     static void persist(Uri uri, int mode, boolean release) {
-        if (mode != android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION) {
-            throw new SecurityException("Documents support read grants only");
+        int allowed = android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION
+                | android.content.Intent.FLAG_GRANT_WRITE_URI_PERMISSION;
+        if ((mode & ~allowed) != 0 || mode == 0) {
+            throw new SecurityException("Unsupported document persist flags");
         }
+        boolean wantWrite = (mode & android.content.Intent.FLAG_GRANT_WRITE_URI_PERMISSION) != 0;
+        String where = wantWrite ? "token=? AND persistable=1 AND writable=1" : "token=? AND persistable=1";
         ContentValues row = new ContentValues();
         row.put("persisted", release ? 0 : System.currentTimeMillis());
-        if (database().update("grants", row, "token=? AND persistable=1", new String[]{token(uri)}) != 1) {
-            throw new SecurityException("Document has no persistable grant");
+        if (database().update("grants", row, where, new String[]{token(uri)}) != 1) {
+            throw new SecurityException("Document has no matching persistable grant");
         }
     }
 
     static ArrayList<android.content.UriPermission> persisted() {
         ArrayList<android.content.UriPermission> result = new ArrayList<android.content.UriPermission>();
-        try (Cursor rows = database().query("grants", new String[]{"token", "persisted"},
+        try (Cursor rows = database().query("grants", new String[]{"token", "persisted", "writable"},
                 "persisted>0", null, null, null, null)) {
             while (rows.moveToNext()) {
                 Uri uri = new Uri.Builder().scheme("content").authority(AUTHORITY).appendPath("file").appendPath(rows.getString(0)).build();
-                result.add(new android.content.UriPermission(uri, android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION, rows.getLong(1)));
+                int flags = android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION
+                        | (rows.getInt(2) != 0 ? android.content.Intent.FLAG_GRANT_WRITE_URI_PERMISSION : 0);
+                result.add(new android.content.UriPermission(uri, flags, rows.getLong(1)));
             }
         }
         return result;
@@ -194,11 +246,24 @@ public final class SdDocumentsProvider extends ContentProvider {
     }
 
     @Override public ParcelFileDescriptor openFile(Uri uri, String mode) throws FileNotFoundException {
-        if (!"r".equals(mode)) throw new FileNotFoundException("Selected documents are read-only");
-        File file = selected(uri);
+        GrantRow grant = selectedRow(uri);
+        int openFlags;
+        if ("r".equals(mode)) {
+            openFlags = OsConstants.O_RDONLY;
+        } else if (grant.writable && ("w".equals(mode) || "wt".equals(mode))) {
+            openFlags = OsConstants.O_WRONLY | OsConstants.O_TRUNC;
+        } else if (grant.writable && "wa".equals(mode)) {
+            openFlags = OsConstants.O_WRONLY | OsConstants.O_APPEND;
+        } else if (grant.writable && "rw".equals(mode)) {
+            openFlags = OsConstants.O_RDWR;
+        } else if (grant.writable && "rwt".equals(mode)) {
+            openFlags = OsConstants.O_RDWR | OsConstants.O_TRUNC;
+        } else {
+            throw new FileNotFoundException("Document open mode not permitted: " + mode);
+        }
         FileDescriptor descriptor = null;
         try {
-            descriptor = Os.open(file.getPath(), OsConstants.O_RDONLY | OsConstants.O_CLOEXEC | OsConstants.O_NOFOLLOW, 0);
+            descriptor = Os.open(grant.file.getPath(), openFlags | OsConstants.O_CLOEXEC | OsConstants.O_NOFOLLOW, 0);
             if (!OsConstants.S_ISREG(Os.fstat(descriptor).st_mode)) throw new FileNotFoundException("Document is not a regular file");
             return ParcelFileDescriptor.dup(descriptor);
         } catch (ErrnoException | IOException failure) {
@@ -211,5 +276,15 @@ public final class SdDocumentsProvider extends ContentProvider {
 
     @Override public Uri insert(Uri uri, ContentValues values) { throw new UnsupportedOperationException("Document insertion is unavailable"); }
     @Override public int update(Uri uri, ContentValues values, String where, String[] args) { throw new UnsupportedOperationException("Document updates are unavailable"); }
-    @Override public int delete(Uri uri, String where, String[] args) { throw new UnsupportedOperationException("Document deletion is unavailable"); }
+    @Override public int delete(Uri uri, String where, String[] args) {
+        try {
+            GrantRow grant = selectedRow(uri);
+            if (!grant.writable) throw new SecurityException("Document is read-only");
+            int removed = grant.file.delete() ? 1 : 0;
+            database().delete("grants", "token=?", new String[]{token(uri)});
+            return removed;
+        } catch (FileNotFoundException missing) {
+            return 0;
+        }
+    }
 }

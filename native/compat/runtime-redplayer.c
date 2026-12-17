@@ -35,10 +35,17 @@ static struct {
 } players[32];
 
 static const char *redplayer_mode(void) {
-    const char *package = getenv("SAILDROID_PACKAGE");
-    if (!package || strcmp(package, "com.xingin.xhs")) return NULL;
     const char *mode = getenv("SAILDROID_REDPLAYER_CODEC");
     return mode && (!strcmp(mode, "trace") || !strcmp(mode, "hardware")) ? mode : NULL;
+}
+
+static bool is_hardware_video_decoder_name(const char *name) {
+    if (!name || !name[0]) return false;
+    if (strstr(name, ".google.") || strstr(name, "c2.android.") ||
+        strstr(name, "ffmpeg") || strstr(name, "avcodec") || strstr(name, ".sw.")) {
+        return false;
+    }
+    return strstr(name, "OMX.") != NULL || strstr(name, "c2.") != NULL;
 }
 
 static long long clock_ns(void) {
@@ -168,8 +175,8 @@ static void frame(JNIEnv *env, jobject player) {
     if (ascii(env, value, text, sizeof(text))) {
         const char *module = strstr(text, "mediacodec") || strstr(text, "MediaCodec")
             ? "mediacodec" : strstr(text, "avcodec") || strstr(text, "ffmpeg") ? "ffmpeg" : "unknown";
-        fprintf(stderr,"SDREDPLAYER=frame_decoder|sequence=%u|module=%s|qcom=%d|time_ns=%lld\n",
-                seq + 1, module, strstr(text, "OMX.qcom.video.decoder.") != NULL, clock_ns());
+        fprintf(stderr,"SDREDPLAYER=frame_decoder|sequence=%u|module=%s|hw=%d|time_ns=%lld\n",
+                seq + 1, module, is_hardware_video_decoder_name(text) ? 1 : 0, clock_ns());
     }
     if (value) (*env)->DeleteLocalRef(env, value);
     if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
@@ -331,13 +338,12 @@ static int32_t configure_codec(void *codec, const void *format, void *surface,
     pthread_once(&name_once, init_codec_name);
     char *name = NULL;
     if (get_codec_name && release_codec_name) (void)get_codec_name(codec, &name);
-    static const char prefix[] = "OMX.qcom.video.decoder.";
-    bool qcom = name && !strncmp(name, prefix, sizeof(prefix) - 1);
+    bool hw_dec = is_hardware_video_decoder_name(name);
     unsigned id = 0;
     pthread_mutex_lock(&codecs_lock);
-    struct CodecTrace *slot = trace_for(traces, codec, !status && surface && qcom);
+    struct CodecTrace *slot = trace_for(traces, codec, !status && surface && hw_dec);
     if (slot) {
-        if (!status && surface && qcom) {
+        if (!status && surface && hw_dec) {
             *slot = (struct CodecTrace){codec, ++next_codec_id, 0};
             id = slot->id;
         } else {

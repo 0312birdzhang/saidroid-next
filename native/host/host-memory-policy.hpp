@@ -127,7 +127,7 @@ static inline SdArtHeapPolicy sd_compute_art_heap_policy(
       out.max_free_mb = 16;
       out.max_mb = 256;
       out.target_utilization = 0.80;
-    } else if (eff < 3600) {
+    } else if (eff < 3400) {
       out.initial_mb = 48;
       out.min_free_mb = 6;
       out.max_free_mb = 24;
@@ -260,4 +260,90 @@ static inline int sd_foreground_trim_level(const SdHostMemoryThresholds &t) {
     return 10;
   }
   return 0;
+}
+
+struct SdFgTrimState {
+  int64_t last_trim_us = 0;
+  int64_t last_avail_mb = 0;
+  int last_level = 0;
+  int streak = 0;
+};
+
+struct SdFgTrimConfig {
+  int64_t low_cooldown_us = 60LL * 1000 * 1000;
+  int64_t critical_cooldown_us = 30LL * 1000 * 1000;
+  int64_t escalate_cooldown_us = 5LL * 1000 * 1000;
+  int64_t low_max_cooldown_us = 300LL * 1000 * 1000;
+  int64_t critical_max_cooldown_us = 120LL * 1000 * 1000;
+  int64_t hysteresis_mb = 64;
+  int64_t low_drop_reset_mb = 48;
+  int64_t critical_drop_reset_mb = 24;
+};
+
+static inline bool sd_should_dispatch_fg_trim(SdFgTrimState &st,
+                                              const SdHostMemoryThresholds &t,
+                                              int level, int64_t now_us,
+                                              const SdFgTrimConfig &cfg,
+                                              bool *out_reset_streak) {
+  if (out_reset_streak)
+    *out_reset_streak = false;
+  if (level <= 0) {
+    if (st.last_level > 0 &&
+        t.effective_avail_mb >= t.trim_floor_mb + cfg.hysteresis_mb &&
+        t.ram_avail_mb >= t.critical_ram_floor_mb + (cfg.hysteresis_mb / 2)) {
+      st.last_level = 0;
+      st.streak = 0;
+    }
+    return false;
+  }
+  if (level == 10 && st.last_level >= 15 &&
+      t.effective_avail_mb >= t.tombstone_floor_mb + cfg.hysteresis_mb &&
+      t.ram_avail_mb >= t.critical_ram_floor_mb + (cfg.hysteresis_mb / 2)) {
+    st.last_level = 10;
+    st.streak = 0;
+  }
+  if (st.last_trim_us <= 0) {
+    if (out_reset_streak)
+      *out_reset_streak = true;
+    return true;
+  }
+  int64_t elapsed_us = (now_us > st.last_trim_us) ? (now_us - st.last_trim_us) : 0;
+  if (level > st.last_level) {
+    int64_t gap = cfg.escalate_cooldown_us;
+    if (level >= 15 && t.ram_avail_mb < t.critical_ram_floor_mb) {
+      gap = std::min<int64_t>(gap, 2LL * 1000 * 1000);
+    }
+    if (elapsed_us < gap)
+      return false;
+    if (out_reset_streak)
+      *out_reset_streak = true;
+    return true;
+  }
+  int64_t drop_thresh =
+      (level >= 15) ? cfg.critical_drop_reset_mb : cfg.low_drop_reset_mb;
+  bool worsened =
+      (st.last_avail_mb > 0 && (st.last_avail_mb - t.ram_avail_mb) >= drop_thresh);
+  int64_t base = (level >= 15) ? cfg.critical_cooldown_us : cfg.low_cooldown_us;
+  int64_t cap = std::max(
+      base, (level >= 15) ? cfg.critical_max_cooldown_us : cfg.low_max_cooldown_us);
+  int shift = worsened ? 0 : std::clamp(st.streak - 1, 0, 4);
+  int64_t cooldown = (base > (cap >> shift)) ? cap : (base << shift);
+  if (elapsed_us < cooldown)
+    return false;
+  if (worsened && out_reset_streak)
+    *out_reset_streak = true;
+  return true;
+}
+
+static inline void sd_record_fg_trim(SdFgTrimState &st, int level,
+                                     int64_t avail_mb, int64_t now_us,
+                                     bool reset_streak) {
+  st.last_trim_us = now_us;
+  st.last_avail_mb = avail_mb;
+  if (reset_streak || level > st.last_level)
+    st.streak = 1;
+  else
+    st.streak = std::min(st.streak + 1, 16);
+  if (level > st.last_level)
+    st.last_level = level;
 }

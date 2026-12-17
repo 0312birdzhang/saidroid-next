@@ -2898,7 +2898,8 @@ const GLubyte * bionic_glGetString(GLenum a0) {
         if (!fn) { gl_error = 0x0502; return NULL; }
         __atomic_store_n(&cached, fn, __ATOMIC_RELEASE);
     }
-    return fn(a0);
+    const GLubyte * ret_val = fn(a0);
+    return sd_normalize_mesa_gl_string(a0, ret_val, fn);
 }
 const GLubyte * bionic_glGetStringi(GLenum a0, GLuint a1) {
     if (__builtin_expect(!gl_has_current_context(), 0)) {

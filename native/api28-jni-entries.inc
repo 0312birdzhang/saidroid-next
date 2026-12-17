@@ -96,3 +96,7 @@
     "_ZN7android34register_android_text_StaticLayoutEP7_JNIEnv",
     "_ZN7android39register_android_text_MeasuredParagraphEP7_JNIEnv",
     "_ZN7android40register_android_graphics_SurfaceTextureEP7_JNIEnv",
+    "_Z48register_android_hardware_camera2_CameraMetadataP7_JNIEnv",
+    "_Z59register_android_hardware_camera2_legacy_LegacyCameraDeviceP7_JNIEnv",
+    "_Z56register_android_hardware_camera2_legacy_PerfMeasurementP7_JNIEnv",
+    "_Z44register_android_hardware_camera2_DngCreatorP7_JNIEnv",

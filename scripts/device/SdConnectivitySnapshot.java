@@ -178,6 +178,10 @@ final class SdConnectivitySnapshot {
                 boolean linkUp=(operstate==6&&carrier==1)||(operstate==0&&(flags&1)!=0&&((flags&0x10000)!=0||(flags&0x40)!=0));
                 if(linkUp)d.caps.addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_SUSPENDED);
                 if(service!=null){
+                    String serviceId=service.optString("serviceId","");
+                    if(!serviceId.isEmpty()&&serviceId.indexOf('/')<0&&serviceId.length()<=64){
+                        d.key=d.key+"/"+serviceId;
+                    }
                     d.known=service.getBoolean("meteredKnown");d.metered=service.getBoolean("metered");
                     if(d.known&&!d.metered)d.caps.addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED);
                     JSONArray dns=bounded(service,"nameservers",64);for(int j=0;j<dns.length();j++)d.lp.addDnsServer(numeric(dns.getString(j),index));

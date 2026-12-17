@@ -40,6 +40,11 @@ public final class SdAppWidgets implements InvocationHandler {
         if (name.equals("getAppWidgetIds") || name.equals("getAppWidgetIdsForHost")) {
             return new int[0];
         }
+        if (name.equals("getInstalledProvidersForProfile")
+                || name.equals("getInstalledProvidersForPackage")) {
+            return new android.content.pm.ParceledListSlice<android.appwidget.AppWidgetProviderInfo>(
+                    java.util.Collections.<android.appwidget.AppWidgetProviderInfo>emptyList());
+        }
         if (name.equals("getAppWidgetInfo") || name.equals("getAppWidgetViews")) {
             return null;
         }

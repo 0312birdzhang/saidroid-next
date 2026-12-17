@@ -325,6 +325,20 @@ int bionic___isinf(double x) { return isinf(x); }
 int bionic___isinff(float x) { return isinf(x); }
 int bionic___isinfl(long double x) { return isinf(x); }
 int *bionic___get_h_errno(void) { return __h_errno_location(); }
+/* Bionic exports XSI int strerror_r; glibc's unprefixed strerror_r is the GNU
+ * char* variant, whose non-zero pointer return causes libc++ error_code::message()
+ * to abort(). Forward to glibc's __xpg_strerror_r while keeping __gnu_strerror_r. */
+extern int __xpg_strerror_r(int errnum, char *buf, size_t buflen);
+int bionic_strerror_r(int errnum, char *buf, size_t buflen) {
+    if (!buf || buflen == 0) return ERANGE;
+    int saved = errno;
+    int rc = __xpg_strerror_r(errnum, buf, buflen);
+    if (rc == -1) {
+        rc = errno;
+        errno = saved;
+    }
+    return rc;
+}
 char *bionic___gnu_strerror_r(int errnum, char *buf, size_t buflen) {
     return strerror_r(errnum, buf, buflen);
 }
@@ -345,6 +359,15 @@ char *bionic___gnu_strerror_r(int errnum, char *buf, size_t buflen) {
 #ifndef F_ADD_SEALS
 #define F_ADD_SEALS 1033
 #endif
+#ifndef F_GET_SEALS
+#define F_GET_SEALS 1034
+#endif
+#ifndef F_SEAL_SEAL
+#define F_SEAL_SEAL 0x0001
+#endif
+#ifndef F_SEAL_WRITE
+#define F_SEAL_WRITE 0x0008
+#endif
 #ifndef F_SEAL_FUTURE_WRITE
 #define F_SEAL_FUTURE_WRITE 0x0010
 #endif
@@ -359,14 +382,177 @@ char *bionic___gnu_strerror_r(int errnum, char *buf, size_t buflen) {
 #define SD_ASHMEM_GET_PIN_STATUS  0x00007709U
 #define SD_ASHMEM_PURGE_ALL       0x0000770aU
 
-static int sd_is_ashmem_memfd(int fd) {
-    if (fd < 0) return 0;
+/* 0 = unknown, 1 = /dev/ashmem usable (no memfd fallback needed), 2 = memfd fallback active */
+static _Atomic int g_ashmem_memfd_mode = 0;
+static _Atomic uint64_t g_ashmem_dev_st_dev = 0;
+static _Atomic uint64_t g_ashmem_dev_st_rdev = 0;
+static _Atomic uint64_t g_ashmem_memfd_st_dev = 0;
+
+/* Lock-free 4-way set-associative cache of memfd inodes created by or confirmed
+ * as sd_ashmem. Avoids readlink("/proc/self/fd/%d") on the hot path and keeps
+ * fstat()/ioctl() working inside Chromium's BaselinePolicyAndroid seccomp
+ * sandbox where SYS_readlinkat returns EPERM. */
+#define SD_ASHMEM_INO_SETS 1024U
+#define SD_ASHMEM_INO_WAYS 4U
+static _Atomic uint64_t g_ashmem_inos[SD_ASHMEM_INO_SETS][SD_ASHMEM_INO_WAYS];
+static _Atomic uint32_t g_ashmem_ino_rr[SD_ASHMEM_INO_SETS];
+
+static inline size_t sd_ashmem_ino_set(uint64_t ino) {
+    return (size_t)((ino ^ (ino >> 10) ^ (ino >> 20)) & (SD_ASHMEM_INO_SETS - 1U));
+}
+
+static void sd_ashmem_track_ino(uint64_t ino) {
+    if (ino == 0) return;
+    size_t set = sd_ashmem_ino_set(ino);
+    for (size_t w = 0; w < SD_ASHMEM_INO_WAYS; ++w) {
+        uint64_t cur = __atomic_load_n(&g_ashmem_inos[set][w], __ATOMIC_ACQUIRE);
+        if (cur == ino) return;
+        if (cur == 0) {
+            if (__atomic_compare_exchange_n(&g_ashmem_inos[set][w], &cur, ino,
+                                             0, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+                return;
+            }
+            if (cur == ino) return;
+        }
+    }
+    size_t victim = (size_t)(__atomic_fetch_add(&g_ashmem_ino_rr[set], 1U, __ATOMIC_RELAXED) &
+                             (SD_ASHMEM_INO_WAYS - 1U));
+    __atomic_store_n(&g_ashmem_inos[set][victim], ino, __ATOMIC_RELEASE);
+}
+
+static int sd_ashmem_has_ino(uint64_t ino) {
+    if (ino == 0) return 0;
+    size_t set = sd_ashmem_ino_set(ino);
+    for (size_t w = 0; w < SD_ASHMEM_INO_WAYS; ++w) {
+        if (__atomic_load_n(&g_ashmem_inos[set][w], __ATOMIC_ACQUIRE) == ino) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void sd_ashmem_probe_dev_ids(void) {
+    if (__atomic_load_n(&g_ashmem_dev_st_rdev, __ATOMIC_ACQUIRE) != 0) return;
+    int saved = errno;
+    struct stat dev_st;
+    uint64_t st_dev = 0;
+    uint64_t st_rdev = (uint64_t)makedev(10, 250);
+    if (stat("/dev/ashmem", &dev_st) == 0 && S_ISCHR(dev_st.st_mode)) {
+        st_dev = (uint64_t)dev_st.st_dev;
+        if (dev_st.st_rdev != 0) {
+            st_rdev = (uint64_t)dev_st.st_rdev;
+        }
+    }
+    __atomic_store_n(&g_ashmem_dev_st_dev, st_dev, __ATOMIC_RELEASE);
+    uint64_t zero = 0;
+    (void)__atomic_compare_exchange_n(&g_ashmem_dev_st_rdev, &zero, st_rdev,
+                                      0, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+    errno = saved;
+}
+
+static uint64_t sd_ashmem_get_memfd_dev(void) {
+    uint64_t dev = __atomic_load_n(&g_ashmem_memfd_st_dev, __ATOMIC_ACQUIRE);
+    if (dev != 0) return dev;
+    int saved = errno;
+    int pfd = (int)syscall(SYS_memfd_create, "sd_ashmem_probe",
+                           MFD_CLOEXEC | MFD_ALLOW_SEALING);
+    if (pfd < 0 && errno == EINVAL) {
+        pfd = (int)syscall(SYS_memfd_create, "sd_ashmem_probe", MFD_CLOEXEC);
+    }
+    if (pfd >= 0) {
+        struct stat st;
+        if (fstat(pfd, &st) == 0 && st.st_dev != 0) {
+            dev = (uint64_t)st.st_dev;
+            __atomic_store_n(&g_ashmem_memfd_st_dev, dev, __ATOMIC_RELEASE);
+        }
+        close(pfd);
+    }
+    errno = saved;
+    return dev;
+}
+
+static int sd_ashmem_needs_memfd_check(void) {
+    int mode = __atomic_load_n(&g_ashmem_memfd_mode, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(mode == 0, 0)) {
+        int saved = errno;
+        /* Check R_OK|W_OK (not F_OK): Linux 5.10 GKI hosts may have /dev/ashmem 0600 root:root.
+         * Child/service processes may receive an sd_ashmem memfd over Binder/Mojo without
+         * calling sd_ashmem_open_fallback() themselves, so probe once per process. */
+        mode = (access("/dev/ashmem", R_OK | W_OK) == 0) ? 1 : 2;
+        if (mode == 2) {
+            sd_ashmem_probe_dev_ids();
+        }
+        int expected = 0;
+        if (!__atomic_compare_exchange_n(&g_ashmem_memfd_mode, &expected, mode,
+                                         0, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {
+            mode = expected;
+        }
+        errno = saved;
+    }
+    return mode == 2;
+}
+
+__attribute__((constructor)) static void sd_ashmem_init_early(void) {
+    /* Probe /dev/ashmem availability and dev_st.st_dev/st_rdev before any
+     * child-process seccomp filter (e.g. Chromium BaselinePolicyAndroid) activates. */
+    (void)sd_ashmem_needs_memfd_check();
+}
+
+static int sd_is_ashmem_memfd_stat(int fd, const struct stat *known_st) {
+    if (fd < 0 || !sd_ashmem_needs_memfd_check()) return 0;
+    struct stat local_st;
+    const struct stat *st = known_st;
+    int saved = errno;
+    if (!st) {
+        if (fstat(fd, &local_st) != 0) {
+            errno = saved;
+            return 0;
+        }
+        st = &local_st;
+    }
+    if (!S_ISREG(st->st_mode) || st->st_nlink != 0) {
+        errno = saved;
+        return 0;
+    }
+    uint64_t memfd_dev = __atomic_load_n(&g_ashmem_memfd_st_dev, __ATOMIC_ACQUIRE);
+    if (memfd_dev != 0 && (uint64_t)st->st_dev == memfd_dev &&
+        sd_ashmem_has_ino((uint64_t)st->st_ino)) {
+        errno = saved;
+        return 1;
+    }
     char proc_path[64];
     char link_target[64];
     snprintf(proc_path, sizeof(proc_path), "/proc/self/fd/%d", fd);
     ssize_t n = readlink(proc_path, link_target, sizeof(link_target) - 1);
-    if (n < 16) return 0;
-    return memcmp(link_target, "/memfd:sd_ashmem", 16) == 0;
+    if (n >= 0) {
+        int match = (n >= 16 && memcmp(link_target, "/memfd:sd_ashmem", 16) == 0);
+        if (match) {
+            if (st->st_dev != 0) {
+                __atomic_store_n(&g_ashmem_memfd_st_dev, (uint64_t)st->st_dev, __ATOMIC_RELEASE);
+            }
+            sd_ashmem_track_ino((uint64_t)st->st_ino);
+        }
+        errno = saved;
+        return match;
+    }
+    /* Under Chromium's BaselinePolicyAndroid seccomp sandbox, SYS_readlinkat
+     * returns EPERM. For cross-process sd_ashmem fds received via Mojo/Binder
+     * SCM_RIGHTS, identify sealable memfds (F_GET_SEALS >= 0 without F_SEAL_SEAL,
+     * which excludes regular files, sd_maps, mesa-shared, and sealed perfetto memfds). */
+    int rl_err = errno;
+    if (rl_err == EPERM || rl_err == EACCES || rl_err == ENOENT) {
+        uint64_t expected_dev = memfd_dev ? memfd_dev : sd_ashmem_get_memfd_dev();
+        if (expected_dev != 0 && (uint64_t)st->st_dev == expected_dev) {
+            int seals = fcntl(fd, F_GET_SEALS);
+            if (seals >= 0 && (seals & F_SEAL_SEAL) == 0) {
+                sd_ashmem_track_ino((uint64_t)st->st_ino);
+                errno = saved;
+                return 1;
+            }
+        }
+    }
+    errno = saved;
+    return 0;
 }
 
 int sd_ashmem_open_fallback(int flags) {
@@ -376,16 +562,32 @@ int sd_ashmem_open_fallback(int flags) {
     if (fd < 0 && errno == EINVAL) {
         fd = (int)syscall(SYS_memfd_create, "sd_ashmem", (flags & O_CLOEXEC) ? MFD_CLOEXEC : 0U);
     }
-    if (fd >= 0 && __atomic_exchange_n(&logged, 1, __ATOMIC_ACQ_REL) == 0) {
-        fprintf(stderr, "SDASHMEM=memfd_fallback|reason=dev_ashmem_unavailable|memfd=true\n");
+    if (fd >= 0) {
+        int saved = errno;
+        struct stat st;
+        if (fstat(fd, &st) == 0) {
+            if (st.st_dev != 0) {
+                __atomic_store_n(&g_ashmem_memfd_st_dev, (uint64_t)st.st_dev, __ATOMIC_RELEASE);
+            }
+            sd_ashmem_track_ino((uint64_t)st.st_ino);
+        }
+        sd_ashmem_probe_dev_ids();
+        __atomic_store_n(&g_ashmem_memfd_mode, 2, __ATOMIC_RELEASE);
+        errno = saved;
+        if (__atomic_exchange_n(&logged, 1, __ATOMIC_ACQ_REL) == 0) {
+            fprintf(stderr, "SDASHMEM=memfd_fallback|reason=dev_ashmem_unavailable|memfd=true\n");
+        }
     }
     return fd;
 }
 
-static void sd_ashmem_fixup_stat(int fd, struct stat *buf) {
-    if (buf && S_ISREG(buf->st_mode) && buf->st_nlink == 0 && sd_is_ashmem_memfd(fd)) {
+void sd_ashmem_fixup_stat(int fd, struct stat *buf) {
+    if (buf && S_ISREG(buf->st_mode) && buf->st_nlink == 0 && sd_is_ashmem_memfd_stat(fd, buf)) {
+        uint64_t dev = __atomic_load_n(&g_ashmem_dev_st_dev, __ATOMIC_ACQUIRE);
+        uint64_t rdev = __atomic_load_n(&g_ashmem_dev_st_rdev, __ATOMIC_ACQUIRE);
         buf->st_mode = (buf->st_mode & ~(mode_t)S_IFMT) | S_IFCHR;
-        buf->st_rdev = makedev(10, 250);
+        if (dev != 0) buf->st_dev = (dev_t)dev;
+        buf->st_rdev = (dev_t)(rdev ? rdev : (uint64_t)makedev(10, 250));
         buf->st_size = 0;
     }
 }
@@ -410,7 +612,7 @@ int bionic_ioctl(int fd, int request, ...) {
     void *arg = va_arg(ap, void *);
     va_end(ap);
     unsigned int req = (unsigned int)request;
-    if (((req >> 8) & 0xffU) == 0x77U && sd_is_ashmem_memfd(fd)) {
+    if (((req >> 8) & 0xffU) == 0x77U && sd_is_ashmem_memfd_stat(fd, NULL)) {
         switch (req) {
         case SD_ASHMEM_SET_NAME:
             return 0;
@@ -436,13 +638,22 @@ int bionic_ioctl(int fd, int request, ...) {
             }
             if (!(prot & PROT_WRITE)) {
                 int saved = errno;
-                (void)fcntl(fd, F_ADD_SEALS, F_SEAL_FUTURE_WRITE);
+                if (fcntl(fd, F_ADD_SEALS, F_SEAL_FUTURE_WRITE) != 0 && errno == EINVAL) {
+                    (void)fcntl(fd, F_ADD_SEALS, F_SEAL_WRITE);
+                }
                 errno = saved;
             }
             return 0;
         }
-        case SD_ASHMEM_GET_PROT_MASK:
+        case SD_ASHMEM_GET_PROT_MASK: {
+            int saved = errno;
+            int seals = fcntl(fd, F_GET_SEALS);
+            errno = saved;
+            if (seals >= 0 && (seals & (F_SEAL_FUTURE_WRITE | F_SEAL_WRITE)) != 0) {
+                return PROT_READ;
+            }
             return PROT_READ | PROT_WRITE | PROT_EXEC;
+        }
         case SD_ASHMEM_PIN:
             return 0; /* ASHMEM_NOT_PURGED */
         case SD_ASHMEM_UNPIN:
@@ -531,6 +742,8 @@ static const char *sd_find_env_value(char *const *envp, const char *key, size_t 
     return NULL;
 }
 
+extern int sd_path_sandbox_exec_allowed(const char *path) __attribute__((weak));
+
 /* Async-signal-safe and vfork-safe execve helper: uses stack buffers and direct
  * SYS_execve syscall so multi-threaded ART/OpenJDK forkAndExec never touches
  * heap locks while preventing LD_PRELOAD / SailDroid LD_LIBRARY_PATH from
@@ -545,6 +758,16 @@ static int sd_execve_sanitized(const char *pathname, char *const argv[], char *c
     while (root_len > 1 && android_root[root_len - 1] == '/') root_len--;
 
     const char *target = sd_resolve_exec_path(pathname, rewritten, sizeof(rewritten));
+    if (sd_path_sandbox_exec_allowed) {
+        int rc = sd_path_sandbox_exec_allowed(pathname);
+        if (rc == 0 && target != pathname) {
+            rc = sd_path_sandbox_exec_allowed(target);
+        }
+        if (rc < 0) {
+            errno = -rc;
+            return -1;
+        }
+    }
     if (sd_is_internal_art_binary(target)) {
         return (int)syscall(SYS_execve, target, argv, source_env);
     }

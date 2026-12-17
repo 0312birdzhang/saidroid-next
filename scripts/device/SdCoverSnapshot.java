@@ -42,6 +42,11 @@ final class SdCoverSnapshot {
     private static Paint cachedFilterPaint;
     private static Paint cachedSolidPaint;
     private static SoftReference<int[]> cachedPixels;
+    private static volatile boolean lastCaptureSecure;
+
+    static boolean wasLastCaptureSecure() {
+        return lastCaptureSecure;
+    }
 
     private static final int SUBSURFACE_STRIDE = 9;
     private static final int SUBSURFACE_KIND_COLOR = 1;
@@ -51,6 +56,7 @@ final class SdCoverSnapshot {
     private static final Comparator<Layer> LAYER_COMPARATOR = new Comparator<Layer>() {
         @Override
         public int compare(Layer a, Layer b) {
+            if (a.z > 0 && b.z > 0 && a.z != b.z) return Integer.compare(a.z, b.z);
             int rank = Integer.compare(layerRank(a.attributes.type), layerRank(b.attributes.type));
             if (rank != 0) return rank;
             int type = Integer.compare(a.attributes.type, b.attributes.type);
@@ -299,7 +305,7 @@ final class SdCoverSnapshot {
     }
 
     private static int[] captureHardware(ArrayList<Layer> layers, int displayW, int displayH,
-                                         int coverDisplayH, int width, int height) {
+                                         int coverDisplayH, int width, int height, boolean transparent) {
         RenderNode composition = null;
         Bitmap hardware = null;
         Bitmap cpu = null;
@@ -309,7 +315,7 @@ final class SdCoverSnapshot {
             DisplayListCanvas canvas = composition.start(width, height);
             boolean validNodes = true;
             try {
-                canvas.drawColor(backdropColor);
+                if (!transparent) canvas.drawColor(backdropColor);
                 canvas.scale(width / (float) displayW, height / (float) coverDisplayH);
                 Paint dim = dimPaint();
                 int[] origin = new int[2];
@@ -672,13 +678,14 @@ final class SdCoverSnapshot {
                                          IdentityHashMap<View, Boolean> textureAncestors,
                                          int displayW, int displayH,
                                          int coverDisplayH, int width, int height,
-                                         int[] outSurfaceViewCount) {
+                                         int[] outSurfaceViewCount,
+                                         boolean transparent) {
         Bitmap bitmap = null;
         try {
             bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
             bitmap.setDensity(0);
             Canvas canvas = new Canvas(bitmap);
-            canvas.drawColor(backdropColor);
+            if (!transparent) canvas.drawColor(backdropColor);
             float scaleX = width / (float) displayW;
             float scaleY = height / (float) coverDisplayH;
             canvas.scale(scaleX, scaleY);
@@ -708,6 +715,10 @@ final class SdCoverSnapshot {
                     if (sub.z > baseWindowZ && coverDisplayH < displayH && displayH > 0 && sub.height < coverDisplayH) {
                         int centerY = Math.round((sub.top + sub.height * 0.5f) * (coverDisplayH / (float) displayH));
                         subTop = Math.max(0, Math.min(coverDisplayH - sub.height, centerY - sub.height / 2));
+                    }
+                    if (sub.left + sub.width <= 0 || sub.left >= displayW
+                            || subTop + sub.height <= 0 || subTop >= coverDisplayH) {
+                        continue;
                     }
                     if (sub.kind == SUBSURFACE_KIND_COLOR) {
                         Paint solid = solidPaint();
@@ -824,9 +835,14 @@ final class SdCoverSnapshot {
     }
 
     static Frame capture() {
+        return capture(false);
+    }
+
+    static Frame capture(boolean transparent) {
         if (Looper.myLooper() != Looper.getMainLooper()) {
             throw new IllegalStateException("Cover capture requires the UI thread");
         }
+        lastCaptureSecure = false;
         long started = android.os.SystemClock.uptimeMillis();
         IdentityHashMap<View, TextureCapture> textureBitmaps = new IdentityHashMap<View, TextureCapture>();
         IdentityHashMap<View, Boolean> textureAncestors = new IdentityHashMap<View, Boolean>();
@@ -844,6 +860,7 @@ final class SdCoverSnapshot {
                 WindowManager.LayoutParams attributes =
                         (WindowManager.LayoutParams) cachedAttrsField.get(root);
                 if ((attributes.flags & WindowManager.LayoutParams.FLAG_SECURE) != 0) {
+                    lastCaptureSecure = true;
                     System.err.println("SDCOVER=skipped|reason=secure-window");
                     return null;
                 }
@@ -904,12 +921,12 @@ final class SdCoverSnapshot {
             int outHeight = height;
             int[] svCount = new int[1];
             int[] pixels = captureSoftware(layers, subsurfaces, textureBitmaps, textureAncestors,
-                    displayW, displayH, coverDisplayH, width, height, svCount);
+                    displayW, displayH, coverDisplayH, width, height, svCount, transparent);
             if (!hasMediaSubsurface && textureBitmaps.isEmpty()
                     && (pixels == null || !hasNonBackdropContent(pixels)) && SdWindowHost.hardware()) {
                 int hwW = displayW >= 512 ? 512 : Math.max(64, (displayW / 64) * 64);
                 int hwH = Math.max(64, (Math.round(coverDisplayH * (hwW / (float) displayW)) / 64) * 64);
-                int[] fallback = captureHardware(layers, displayW, displayH, coverDisplayH, hwW, hwH);
+                int[] fallback = captureHardware(layers, displayW, displayH, coverDisplayH, hwW, hwH, transparent);
                 if (fallback != null && (pixels == null || hasNonBackdropContent(fallback))) {
                     pixels = fallback;
                     outWidth = hwW;
@@ -944,6 +961,42 @@ final class SdCoverSnapshot {
             }
             SdWindowHost.coverCaptureEnd();
         }
+    }
+
+    static Frame compositeOver(Frame base, Frame overlay) {
+        if (base == null) return overlay;
+        if (overlay == null) return base;
+        if (base.pixels == null || overlay.pixels == null || base.width < 1 || base.height < 1
+                || overlay.width < 1 || overlay.height < 1) {
+            return overlay.pixels != null ? overlay : base;
+        }
+        int bw = base.width, bh = base.height;
+        int ow = overlay.width, oh = overlay.height;
+        int[] out = new int[bw * bh];
+        for (int y = 0; y < bh; y++) {
+            int sy = (oh == bh) ? y : (int) ((long) y * oh / bh);
+            int bRow = y * bw;
+            int oRow = sy * ow;
+            for (int x = 0; x < bw; x++) {
+                int sx = (ow == bw) ? x : (int) ((long) x * ow / bw);
+                int src = overlay.pixels[oRow + sx];
+                int sa = (src >>> 24) & 0xff;
+                if (sa == 0) {
+                    out[bRow + x] = base.pixels[bRow + x];
+                } else if (sa == 255) {
+                    out[bRow + x] = src;
+                } else {
+                    int dst = base.pixels[bRow + x];
+                    int ia = 255 - sa;
+                    int r = (((src >>> 16) & 0xff) * sa + ((dst >>> 16) & 0xff) * ia + 127) / 255;
+                    int g = (((src >>> 8) & 0xff) * sa + ((dst >>> 8) & 0xff) * ia + 127) / 255;
+                    int b = ((src & 0xff) * sa + (dst & 0xff) * ia + 127) / 255;
+                    int a = sa + ((((dst >>> 24) & 0xff) * ia + 127) / 255);
+                    out[bRow + x] = (a << 24) | (r << 16) | (g << 8) | b;
+                }
+            }
+        }
+        return new Frame(out, bw, bh, "composite-embedded");
     }
 
     private SdCoverSnapshot() {}

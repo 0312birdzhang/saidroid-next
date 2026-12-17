@@ -53,7 +53,14 @@ extern "C" JNIEXPORT jboolean JNICALL Java_SdBridge_configurePrivateBinder(JNIEn
     if(!existing||!initialize){env->ReleaseStringUTFChars(value,path);fail(env,"Matching Android Binder entry points are unavailable");return JNI_FALSE;}
     NativeStrong current=existing();
     if(current.pointer){env->ReleaseStringUTFChars(value,path);fail(env,"Binder was initialized before private driver selection");return JNI_FALSE;}
-    NativeStrong result=initialize(path);env->ReleaseStringUTFChars(value,path);
+    const char *driver_path=path;
+    struct stat dev_info;
+    if(lstat("/dev/binder",&dev_info)==0&&S_ISCHR(dev_info.st_mode)&&
+       dev_info.st_dev==info.st_dev&&dev_info.st_ino==info.st_ino&&
+       dev_info.st_uid==info.st_uid&&(dev_info.st_mode&077)==0){
+        driver_path="/dev/binder";
+    }
+    NativeStrong result=initialize(driver_path);env->ReleaseStringUTFChars(value,path);
     if(!result.pointer){fail(env,"Private Binder ProcessState creation failed");return JNI_FALSE;}
     process_state=result.pointer;configured=true;
     install_private_media_resource_policy();

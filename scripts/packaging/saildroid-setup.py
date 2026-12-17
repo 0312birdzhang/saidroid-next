@@ -138,7 +138,12 @@ def native_bootstrap_capability(runtime):
     require(isinstance(bootstrap, dict)
             and bootstrap.get('schema') == 'saildroid-native-bootstrap-v1'
             and set(bootstrap) == {'schema', 'capabilities'}
-            and bootstrap['capabilities'] in ('cap_sys_resource=ep', 'cap_dac_override,cap_sys_resource=ep'),
+            and bootstrap['capabilities'] in (
+                'cap_sys_resource=ep',
+                'cap_dac_override,cap_sys_resource=ep',
+                'cap_dac_override,cap_sys_admin,cap_sys_resource=ep',
+                'cap_chown,cap_dac_override,cap_sys_admin,cap_sys_resource=ep',
+            ),
             'Unsupported native bootstrap capability policy')
     return bootstrap['capabilities']
 
@@ -353,6 +358,147 @@ class Platform:
             result = self.run(['systemctl', 'restart', 'saildroid-permissions.service'])
             return result.returncode == 0
         return False
+
+    def prepare_device_props(self, release):
+        """Generate immutable device-specific system/vendor build.prop files on
+        non-Halium hosts where host /system does not exist."""
+        if self.path('/system').is_dir():
+            return False
+        base_prop = release / 'build.prop'
+        if not base_prop.is_file():
+            return False
+        trusted(base_prop, self.prefix)
+        hw_path = self.path('/etc/hw-release')
+        if not hw_path.is_file():
+            return False
+        hw = {}
+        for line in hw_path.read_text(encoding='utf-8', errors='replace').splitlines():
+            if '=' not in line:
+                continue
+            k, v = line.split('=', 1)
+            v = v.strip()
+            if len(v) >= 2 and ((v[0] == '"' and v[-1] == '"') or (v[0] == "'" and v[-1] == "'")):
+                v = v[1:-1]
+            hw[k.strip()] = v
+        device = hw.get('MER_HA_DEVICE') or hw.get('ID') or ''
+        hw_name = hw.get('NAME') or ''
+        pretty = hw.get('PRETTY_NAME') or ''
+        if not device or not hw_name:
+            return False
+        mfg = ''
+        mdl = ''
+        if pretty and len(hw_name) > len(pretty) + 1 and hw_name.endswith(' ' + pretty):
+            mfg = hw_name[:len(hw_name) - len(pretty) - 1]
+            mdl = pretty
+        else:
+            parts = hw_name.split(' ', 1)
+            mfg = parts[0]
+            mdl = pretty or hw_name
+        brand = mfg
+        name = device
+        plat = device
+        soc_path = self.path('/sys/devices/soc0/machine')
+        if soc_path.is_file():
+            tok = soc_path.read_text(encoding='utf-8', errors='replace').strip().lower()
+            if tok and re.fullmatch(r'[A-Za-z0-9._,-]{1,91}', tok):
+                plat = tok
+        if plat == device:
+            dt_path = self.path('/proc/device-tree/compatible')
+            if dt_path.is_file():
+                best = ''
+                for entry in dt_path.read_bytes().split(b'\x00'):
+                    s = entry.decode('ascii', errors='ignore')
+                    if ',' not in s:
+                        continue
+                    tok = s.split(',', 1)[1]
+                    if tok and tok not in ('mtp', 'cdp', 'qrd', 'idp') and re.fullmatch(r'[A-Za-z0-9._,-]{1,91}', tok):
+                        if not best or ('-' in best and '-' not in tok):
+                            best = tok.lower()
+                if best:
+                    plat = best
+        flavor = name + '-user'
+        base_lines = base_prop.read_text(encoding='utf-8', errors='replace').splitlines()
+        base_kv = {}
+        for ln in base_lines:
+            if '=' in ln and not ln.startswith('#'):
+                k, v = ln.split('=', 1)
+                base_kv[k] = v
+        rel = base_kv.get('ro.build.version.release', '9')
+        bid = base_kv.get('ro.build.id', 'SAILDROID28')
+        inc = base_kv.get('ro.build.version.incremental', 'saidroid-api28-pr7')
+        btype = base_kv.get('ro.build.type', 'user')
+        btags = base_kv.get('ro.build.tags', 'dev-keys')
+        overrides = {
+            'ro.product.manufacturer': mfg,
+            'ro.product.brand': brand,
+            'ro.product.model': mdl,
+            'ro.product.name': name,
+            'ro.product.device': device,
+            'ro.build.product': device,
+            'ro.product.board': device,
+            'ro.board.platform': plat,
+            'ro.build.flavor': flavor,
+            'ro.boot.hardware': plat,
+            'ro.opengles.version': '196610',
+            'ro.build.date.utc': '1567641600',
+            'ro.build.characteristics': 'default',
+            'ro.product.locale': 'en-US',
+            'ro.adb.secure': '1',
+            'ro.secure': '1',
+            'init.svc.adbd': 'stopped',
+            'ro.build.display.id': bid,
+            'ro.build.description': f'{name}-{btype} {rel} {bid} {inc} {btags}',
+            'ro.build.fingerprint': f'{brand}/{name}/{device}:{rel}/{bid}/{inc}:{btype}/{btags}',
+        }
+        seen = set()
+        sys_out = []
+        for ln in base_lines:
+            if '=' in ln and not ln.startswith('#'):
+                k = ln.split('=', 1)[0]
+                if k in overrides:
+                    sys_out.append(k + '=' + overrides[k])
+                    seen.add(k)
+                    continue
+            sys_out.append(ln)
+        for k, v in overrides.items():
+            if k not in seen:
+                sys_out.append(k + '=' + v)
+        sys_bytes = ('\n'.join(sys_out) + '\n').encode('utf-8')
+        ven_lines = [
+            f'ro.product.vendor.manufacturer={mfg}',
+            f'ro.product.vendor.brand={brand}',
+            f'ro.product.vendor.model={mdl}',
+            f'ro.product.vendor.name={name}',
+            f'ro.product.vendor.device={device}',
+            f'ro.vendor.build.fingerprint={overrides["ro.build.fingerprint"]}',
+            f'ro.vendor.build.date.utc=1567641600',
+            f'ro.vendor.build.version.release={rel}',
+            f'ro.vendor.build.version.sdk=28',
+            f'ro.board.platform={plat}',
+            f'ro.hardware={plat}',
+        ]
+        ven_bytes = ('\n'.join(ven_lines) + '\n').encode('utf-8')
+        out_dir = self.path('/opt/saildroid/device-props')
+        no_links(out_dir, self.prefix)
+        out_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
+        os.chown(out_dir, 0, 0)
+        os.chmod(out_dir, 0o755)
+        for fname, payload, mode in (
+            ('system-build.prop', sys_bytes, 0o644),
+            ('vendor-build.prop', ven_bytes, 0o644),
+            ('cmdline.restricted', b'', 0o400),
+        ):
+            dst = out_dir / fname
+            no_links(dst, self.prefix)
+            if (dst.is_file() and dst.stat().st_uid == 0
+                    and stat.S_IMODE(dst.stat().st_mode) == mode
+                    and dst.read_bytes() == payload):
+                continue
+            atomic_file(dst, payload, mode)
+            os.chown(dst, 0, 0)
+            os.chmod(dst, mode)
+            os.utime(dst, (1567641600, 1567641600))
+        return True
 
     def check_package(self, release, release_id):
         name = 'saildroid-runtime-' + release_id
@@ -913,6 +1059,8 @@ class Setup:
         permissions_ready = False
         if hasattr(self.host, 'prepare_permissions'):
             permissions_ready = bool(self.host.prepare_permissions(self.account, release))
+        if hasattr(self.host, 'prepare_device_props'):
+            self.host.prepare_device_props(release)
         return dict(status='already-active' if same else 'activated', release=target, previous=old,
                     refreshed_apps=len(records), permissions_service=permissions_ready)
 

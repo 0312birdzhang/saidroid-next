@@ -30,6 +30,8 @@ import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.Window;
+import android.view.WindowManager;
 import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.CompoundButton;
@@ -224,6 +226,7 @@ public final class InstallerActivity extends Activity {
         activeTab = resolveInitialTab();
 
         buildPersistentShell();
+        applyStatusBarStyle();
         showActiveSurface(false);
 
         // Coordinate startup launcher refresh with install/uninstall/AOT tasks (P1-17).
@@ -291,7 +294,7 @@ public final class InstallerActivity extends Activity {
                 throw new IOException("请选择本地 APK 文件。");
             }
             File file = new File(uri.getPath());
-            if (!file.isFile() || !file.canRead()) {
+            if ((!file.isFile() && !file.isDirectory()) || !file.canRead()) {
                 throw new IOException("APK 文件无法读取。");
             }
             if (busy) {
@@ -514,6 +517,25 @@ public final class InstallerActivity extends Activity {
     // -------------------------------------------------------------------------
     // Persistent Material Design 3 Shell (Fixed-Geometry Header + 4 Tab Hosts)
     // -------------------------------------------------------------------------
+
+    private void applyStatusBarStyle() {
+        Window win = getWindow();
+        if (win == null) return;
+        win.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);
+        win.clearFlags(WindowManager.LayoutParams.FLAG_TRANSLUCENT_STATUS);
+        win.setStatusBarColor(M3_SURFACE_CARD);
+        View decor = win.getDecorView();
+        if (decor != null) {
+            int r = (M3_SURFACE_CARD >>> 16) & 0xFF;
+            int g = (M3_SURFACE_CARD >>> 8) & 0xFF;
+            int b = M3_SURFACE_CARD & 0xFF;
+            boolean lightBg = (r * 299 + g * 587 + b * 114) > 127500;
+            int vis = decor.getSystemUiVisibility();
+            if (lightBg) vis |= View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+            else vis &= ~View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+            decor.setSystemUiVisibility(vis);
+        }
+    }
 
     private void buildPersistentShell() {
         LinearLayout root = new LinearLayout(this);
@@ -1501,13 +1523,6 @@ public final class InstallerActivity extends Activity {
                 } else {
                     report.append("=== 暂无原生运行日志 ===\n");
                 }
-                if (!dataPath.isEmpty()) {
-                    File tomb = new File(dataPath, "app_bugly/tombstone.txt");
-                    if (tomb.isFile()) {
-                        report.append("\n=== Bugly 崩溃快照 (tail) ===\n");
-                        report.append(readTailLines(tomb, 30, 12288));
-                    }
-                }
                 final String content = report.toString();
                 postSafe(new Runnable() {
                     @Override
@@ -1626,7 +1641,7 @@ public final class InstallerActivity extends Activity {
             if (name.startsWith(".")) continue;
             if (entry.isDirectory()) {
                 dirs.add(entry);
-            } else if (name.toLowerCase(Locale.US).endsWith(".apk")) {
+            } else if (SdAppRegistry.isInstallableFileName(name)) {
                 apks.add(entry);
             }
         }
@@ -2402,7 +2417,7 @@ public final class InstallerActivity extends Activity {
             String stagingRoot = new File("/var/tmp/saildroid-install-staging").getCanonicalPath();
             if (canon.startsWith(stagingRoot + File.separator)) {
                 File parent = file.getParentFile();
-                file.delete();
+                SdAppRegistry.deleteTree(file);
                 if (parent != null && !parent.getCanonicalPath().equals(stagingRoot)
                         && parent.getCanonicalPath().startsWith(stagingRoot + File.separator)) {
                     String[] rest = parent.list();
@@ -2417,8 +2432,22 @@ public final class InstallerActivity extends Activity {
         if (busy) return;
         dismissActiveDialog();
         System.err.println("INSTALLER=confirm|file=" + file.getName());
+        String sizeInfo;
+        if (file.isDirectory()) {
+            File[] parts = file.listFiles();
+            int count = 0;
+            long total = 0;
+            if (parts != null) {
+                for (File p : parts) {
+                    if (p.isFile() && p.length() >= 64) { count++; total += p.length(); }
+                }
+            }
+            sizeInfo = " (" + count + " 个分包, " + formatFileSize(total) + ")";
+        } else {
+            sizeInfo = file.isFile() ? (" (" + formatFileSize(file.length()) + ")") : "";
+        }
         String detail = file.getName()
-                + (file.isFile() ? (" (" + formatFileSize(file.length()) + ")") : "")
+                + sizeInfo
                 + "\n\n安装过程将校验 APK 签名并自动为本机编译 arm64 AOT 缓存。";
         activeDialog = new AlertDialog.Builder(this)
                 .setTitle("安装 Android 应用")

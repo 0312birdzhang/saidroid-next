@@ -53,7 +53,7 @@ cap_entry=release/('libexec/saildroid-app'if native_host else'libexec/saildroid-
 policy=runtime.get('native_bootstrap')
 capability='cap_sys_resource=ep'
 if policy is not None:
- assert native_host and policy in [dict(schema='saildroid-native-bootstrap-v1',capabilities=value)for value in ['cap_sys_resource=ep','cap_dac_override,cap_sys_resource=ep']]
+ assert native_host and policy in [dict(schema='saildroid-native-bootstrap-v1',capabilities=value)for value in ['cap_sys_resource=ep','cap_dac_override,cap_sys_resource=ep','cap_dac_override,cap_sys_admin,cap_sys_resource=ep','cap_chown,cap_dac_override,cap_sys_admin,cap_sys_resource=ep']]
  capability=policy['capabilities']
 subprocess.run(['setcap',capability,str(cap_entry)],check=True)
 cap=subprocess.check_output(['getcap',str(cap_entry)],text=True).strip();assert cap==str(cap_entry)+' '+capability

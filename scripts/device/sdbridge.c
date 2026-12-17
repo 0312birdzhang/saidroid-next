@@ -148,6 +148,7 @@ void bionic_free_malloc_leak_info(uint8_t *info) { free(info); }
 
 extern int sd_import_host_hardware_properties(void *private_libc);
 extern int sd_import_host_product_properties(void *private_libc);
+extern int sd_import_host_board_properties(void *private_libc);
 extern int sd_import_host_memory_properties(void *private_libc);
 extern int sd_import_host_timezone_properties(void *private_libc, char timezone[92]);
 extern int sd_apply_host_timezone_id(void *private_libc, const char *identifier, char timezone[92]);
@@ -309,6 +310,7 @@ Java_SdBridge_loadBionicLibrary(JNIEnv* env, jclass cls, jstring jpath, jstring 
                     (*env)->ReleaseStringUTFChars(env, jdirs, dirs);
                     return JNI_FALSE;
                 }
+                sd_import_host_board_properties(gh);
                 sd_import_host_hardware_properties(gh);
                 sd_import_host_memory_properties(gh);
                 g_private_libc = gh;
@@ -449,6 +451,12 @@ Java_SdBridge_registerFrameworkNatives(JNIEnv* env, jclass cls) {
     if (failure_capture && !strcmp(failure_capture, "1")) {
         void (*capture_failure)(void) = dlsym(RTLD_DEFAULT, "sd_failure_diagnostics_install");
         if (capture_failure) capture_failure();
+    } else {
+        const char *disable_abort = getenv("SAILDROID_DISABLE_ABORT_DIAGNOSTICS");
+        if (!disable_abort || strcmp(disable_abort, "1")) {
+            void (*capture_abort)(void) = dlsym(RTLD_DEFAULT, "sd_abort_diagnostics_install");
+            if (capture_abort) capture_abort();
+        }
     }
     void* dl = dlopen("libdl_bio.so.0", RTLD_NOW | RTLD_GLOBAL);
     if (!dl) return -2;
@@ -863,4 +871,25 @@ JNIEXPORT jboolean JNICALL Java_SdBridge_isPathSandboxAllowed(JNIEnv *env, jclas
     int allowed = fn(path);
     (*env)->ReleaseStringUTFChars(env, jpath, path);
     return allowed ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jint JNICALL Java_SdBridge_pathSandboxErrno(JNIEnv *env, jclass cls, jstring jpath, jboolean writeMode) {
+    (void)cls;
+    if (!jpath) return 0;
+    typedef int (*tri_fn)(const char *, int);
+    static tri_fn check_fn = NULL;
+    static int resolved = 0;
+    if (!resolved) {
+        check_fn = (tri_fn)dlsym(RTLD_DEFAULT, "sd_path_sandbox_check");
+        resolved = 1;
+    }
+    if (!check_fn) {
+        return Java_SdBridge_isPathSandboxAllowed(env, cls, jpath, writeMode) ? 0 : EACCES;
+    }
+    const char *path = (*env)->GetStringUTFChars(env, jpath, NULL);
+    if (!path) return EACCES;
+    int verdict = check_fn(path, writeMode ? 1 : 0);
+    (*env)->ReleaseStringUTFChars(env, jpath, path);
+    if (verdict > 0) return 0;
+    return (verdict == -1) ? ENOENT : EACCES;
 }

@@ -148,7 +148,9 @@ public class SdApkPackage {
     'SdRemoteActivities.java': '''
 import android.os.IBinder;
 public class SdRemoteActivities {
-    public static void ready(IBinder callback) {}
+    public static void ready(IBinder callback) throws android.os.RemoteException {}
+    public static void ready(IBinder callback, boolean opaque) throws android.os.RemoteException {}
+    public static void ready(IBinder callback, boolean opaque, boolean embedded) throws android.os.RemoteException {}
 }
 ''',
 }
@@ -164,14 +166,39 @@ public class SdActivityHost {
     static final ArrayList<Entry> stack=new ArrayList<Entry>();
     static final ArrayList<Runnable> queue=new ArrayList<Runnable>();
     static boolean hostVisible=true;
+    static boolean embeddedHiddenByLocal=false;
+    static boolean isMainProcess() { return true; }
+    static boolean hasAnyEmbeddedRemote() { return false; }
+    static boolean hasActiveEmbeddedRemote() { return false; }
+    static void resume(Entry e) { if (e != null) e.resumed = true; }
+    static class SdWindowHost { static void setEmbeddedAbove(boolean v) {} }
     static final class Entry {
         ActivityInfo info=new ActivityInfo();
         Activity activity=new Activity();
         IBinder token=new IBinder(){};
+        IBinder remoteResult;
         Intent intent;
         Entry clearTopTarget;
+        boolean resumed;
+        boolean remoteHandoffDone;
+        boolean aboveEmbedded;
         final ArrayList<IBinder> remoteObservers=new ArrayList<IBinder>();
         Entry(String name) { info.name=name; }
+    }
+    static final class FakeQueue {
+        void postDelayed(Runnable r, long delay) { queue.add(r); }
+    }
+    static FakeQueue transitionQueue() { return new FakeQueue(); }
+    static class SdWindowSession {
+        static boolean hasDrawnWindow(IBinder token) { return true; }
+    }
+    static void completeRemoteHandoffIfNeeded(Entry e) {
+        if (e.activity != null) {
+            ActivityThread.events.add("handoff-ready");
+            for (IBinder obs : e.remoteObservers) {
+                try { SdRemoteActivities.ready(obs); } catch (RemoteException ignored) {}
+            }
+        }
     }
     static void refreshTask() {}
     static boolean requestFinish(IBinder token,int code,Intent result) {
@@ -225,6 +252,38 @@ public class SdActivityHost {
             require(ActivityThread.scheduled.size() == 1, "exactly one NewIntentItem transaction scheduled");
             NewIntentItem item = (NewIntentItem) ActivityThread.scheduled.get(0).callbacks.get(0);
             require(item.intents.size() == 1 && item.intents.get(0).album == second.album, "scheduled NewIntentItem payload preserved");
+            System.out.println("ACTIVITY_CLEAR_TOP=PASS|case="+scenario);
+            return;
+        }
+        if(scenario.equals("remote-single-top-while-visible")) {
+            Entry top = new Entry("SplashActivity");
+            top.info.launchMode = ActivityInfo.LAUNCH_SINGLE_TOP;
+            stack.add(top);
+            ActivityThread.clients.put(top.token, new Object());
+            hostVisible = true;
+            Intent req = new Intent();
+            req.album = new Object();
+            IBinder cb = new IBinder(){};
+            require(simulateTopLaunch(req, top.info, -1, cb, "fixture"), "remote singleTop must reuse visible top Activity");
+            require(stack.size() == 1 && stack.get(0) == top, "remote singleTop must not push duplicate Activity");
+            require(top.activity.delivered != null && top.activity.delivered.album == req.album, "remote Intent payload preserved");
+            require(ActivityThread.scheduled.isEmpty(), "live Activity must receive onNewIntent synchronously before handoff");
+            require(ActivityThread.events.indexOf("new-intent") >= 0
+                    && ActivityThread.events.indexOf("new-intent") < ActivityThread.events.indexOf("handoff-ready"),
+                    "onNewIntent must precede remote handoff/resume");
+            require(top.remoteObservers.contains(cb), "remote observer registered");
+            System.out.println("ACTIVITY_CLEAR_TOP=PASS|case="+scenario);
+            return;
+        }
+        if(scenario.equals("remote-standard-not-reused")) {
+            Entry top = new Entry("StandardActivity");
+            top.info.launchMode = ActivityInfo.LAUNCH_MULTIPLE;
+            stack.add(top);
+            hostVisible = true;
+            Intent req = new Intent();
+            IBinder cb = new IBinder(){};
+            require(!simulateTopLaunch(req, top.info, -1, cb, "fixture"), "remote standard Activity without SINGLE_TOP must not reuse");
+            require(stack.size() == 2, "remote standard launch pushes new instance");
             System.out.println("ACTIVITY_CLEAR_TOP=PASS|case="+scenario);
             return;
         }
@@ -282,7 +341,7 @@ class ActivityClearTopTest(unittest.TestCase):
             r'    private static void deliverNewIntent\(.*?\n    private static boolean reuseClearTop\(Intent request,ActivityInfo info,int requestCode,IBinder remoteResult,String referrer\)\{\n.*?^    \}',
             source, re.S | re.M)
         top_match = re.search(
-            r'        Entry previous=stack\.isEmpty\(\)\?null:stack\.get\(stack\.size\(\)-1\);\n.*?return;\n        \}',
+            r'        Entry previous=stack\.isEmpty\(\)\?null:stack\.get\(stack\.size\(\)-1\);\n.*?System\.err\.println\("SDACTIVITY=reused\|class="\+info\.name\+"\|reason=same-top-component"\);\n            return;\n        \}',
             source, re.S | re.M)
         if methods_match is None or top_match is None:
             raise AssertionError('Clear-top or top-reuse block is missing')
@@ -311,7 +370,8 @@ class ActivityClearTopTest(unittest.TestCase):
                      'implicit-single-task', 'implicit-single-instance',
                      'standard-clear-only', 'no-clear', 'for-result', 'remote',
                      'absent', 'unready', 'same-top', 'nested', 'already-finishing',
-                     'two-standard-starts', 'pending-single-top-starts']
+                     'two-standard-starts', 'pending-single-top-starts',
+                     'remote-single-top-while-visible', 'remote-standard-not-reused']
         for scenario in scenarios:
             with self.subTest(scenario=scenario):
                 result = subprocess.run([JAVA, '-cp', str(self.classes), 'SdActivityHost', scenario],
@@ -360,6 +420,7 @@ public class Region {
     'android/view/Surface.java': r'''
 package android.view;
 public class Surface {
+    public static final int ROTATION_0 = 0, ROTATION_90 = 1, ROTATION_180 = 2, ROTATION_270 = 3;
     public Surface() {}
 }
 ''',
@@ -376,6 +437,11 @@ public class Resources {
         return "status_bar_height".equals(name) && "dimen".equals(defType) && "android".equals(defPackage) ? 1 : 0;
     }
     public int getDimensionPixelSize(int id) { return id == 1 ? 63 : 0; }
+    public final class Theme {
+        public void applyStyle(int resId, boolean force) {}
+        public TypedArray obtainStyledAttributes(int[] attrs) { return null; }
+    }
+    public Theme newTheme() { return new Theme(); }
     public Configuration getConfiguration() { return config; }
 }
 ''',
@@ -519,6 +585,10 @@ public class ClientTransaction {
     public void setLifecycleStateRequest(ActivityLifecycleItem stateRequest) { lifecycleRequest = stateRequest; }
     public void schedule() throws android.os.RemoteException {
         final ClientTransaction self = this;
+        if (ActivityThread.deferTransactions) {
+            ActivityThread.deferredTransactions.add(self);
+            return;
+        }
         new Handler().post(new Runnable() {
             public void run() { ActivityThread.currentActivityThread().executeTransaction(self); }
         });
@@ -589,6 +659,13 @@ public class NewIntentItem extends ClientTransactionItem {
     public void writeToParcel(Parcel dest, int flags) {}
 }
 ''',
+    'android/app/Instrumentation.java': r'''
+package android.app;
+import android.content.Intent;
+public class Instrumentation {
+    public void callActivityOnNewIntent(Activity target, Intent intent) {}
+}
+''',
     'android/app/Activity.java': r'''
 package android.app;
 public class Activity {
@@ -597,6 +674,9 @@ public class Activity {
     boolean mFinished;
     public boolean isFinishing() { return mFinished; }
     public boolean hasWindowFocus() { return false; }
+    public android.view.Window getWindow() { return null; }
+    public void onTrimMemory(int level) {}
+    public void onLowMemory() {}
     public ClassLoader getClassLoader() { return Activity.class.getClassLoader(); }
 }
 ''',
@@ -637,11 +717,19 @@ public class ActivityThread {
     }
     private static final ActivityThread INSTANCE = new ActivityThread();
     public static final ArrayList<String> events = new ArrayList<String>();
+    public static final ArrayList<String> appVisibilityEvents = new ArrayList<String>();
+    public static final ArrayList<String> resizedEvents = new ArrayList<String>();
     public static IBinder resultRecipient;
     public static android.app.ResultInfo lastResult;
     public static final LinkedHashMap<IBinder, ClientRecord> records = new LinkedHashMap<IBinder, ClientRecord>();
     public static final LinkedHashMap<IWindow, Boolean> windowFocus = new LinkedHashMap<IWindow, Boolean>();
     public static final HashSet<String> noWindowClasses = new HashSet<String>();
+    public static final HashSet<String> translucentClasses = new HashSet<String>();
+    public static final HashMap<String, Integer> extraFlags = new HashMap<String, Integer>();
+    public static final HashMap<String, Integer> extraUiVis = new HashMap<String, Integer>();
+    public static final HashMap<String, Float> extraDim = new HashMap<String, Float>();
+    public static boolean deferTransactions = false;
+    public static final ArrayList<ClientTransaction> deferredTransactions = new ArrayList<ClientTransaction>();
     private static final Application APP = new Application() {
         private final ApplicationInfo appInfo = new ApplicationInfo();
         private final Resources res = new Resources(null, null, new Configuration());
@@ -679,6 +767,14 @@ public class ActivityThread {
                             windowFocus.put((IWindow) proxy, (Boolean) args[0]);
                             return null;
                         }
+                        if ("dispatchAppVisibility".equals(method.getName())) {
+                            appVisibilityEvents.add(title + ":" + args[0]);
+                            return null;
+                        }
+                        if ("resized".equals(method.getName())) {
+                            resizedEvents.add(title);
+                            return null;
+                        }
                         if ("toString".equals(method.getName())) return "Window{" + title + "}";
                         if ("hashCode".equals(method.getName())) return System.identityHashCode(proxy);
                         if ("equals".equals(method.getName())) return proxy == args[0];
@@ -695,6 +791,13 @@ public class ActivityThread {
             lp.token = token;
             lp.width = WindowManager.LayoutParams.MATCH_PARENT;
             lp.height = WindowManager.LayoutParams.MATCH_PARENT;
+            if (translucentClasses.contains(r.info.name)) {
+                lp.format = android.graphics.PixelFormat.TRANSLUCENT;
+                lp.flags = WindowManager.LayoutParams.FLAG_DIM_BEHIND;
+            }
+            if (extraFlags.containsKey(r.info.name)) lp.flags = extraFlags.get(r.info.name);
+            if (extraUiVis.containsKey(r.info.name)) lp.subtreeSystemUiVisibility = extraUiVis.get(r.info.name);
+            if (extraDim.containsKey(r.info.name)) lp.dimAmount = extraDim.get(r.info.name);
             lp.setTitle(shortName(r.info));
             Class<?> sessionCls = Class.forName("SdWindowSession");
             android.view.IWindowSession ws = (android.view.IWindowSession)
@@ -736,6 +839,10 @@ public class ActivityThread {
                         lp.token = tx.activityToken;
                         lp.width = WindowManager.LayoutParams.MATCH_PARENT;
                         lp.height = WindowManager.LayoutParams.MATCH_PARENT;
+                        if (translucentClasses.contains(launch.info.name)) {
+                            lp.format = android.graphics.PixelFormat.TRANSLUCENT;
+                            lp.flags = WindowManager.LayoutParams.FLAG_DIM_BEHIND;
+                        }
                         lp.setTitle(shortName(launch.info));
                         Class<?> sessionCls = Class.forName("SdWindowSession");
                         android.view.IWindowSession ws = (android.view.IWindowSession)
@@ -766,7 +873,22 @@ public class ActivityThread {
             events.add("stop:" + shortName(r.info));
         }
     }
+    public void handleWindowVisibility(IBinder token, boolean show) {
+        ClientRecord r = records.get(token);
+        if (r != null) {
+            if (show) {
+                r.state = ActivityLifecycleItem.ON_START;
+                relayoutWindow(token, View.VISIBLE);
+                events.add("restart-visible:" + shortName(r.info));
+            } else {
+                relayoutWindow(token, View.GONE);
+            }
+        }
+    }
+    public static boolean reportedResumed = false;
+    public static boolean resumedAtLastResume = false;
     public void handleResumeActivity(IBinder token, boolean finalStateRequest, boolean isForward, String reason) {
+        resumedAtLastResume = reportedResumed;
         ClientRecord r = records.get(token);
         if (r != null) {
             r.state = ActivityLifecycleItem.ON_RESUME;
@@ -817,27 +939,48 @@ import java.util.*;
 class SdApkPackage {
     public static final String NAME = "fixture";
     public static final String APK = "/tmp/fixture.apk";
-    public static String processName() { return NAME; }
+    public static String currentProcess = NAME;
+    public static final HashMap<String, String> processOverrides = new HashMap<String, String>();
+    public static String processName() { return currentProcess; }
     public static List<ResolveInfo> resolveActivities(Intent intent, String resolvedType, int flags) {
         String cls = intent.getComponent() != null ? intent.getComponent().getClassName() : "fixture.LauncherActivity";
         ResolveInfo ri = new ResolveInfo();
         ri.activityInfo = new ActivityInfo();
         ri.activityInfo.packageName = NAME;
-        ri.activityInfo.processName = NAME;
+        ri.activityInfo.processName = processOverrides.containsKey(cls) ? processOverrides.get(cls) : NAME;
+        ri.activityInfo.taskAffinity = NAME;
         ri.activityInfo.name = cls;
         ri.activityInfo.launchMode = ActivityInfo.LAUNCH_MULTIPLE;
         return Collections.singletonList(ri);
     }
 }
 class SdServices {
+    private static final java.util.IdentityHashMap<IBinder, Boolean> resumedTokens = new java.util.IdentityHashMap<IBinder, Boolean>();
+    public static boolean lastResumed = false;
+    public static final java.util.List<Boolean> resumedTransitions = new java.util.ArrayList<Boolean>();
+    public static final java.util.List<Boolean> visibilityNotifications = new java.util.ArrayList<Boolean>();
+    public static void reportActivityResumed(IBinder token, boolean resumed) {
+        if (token == null) return;
+        resumedTokens.put(token, Boolean.valueOf(resumed));
+        boolean any = false;
+        for (Boolean v : resumedTokens.values()) if (Boolean.TRUE.equals(v)) { any = true; break; }
+        if (lastResumed != any || resumedTransitions.isEmpty()) resumedTransitions.add(Boolean.valueOf(any));
+        lastResumed = any;
+        android.app.ActivityThread.reportedResumed = any;
+    }
+    public static void onProcessVisibilityChanged(boolean foreground) {
+        visibilityNotifications.add(Boolean.valueOf(foreground));
+    }
     public static ActivityManager.TaskDescription getActivityTaskDescription(IBinder token) {
         return new ActivityManager.TaskDescription();
     }
     public static void registerActivity(IBinder token, ActivityInfo info, Intent intent, int displayId) {}
 }
 class SdDisplayShim {
-    public static int WIDTH = 1080, HEIGHT = 1920;
+    public static int WIDTH = 1080, HEIGHT = 1920, ROTATION = 0;
     public static final int DENSITY = 480, DISPLAY_ID = 0;
+    public static boolean setRotation(int r) { boolean c = (ROTATION != r); ROTATION = r; return c; }
+    public static boolean isLandscape() { return ROTATION == 1 || ROTATION == 3; }
 }
 class SdRuntimeDiagnostics {
     public static void captureUncaught() {}
@@ -852,40 +995,124 @@ class SdRuntimeDiagnostics {
         return new UnsupportedOperationException(owner + ":" + m);
     }
 }
-class SdQqListPrefetch {
-    static void afterDrawing(android.view.View root) {}
-}
 class SdCoverSnapshot {
-    static final class Frame {}
+    public static boolean lastSecure = false;
+    static boolean wasLastCaptureSecure() { return lastSecure; }
+    static final class Frame {
+        int[] pixels;
+        int width;
+        int height;
+        Frame() {}
+        Frame(int[] pixels, int width, int height, String source) {
+            this.pixels = pixels;
+            this.width = width;
+            this.height = height;
+        }
+    }
+    static Frame compositeOver(Frame base, Frame overlay) { return overlay != null ? overlay : base; }
 }
 class SdWindowHost {
     public static boolean activityTimingEnabled() { return false; }
     public static boolean isStarted() { return true; }
+    public static boolean hardware() { return true; }
     public static void cancelCover() {}
-    public static SdCoverSnapshot.Frame captureCover() { return new SdCoverSnapshot.Frame(); }
-    public static long commitCover(SdCoverSnapshot.Frame cover) { return 1L; }
+    public static boolean returnNullCover = false;
+    public static SdCoverSnapshot.Frame captureCover() { return captureCover(false); }
+    public static SdCoverSnapshot.Frame captureCover(boolean transparent) { return returnNullCover ? null : new SdCoverSnapshot.Frame(); }
+    public static boolean embedded = false;
+    public static boolean embeddedAbove = false;
+    public static int unmapIdleCount = 0;
+    public static int commitCoverCount = 0;
+    public static int restoreRetainedCount = 0;
+    public static int clearRetainedCount = 0;
+    public static int raiseEmbeddedCount = 0;
+    public static long commitCover(SdCoverSnapshot.Frame cover) { commitCoverCount++; return commitCoverCount; }
+    public static long restoreRetainedCover() { restoreRetainedCount++; return restoreRetainedCount; }
+    public static void clearRetainedCover() { clearRetainedCount++; }
     public static void completeCoverLifecycle(long generation) {}
+    public static void markAppWindow(long id) {}
+    public static void updateBackIndicator(int side, int y, float progress, boolean armed) {}
+    public static boolean sbVisible;
+    public static int sbWidth, sbHeight, sbBgColor, sbUpdates;
+    public static boolean sbLightIcons;
+    public static void updateStatusBar(boolean visible, int width, int height, boolean lightIcons, int bgColor) {
+        sbVisible = visible; sbWidth = width; sbHeight = height; sbLightIcons = lightIcons; sbBgColor = bgColor; sbUpdates++;
+    }
+    public static void updateStatusBar(boolean visible, int width, int height, boolean lightIcons, int bgColor,
+                                       android.view.View controllerRoot, float dimAbove) {
+        updateStatusBar(visible, width, height, lightIcons, bgColor);
+    }
+    public static void setDimLayer(int belowZ, float dimAmount) {}
     public static void stop() {}
     public static boolean moveTaskToBack() { return true; }
+    public static void unmapIdle() { unmapIdleCount++; }
+    public static boolean isDialogWindow() { return false; }
+    public static boolean isEmbedded() { return embedded; }
+    public static void raiseEmbedded() { raiseEmbeddedCount++; }
+    public static void setEmbeddedAbove(boolean above) { embeddedAbove = above; }
+    public static Boolean embeddedActiveOverride = null;
+    public static boolean isEmbeddedActive() { return embeddedActiveOverride != null ? embeddedActiveOverride.booleanValue() : embeddedAbove; }
+    public static int packCoverFd(int[] pixels) { return -1; }
+    public static int[] unpackCoverFd(int fd, int count) { return null; }
+}
+class SdUiModeManager {
+    public static int effectiveUiMode() { return android.content.res.Configuration.UI_MODE_TYPE_NORMAL | android.content.res.Configuration.UI_MODE_NIGHT_NO; }
 }
 class SdRuntime {
     public static void ensureUiHost() {}
+    public static void ensureUiHost(boolean embedded) {}
 }
 class SdRemoteActivities {
     interface Lifecycle {
-        void ready();
+        void ready(boolean opaque);
+        default void ready(boolean opaque, boolean embedded) { ready(opaque); }
+        default void dispatched() {}
         void finished(int code, Intent value, boolean foreground);
         void backgrounded();
         void failed(String type);
+        void cover(int width, int height, boolean opaque, android.os.ParcelFileDescriptor pfd);
+        void moveTaskToBack();
+    }
+    interface ProbeCallback {
+        void onResult(boolean responsive, boolean transportTimeout);
+        default void onResult(boolean responsive, boolean transportTimeout, boolean progressed) {
+            onResult(responsive, transportTimeout);
+        }
+    }
+    public static Lifecycle lastLifecycle;
+    public static boolean lastEmbedded;
+    public static int probeCount;
+    public static ProbeCallback lastProbeCallback;
+    public static int reapCount;
+    public static boolean lastReapAllowSignal;
+    public static int cancelCount;
+    public static IBinder start(Intent intent, ActivityInfo info, String callerClass, boolean forResult, boolean embedded, Lifecycle cb) {
+        lastLifecycle = cb;
+        lastEmbedded = embedded;
+        return new android.os.Binder();
     }
     public static IBinder start(Intent intent, ActivityInfo info, String callerClass, boolean forResult, Lifecycle cb) { return null; }
     public static void start(Intent intent, ActivityInfo info, Lifecycle cb) {}
     public static void requestFinish(ActivityInfo info, IBinder callbackToken) {}
-    public static void ready(IBinder callback) {}
+    public static void cancel(IBinder callbackToken) { cancelCount++; }
+    public static void probeMainLooper(IBinder callbackToken, int timeoutMs, ProbeCallback cb) {
+        probeCount++;
+        lastProbeCallback = cb;
+    }
+    public static void reapUnresponsive(IBinder callbackToken, boolean allowSignalFallback) {
+        reapCount++;
+        lastReapAllowSignal = allowSignalFallback;
+    }
+    public static void ready(IBinder callback) throws android.os.RemoteException {}
+    public static void ready(IBinder callback, boolean opaque) throws android.os.RemoteException {}
+    public static void ready(IBinder callback, boolean opaque, boolean embedded) throws android.os.RemoteException {}
     public static void finish(IBinder callback, int code, Intent data, boolean fg) throws android.os.RemoteException {}
     public static void background(IBinder callback) throws android.os.RemoteException {}
+    public static void sendCover(IBinder callback, int w, int h, boolean opaque, android.os.ParcelFileDescriptor pfd) throws android.os.RemoteException {}
+    public static void moveTaskToBack(IBinder callback) throws android.os.RemoteException {}
 }
 class SdPermissionController {
+    public static boolean isPromptActive() { return false; }
     public static boolean accepts(Intent i) { return false; }
     public static boolean acceptsSettings(Intent i) { return false; }
     public static void showSettings(Activity a, IBinder t, String w, int c) {}
@@ -899,7 +1126,8 @@ class SdExternalIntents {
     public static void sendCrossAppResult(String tok, int code, Intent data) {}
 }
 class SdInstrumentation {
-    public static boolean requested() { return true; }
+    public static boolean active = true;
+    public static boolean requested() { return active; }
 }
 class SdServiceHost {
     public static void closeAll() {}
@@ -919,6 +1147,9 @@ class SdSurfaceStore {
     public static boolean attach(Surface surface, long id) {
         return !Long.valueOf(id).equals(attached.put(surface, id));
     }
+    public static void detach(Surface surface) {
+        attached.remove(surface);
+    }
     public static void remove(long id) { visibleMap.remove(id); }
 }
 class SdViewRepair {
@@ -926,6 +1157,10 @@ class SdViewRepair {
 }
 class SdInputMethods {
     public static void hostFocus(boolean active) {}
+    public static boolean dismissIfVisible() { return false; }
+}
+class SdSurfaceViews {
+    public static void syncChildren(long id) {}
 }
 class SdViewDump {
     public static void dump() {}
@@ -943,6 +1178,7 @@ import android.app.Activity;
 import android.app.ActivityThread;
 import android.content.ComponentName;
 import android.content.Intent;
+import android.content.pm.ActivityInfo;
 import android.content.res.Configuration;
 import android.os.Handler;
 import android.os.IBinder;
@@ -1016,8 +1252,8 @@ public final class TransitionOrderRunner {
                     "Unchanged surface requested another draw report");
             require((ActivityThread.relayoutWindow(token, View.GONE) & (firstDraw | replaced)) == 0,
                     "Hidden window requested a draw report");
-            require((ActivityThread.relayoutWindow(token, View.VISIBLE) & (firstDraw | replaced)) == firstDraw,
-                    "Showing the retained surface must request a fresh draw report");
+            require((ActivityThread.relayoutWindow(token, View.VISIBLE) & (firstDraw | replaced)) == (firstDraw | replaced),
+                    "Showing a previously detached surface must report surface changed and request a draw report");
             System.out.println("ACTIVITY_TRANSITION=PASS|case=" + scenario);
             return;
         }
@@ -1156,7 +1392,7 @@ public final class TransitionOrderRunner {
             // synthetic finish requests.
             SdActivityHost.requestFinish(tokC, Activity.RESULT_OK, new Intent("fixture.RESULT"));
             Handler.drainReady();
-            require(Arrays.asList("pause:ActivityC(finishing)", "result:ActivityB", "resume:ActivityA")
+            require(Arrays.asList("new-intent", "pause:ActivityC(finishing)", "result:ActivityB", "resume:ActivityA")
                     .equals(ActivityThread.events), "Clear-top resumed or tore down an intermediate");
             require(ActivityThread.resultRecipient == tokB, "Explicit result delivered to the wrong Activity");
             require(ActivityThread.lastResult.mRequestCode == 666
@@ -1298,6 +1534,764 @@ public final class TransitionOrderRunner {
             return;
         }
 
+        if ("task-policy-matrix".equals(scenario)) {
+            // Helper to construct ActivityInfo
+            String mm = "com.tencent.mm";
+            String qq = "com.tencent.mobileqq";
+            String ali = "com.eg.android.AlipayGphone";
+            String bili = "tv.danmaku.bili";
+            String yyb = "com.tencent.android.qqdownloader";
+
+            // 1. WeChat :tools (same affinity) -> embedded
+            ActivityInfo a = new ActivityInfo();
+            a.packageName = mm; a.processName = mm + ":tools"; a.taskAffinity = mm;
+            require(!SdTaskPolicy.shouldLaunchIndependent(new Intent(), a, mm, mm, true, false),
+                    "WeChat :tools must be embedded");
+            // Even with FLAG_ACTIVITY_NEW_TASK from Application/Service context if same affinity!
+            require(!SdTaskPolicy.shouldLaunchIndependent(new Intent().addFlags(Intent.FLAG_ACTIVITY_NEW_TASK), a, mm, mm, true, false),
+                    "Same affinity + NEW_TASK must stay embedded");
+            // Unless NEW_TASK | MULTIPLE_TASK
+            require(SdTaskPolicy.shouldLaunchIndependent(
+                    new Intent().addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_MULTIPLE_TASK),
+                    a, mm, mm, true, false),
+                    "NEW_TASK | MULTIPLE_TASK must launch independent");
+
+            // 2. WeChat :appbrand0 AppBrandUI (distinct affinity + singleTask) -> independent
+            a = new ActivityInfo();
+            a.packageName = mm; a.processName = mm + ":appbrand0"; a.taskAffinity = ".AppBrandUI";
+            a.launchMode = ActivityInfo.LAUNCH_SINGLE_TASK;
+            require(SdTaskPolicy.shouldLaunchIndependent(new Intent(), a, mm, mm, true, false),
+                    "WeChat AppBrandUI must launch independent");
+
+            // 3. WeChat :appbrand0 AppBrandPluginUI (same affinity) -> embedded
+            a = new ActivityInfo();
+            a.packageName = mm; a.processName = mm + ":appbrand0"; a.taskAffinity = mm;
+            require(!SdTaskPolicy.shouldLaunchIndependent(new Intent(), a, mm, mm, true, false),
+                    "WeChat AppBrandPluginUI must stay embedded");
+
+            // 4. QQ :tool QQBrowserActivity (same affinity, excludeFromRecents) -> embedded
+            a = new ActivityInfo();
+            a.packageName = qq; a.processName = qq + ":tool"; a.taskAffinity = qq;
+            a.flags = ActivityInfo.FLAG_EXCLUDE_FROM_RECENTS;
+            require(!SdTaskPolicy.shouldLaunchIndependent(new Intent().addFlags(Intent.FLAG_ACTIVITY_NEW_TASK), a, qq, qq, true, false),
+                    "QQBrowserActivity must stay embedded");
+
+            // 5. QQ :mini1 AppBrandUI1 -> independent; WxaContainerActivity0 -> embedded; MultiTask0 -> independent
+            a = new ActivityInfo();
+            a.packageName = qq; a.processName = qq + ":mini1"; a.taskAffinity = ".mini1";
+            a.launchMode = ActivityInfo.LAUNCH_SINGLE_TASK;
+            require(SdTaskPolicy.shouldLaunchIndependent(new Intent(), a, qq, qq, true, false),
+                    "QQ AppBrandUI1 must launch independent");
+            a = new ActivityInfo();
+            a.packageName = qq; a.processName = qq + ":wxa_container0"; a.taskAffinity = qq;
+            require(!SdTaskPolicy.shouldLaunchIndependent(new Intent(), a, qq, qq, true, false),
+                    "QQ WxaContainerActivity0 must stay embedded");
+            a = new ActivityInfo();
+            a.packageName = qq; a.processName = qq + ":wxa_container0"; a.taskAffinity = ":wxa_container0";
+            a.launchMode = ActivityInfo.LAUNCH_SINGLE_TASK;
+            require(SdTaskPolicy.shouldLaunchIndependent(new Intent(), a, qq, qq, true, false),
+                    "QQ WxaContainerMultiTaskActivity0 must launch independent");
+
+            // 6. Alipay :lite1 XRiverLite1 (standard + distinct affinity): NEW_TASK -> independent, else embedded
+            a = new ActivityInfo();
+            a.packageName = ali; a.processName = ali + ":lite1"; a.taskAffinity = ":lite1";
+            require(!SdTaskPolicy.shouldLaunchIndependent(new Intent(), a, ali, ali, true, false),
+                    "Alipay XRiverLite1 without NEW_TASK stays embedded");
+            require(SdTaskPolicy.shouldLaunchIndependent(new Intent().addFlags(Intent.FLAG_ACTIVITY_NEW_TASK), a, ali, ali, true, false),
+                    "Alipay XRiverLite1 with NEW_TASK launches independent");
+
+            // 7. Bilibili :web -> embedded, :AppContainer0 + NEW_TASK -> independent
+            a = new ActivityInfo();
+            a.packageName = bili; a.processName = bili + ":web"; a.taskAffinity = bili;
+            require(!SdTaskPolicy.shouldLaunchIndependent(new Intent(), a, bili, bili, true, false),
+                    "Bilibili :web must stay embedded");
+            a.taskAffinity = ":AppContainer0";
+            require(SdTaskPolicy.shouldLaunchIndependent(new Intent().addFlags(Intent.FLAG_ACTIVITY_NEW_TASK), a, bili, bili, true, false),
+                    "Bilibili AppContainer0 + NEW_TASK must launch independent");
+
+            // 8. excludeFromRecents suppresses distinct affinity
+            a = new ActivityInfo();
+            a.packageName = ali; a.processName = ali + ":push8"; a.taskAffinity = "com.alipay.lockscreen";
+            a.launchMode = ActivityInfo.LAUNCH_SINGLE_INSTANCE;
+            a.flags = ActivityInfo.FLAG_EXCLUDE_FROM_RECENTS;
+            require(!SdTaskPolicy.shouldLaunchIndependent(new Intent().addFlags(Intent.FLAG_ACTIVITY_NEW_TASK), a, ali, ali, true, false),
+                    "excludeFromRecents must never spawn independent card");
+
+            // 9. Explicit empty taskAffinity (null from PackageParser or "") stays embedded
+            a = new ActivityInfo();
+            a.packageName = ali; a.processName = ali + ":push"; a.taskAffinity = null;
+            a.launchMode = ActivityInfo.LAUNCH_SINGLE_TASK;
+            require(!SdTaskPolicy.shouldLaunchIndependent(new Intent().addFlags(Intent.FLAG_ACTIVITY_NEW_TASK), a, ali, ali, true, false),
+                    "Empty taskAffinity must stay embedded");
+
+            // 10. Cold-start redirect from empty stack (Yingyongbao :daemon SplashActivity) -> embedded
+            a = new ActivityInfo();
+            a.packageName = yyb; a.processName = yyb + ":daemon"; a.taskAffinity = ".Splash";
+            a.launchMode = ActivityInfo.LAUNCH_SINGLE_TASK;
+            require(!SdTaskPolicy.shouldLaunchIndependent(new Intent().addFlags(Intent.FLAG_ACTIVITY_NEW_TASK), a, yyb, yyb, false, false),
+                    "Empty caller stack redirect must stay embedded");
+
+            // 11. Document launch mode & FLAG_ACTIVITY_NEW_DOCUMENT & FLAG_ACTIVITY_LAUNCH_ADJACENT
+            a = new ActivityInfo();
+            a.packageName = "com.phoenix.read"; a.processName = "com.phoenix.read:minigame200";
+            a.taskAffinity = "com.phoenix.read"; a.documentLaunchMode = ActivityInfo.DOCUMENT_LAUNCH_INTO_EXISTING;
+            require(SdTaskPolicy.shouldLaunchIndependent(new Intent(), a, "com.phoenix.read", "com.phoenix.read", true, false),
+                    "DOCUMENT_LAUNCH_INTO_EXISTING must launch independent");
+            a.documentLaunchMode = ActivityInfo.DOCUMENT_LAUNCH_NEVER;
+            require(!SdTaskPolicy.shouldLaunchIndependent(new Intent().addFlags(Intent.FLAG_ACTIVITY_NEW_DOCUMENT), a, "com.phoenix.read", "com.phoenix.read", true, false),
+                    "DOCUMENT_LAUNCH_NEVER must suppress NEW_DOCUMENT");
+            require(SdTaskPolicy.shouldLaunchIndependent(new Intent().addFlags(Intent.FLAG_ACTIVITY_LAUNCH_ADJACENT), a, "com.phoenix.read", "com.phoenix.read", true, false),
+                    "LAUNCH_ADJACENT must launch independent");
+
+            System.out.println("ACTIVITY_TRANSITION=PASS|case=" + scenario);
+            return;
+        }
+
+        if ("remote-launch-watchdog-and-actual-embedded".equals(scenario)) {
+            SdApkPackage.processOverrides.put("fixture.SubEmbedded", "fixture:sub0");
+            SdApkPackage.processOverrides.put("fixture.SubDoc", "fixture:sub1");
+            SdActivityHost.requestStart(intentFor("Launcher"));
+            Handler.advanceBy(30);
+            IBinder tokL = tokens().get(0);
+            ActivityThread.finishDrawWindow(tokL);
+            SdActivityHost.onActivityIdle(tokL);
+            Handler.drainReady();
+
+            // 1. Watchdog must NOT arm before START_ACTIVITY is dispatched to the target endpoint
+            ActivityThread.events.clear();
+            SdRemoteActivities.probeCount = 0;
+            SdRemoteActivities.reapCount = 0;
+            SdRemoteActivities.cancelCount = 0;
+            SdActivityHost.requestStart(intentFor("SubEmbedded"));
+            Handler.drainReady();
+            require(SdRemoteActivities.lastEmbedded && SdWindowHost.embeddedAbove,
+                    "SubEmbedded should request embedded=true and raise embeddedAbove");
+            require(ActivityThread.events.contains("pause:Launcher"),
+                    "Launcher should pause when launching remote Activity");
+            SdRemoteActivities.Lifecycle subCb = SdRemoteActivities.lastLifecycle;
+
+            Handler.advanceBy(SdActivityHost.REMOTE_LAUNCH_TIMEOUT_MS + 5000L);
+            require(SdRemoteActivities.probeCount == 0 && SdWindowHost.embeddedAbove,
+                    "Watchdog must not fire before dispatched()");
+
+            // 2. Once dispatched(), watchdog fires after REMOTE_LAUNCH_TIMEOUT_MS and probes main Looper
+            subCb.dispatched();
+            Handler.advanceBy(SdActivityHost.REMOTE_LAUNCH_TIMEOUT_MS - 10L);
+            require(SdRemoteActivities.probeCount == 0, "Watchdog must not fire early");
+            Handler.advanceBy(20L);
+            require(SdRemoteActivities.probeCount == 1 && SdRemoteActivities.lastProbeCallback != null,
+                    "Watchdog must probe target main Looper at REMOTE_LAUNCH_TIMEOUT_MS");
+
+            // 3. Responsive main Looper (slow launch) keeps waiting without bouncing caller or reaping
+            ActivityThread.events.clear();
+            SdRemoteActivities.ProbeCallback probe1 = SdRemoteActivities.lastProbeCallback;
+            SdRemoteActivities.lastProbeCallback = null;
+            probe1.onResult(true, false);
+            Handler.drainReady();
+            require(SdRemoteActivities.reapCount == 0 && SdWindowHost.embeddedAbove
+                    && !ActivityThread.events.contains("resume:Launcher"),
+                    "Responsive probe must not reap or spuriously resume caller");
+
+            // Re-armed watchdog fires again after another REMOTE_LAUNCH_TIMEOUT_MS
+            Handler.advanceBy(SdActivityHost.REMOTE_LAUNCH_TIMEOUT_MS + 10L);
+            require(SdRemoteActivities.probeCount == 2 && SdRemoteActivities.lastProbeCallback != null,
+                    "Responsive probe must re-arm launch watchdog");
+
+            // 4. Unresponsive probe while process is actively making progress does NOT reap
+            //    (up to REMOTE_MAX_PROGRESS_EXTENSIONS), nor do fewer than REMOTE_UNRESPONSIVE_STRIKES
+            //    stalled probes; a responsive probe resets strikes/extensions.
+            int expectedProbes = 2;
+            ActivityThread.events.clear();
+            for (int ext = 0; ext < SdActivityHost.REMOTE_MAX_PROGRESS_EXTENSIONS; ext++) {
+                SdRemoteActivities.ProbeCallback p = SdRemoteActivities.lastProbeCallback;
+                SdRemoteActivities.lastProbeCallback = null;
+                p.onResult(false, false, true);
+                Handler.drainReady();
+                require(SdRemoteActivities.reapCount == 0 && SdWindowHost.embeddedAbove
+                        && !ActivityThread.events.contains("resume:Launcher"),
+                        "Progressing unresponsive probe must not reap (ext=" + ext + ")");
+                Handler.advanceBy(SdActivityHost.REMOTE_LAUNCH_TIMEOUT_MS + 10L);
+                expectedProbes++;
+                require(SdRemoteActivities.probeCount == expectedProbes && SdRemoteActivities.lastProbeCallback != null,
+                        "Progressing probe must re-arm watchdog (ext=" + ext + ")");
+            }
+            // Once max progress extensions are exhausted, stalled strikes begin counting;
+            // fewer than REMOTE_UNRESPONSIVE_STRIKES still keeps waiting.
+            for (int s = 1; s < SdActivityHost.REMOTE_UNRESPONSIVE_STRIKES; s++) {
+                SdRemoteActivities.ProbeCallback p = SdRemoteActivities.lastProbeCallback;
+                SdRemoteActivities.lastProbeCallback = null;
+                p.onResult(false, false, true);
+                Handler.drainReady();
+                require(SdRemoteActivities.reapCount == 0,
+                        "Must not reap before REMOTE_UNRESPONSIVE_STRIKES (strike=" + s + ")");
+                Handler.advanceBy(SdActivityHost.REMOTE_LAUNCH_TIMEOUT_MS + 10L);
+                expectedProbes++;
+                require(SdRemoteActivities.probeCount == expectedProbes,
+                        "Sub-threshold strike must re-arm watchdog");
+            }
+            // A responsive probe resets strikes back to zero.
+            SdRemoteActivities.ProbeCallback resetProbe = SdRemoteActivities.lastProbeCallback;
+            SdRemoteActivities.lastProbeCallback = null;
+            resetProbe.onResult(true, false, false);
+            Handler.drainReady();
+            Handler.advanceBy(SdActivityHost.REMOTE_LAUNCH_TIMEOUT_MS + 10L);
+            expectedProbes++;
+            require(SdRemoteActivities.probeCount == expectedProbes && SdRemoteActivities.reapCount == 0,
+                    "Responsive probe must reset strike counter");
+
+            // Consecutive stalled probes reaching REMOTE_UNRESPONSIVE_STRIKES reap secondary process,
+            // remove remote, cancel callback, and resume caller.
+            for (int s = 1; s <= SdActivityHost.REMOTE_UNRESPONSIVE_STRIKES; s++) {
+                ActivityThread.events.clear();
+                SdRemoteActivities.ProbeCallback p = SdRemoteActivities.lastProbeCallback;
+                SdRemoteActivities.lastProbeCallback = null;
+                p.onResult(false, false, false);
+                Handler.drainReady();
+                if (s < SdActivityHost.REMOTE_UNRESPONSIVE_STRIKES) {
+                    require(SdRemoteActivities.reapCount == 0,
+                            "Stalled probe " + s + " must not reap yet");
+                    Handler.advanceBy(SdActivityHost.REMOTE_LAUNCH_TIMEOUT_MS + 10L);
+                    expectedProbes++;
+                    require(SdRemoteActivities.probeCount == expectedProbes,
+                            "Stalled probe " + s + " must re-arm watchdog");
+                }
+            }
+            require(SdRemoteActivities.reapCount == 1 && !SdRemoteActivities.lastReapAllowSignal,
+                    "Unresponsive secondary process with live Binder must be reaped via endpoint without SIGKILL fallback");
+            require(SdRemoteActivities.cancelCount >= 1 && !SdWindowHost.embeddedAbove
+                    && !SdActivityHost.hasActiveEmbeddedRemote()
+                    && ActivityThread.events.contains("resume:Launcher"),
+                    "Unresponsive probe must complete remote cleanly, lower embeddedAbove, and resume caller");
+
+            // 5. Requested independent (NEW_DOCUMENT) but pre-warmed child reports actualEmbedded=true;
+            // before ready() arrives, focus(false) handoff while SdWindowHost.isEmbeddedActive() is true
+            // must NOT trigger false hostVisibility(false) / cover commit; ready() cancels watchdog.
+            SdActivityHost.requestStart(intentFor("SubDoc").addFlags(Intent.FLAG_ACTIVITY_NEW_DOCUMENT));
+            Handler.drainReady();
+            require(!SdRemoteActivities.lastEmbedded && !SdWindowHost.embeddedAbove,
+                    "SubDoc with NEW_DOCUMENT should initially request independent mode");
+            int coverBeforeFocus = SdWindowHost.commitCoverCount;
+            ActivityThread.events.clear();
+            SdWindowHost.embeddedActiveOverride = Boolean.TRUE;
+            SdWindowSession.focus(false);
+            Handler.drainReady();
+            SdWindowHost.embeddedActiveOverride = null;
+            require(SdWindowHost.commitCoverCount == coverBeforeFocus
+                    && !ActivityThread.events.contains("stop:Launcher"),
+                    "focus(false) during active embedded child handoff must not commit cover or stop host before ready()");
+            SdRemoteActivities.Lifecycle docCb = SdRemoteActivities.lastLifecycle;
+            docCb.dispatched();
+            docCb.ready(true, true);
+            Handler.drainReady();
+            require(SdWindowHost.embeddedAbove && SdActivityHost.hasActiveEmbeddedRemote(),
+                    "actualEmbedded=true must reconcile remote to embedded and raise embeddedAbove");
+            Handler.advanceBy(SdActivityHost.REMOTE_LAUNCH_TIMEOUT_MS * 2L);
+            require(SdRemoteActivities.probeCount == expectedProbes,
+                    "ready() must cancel armed launch watchdog");
+            ActivityThread.events.clear();
+            docCb.backgrounded();
+            Handler.drainReady();
+            require(!SdWindowHost.embeddedAbove && ActivityThread.events.contains("resume:Launcher"),
+                    "Backgrounding reconciled embedded remote must lower embeddedAbove and resume caller");
+
+            System.out.println("ACTIVITY_TRANSITION=PASS|case=" + scenario);
+            return;
+        }
+
+        if ("embedded-hidden-by-local".equals(scenario)) {
+            // Main launches embedded :daemon SplashActivity; :daemon launches MainActivity back
+            // in main WITHOUT finishing SplashActivity. MainActivity must hide :daemon, commit
+            // its own cover immediately on background, resume on foreground, and reveal :daemon
+            // again if MainActivity finishes while :daemon is still alive.
+            SdApkPackage.processOverrides.put("fixture.DaemonSplash", "fixture:daemon");
+            SdActivityHost.requestStart(intentFor("DaemonSplash"));
+            Handler.drainReady();
+            require(SdRemoteActivities.lastEmbedded && SdWindowHost.embeddedAbove,
+                    "DaemonSplash must start embedded with embeddedAbove=true");
+            SdRemoteActivities.Lifecycle daemonCb = SdRemoteActivities.lastLifecycle;
+            daemonCb.ready(false);
+            require(SdActivityHost.hasActiveEmbeddedRemote(), "DaemonSplash should be active embedded remote");
+
+            // :daemon pushes MainActivity onto main stack while staying alive
+            IBinder remoteToken = new android.os.Binder();
+            SdActivityHost.requestRemoteStart(
+                    intentFor("MainActivity"),
+                    remoteToken, "fixture", "fixture.DaemonSplash", false, false);
+            Handler.advanceBy(30);
+            IBinder mainTok = tokens().get(0);
+            ActivityThread.finishDrawWindow(mainTok);
+            Handler.drainReady();
+            require(!SdWindowHost.embeddedAbove, "MainActivity draw must lower embedded child");
+            require(!SdActivityHost.hasActiveEmbeddedRemote(), "Hidden embedded child must not report active");
+
+            // Background must commit cover immediately (no 350ms wait)
+            int coversBefore = SdWindowHost.commitCoverCount;
+            SdActivityHost.hostVisibility(false);
+            require(SdWindowHost.commitCoverCount == coversBefore + 1,
+                    "MainActivity above hidden embedded child must commit cover immediately");
+
+            // Foreground must resume MainActivity (not skip via delegated=embedded)
+            ActivityThread.events.clear();
+            SdActivityHost.hostVisibility(true);
+            require(ActivityThread.events.contains("resume:MainActivity"),
+                    "Foreground must resume MainActivity when embedded child is hidden");
+
+            // Finishing MainActivity while DaemonSplash is still alive reveals DaemonSplash
+            SdActivityHost.requestFinish(mainTok, Activity.RESULT_CANCELED, null);
+            Handler.drainReady();
+            require(SdWindowHost.embeddedAbove, "Finishing MainActivity over live embedded child must re-raise it");
+            require(SdActivityHost.hasActiveEmbeddedRemote(), "DaemonSplash should be active again");
+            System.out.println("ACTIVITY_TRANSITION=PASS|case=" + scenario);
+            return;
+        }
+
+        if ("embedded-unmap-after-remote-ready".equals(scenario)) {
+            // Embedded :daemon launches MainActivity in main and finishes SplashActivity BEFORE
+            // MainActivity sends ready(). Once ready() arrives, :daemon must unmapIdle().
+            SdInstrumentation.active = false;
+            SdApkPackage.currentProcess = "fixture:daemon";
+            SdApkPackage.processOverrides.put("fixture.DaemonSplash", "fixture:daemon");
+            SdWindowHost.embedded = true;
+            SdActivityHost.requestRemoteStart(
+                    intentFor("DaemonSplash"),
+                    new android.os.Binder(), "fixture", null, false, true);
+            Handler.advanceBy(30);
+            IBinder splashTok = tokens().get(0);
+            require(SdActivityHost.isTaskRootToken(splashTok, null),
+                    "Cold-start embedded DaemonSplash without remoteCaller must remain task root");
+            SdActivityHost.requestStart(intentFor("MainActivity"));
+            Handler.drainReady();
+            SdRemoteActivities.Lifecycle mainCb = SdRemoteActivities.lastLifecycle;
+            SdActivityHost.requestFinish(splashTok, Activity.RESULT_CANCELED, null);
+            Handler.drainReady();
+            int unmapsBefore = SdWindowHost.unmapIdleCount;
+            mainCb.ready(true);
+            Handler.drainReady();
+            require(SdWindowHost.unmapIdleCount == unmapsBefore + 1,
+                    "Embedded child with empty stack must unmapIdle once pending remote reports ready");
+            System.out.println("ACTIVITY_TRANSITION=PASS|case=" + scenario);
+            return;
+        }
+
+        if ("draw-timeout-preserves-under-translucent".equals(scenario)) {
+            ActivityThread.translucentClasses.add("fixture.TranslucentLogin");
+            SdActivityHost.requestStart(intentFor("Launcher"));
+            Handler.advanceBy(30);
+            IBinder tokL = tokens().get(0);
+            ActivityThread.finishDrawWindow(tokL);
+            SdActivityHost.onActivityIdle(tokL);
+            Handler.drainReady();
+
+            SdActivityHost.requestStart(intentFor("ActivityA"));
+            Handler.advanceBy(30);
+            IBinder tokA = tokens().get(1);
+            ActivityThread.finishDrawWindow(tokA);
+            Handler.drainReady();
+
+            SdActivityHost.requestStart(intentFor("ActivityB"));
+            Handler.advanceBy(30);
+            IBinder tokB = tokens().get(2);
+            ActivityThread.finishDrawWindow(tokB);
+            Handler.drainReady();
+            // Finish Launcher while ActivityB is drawn (not idle yet) and before TranslucentLogin starts.
+            SdActivityHost.requestFinish(tokL, Activity.RESULT_CANCELED, null);
+            Handler.drainReady();
+            require(ActivityThread.records.containsKey(tokL),
+                    "Launcher finish should be deferred while ActivityB is not yet idle");
+
+            // Launch translucent T without drawing it, then trigger 5000ms draw-timeout.
+            SdActivityHost.requestStart(intentFor("TranslucentLogin"));
+            Handler.advanceBy(30);
+            ActivityThread.events.clear();
+            Handler.advanceBy(SdActivityHost.TRANSITION_DRAW_TIMEOUT_MS + 50);
+            require(!ActivityThread.events.contains("stop:ActivityB"),
+                    "draw-timeout must not stop opaque ActivityB under undrawn translucent Activity");
+            require(ActivityThread.events.contains("stop:ActivityA"),
+                    "draw-timeout must still stop ActivityA occluded by opaque ActivityB");
+            require(ActivityThread.events.contains("destroy:Launcher"),
+                    "draw-timeout must destroy pendingDestroy Launcher when live stack ActivityB is drawn");
+            require(SdSurfaceStore.visibleMap.get(3L) == Boolean.TRUE,
+                    "ActivityB surface must stay visible under undrawn translucent Activity");
+            System.out.println("ACTIVITY_TRANSITION=PASS|case=" + scenario);
+            return;
+        }
+
+        if ("opaque-over-translucent-stops-base".equals(scenario)) {
+            ActivityThread.translucentClasses.add("fixture.TranslucentLogin");
+            SdActivityHost.requestStart(intentFor("ActivityA"));
+            Handler.advanceBy(30);
+            IBinder tokA = tokens().get(0);
+            ActivityThread.finishDrawWindow(tokA);
+            SdActivityHost.onActivityIdle(tokA);
+            Handler.drainReady();
+
+            SdActivityHost.requestStart(intentFor("TranslucentLogin"));
+            Handler.advanceBy(30);
+            IBinder tokT = tokens().get(1);
+            ActivityThread.finishDrawWindow(tokT);
+            SdActivityHost.onActivityIdle(tokT);
+            Handler.drainReady();
+            require(!ActivityThread.events.contains("stop:ActivityA"),
+                    "Translucent Activity must leave ActivityA visible and unstopped");
+
+            SdActivityHost.requestStart(intentFor("ActivityC"));
+            Handler.advanceBy(30);
+            IBinder tokC = tokens().get(2);
+            ActivityThread.finishDrawWindow(tokC);
+            SdActivityHost.onActivityIdle(tokC);
+            Handler.drainReady();
+            require(ActivityThread.events.contains("stop:TranslucentLogin"),
+                    "Opaque ActivityC must stop TranslucentLogin");
+            require(ActivityThread.events.contains("stop:ActivityA"),
+                    "Opaque ActivityC over TranslucentLogin must also stop ActivityA");
+            System.out.println("ACTIVITY_TRANSITION=PASS|case=" + scenario);
+            return;
+        }
+
+        if ("translucent-restarts-stopped-base".equals(scenario)) {
+            ActivityThread.translucentClasses.add("fixture.TranslucentLogin");
+            SdActivityHost.requestStart(intentFor("ActivityA"));
+            Handler.advanceBy(30);
+            IBinder tokA = tokens().get(0);
+            ActivityThread.finishDrawWindow(tokA);
+            SdActivityHost.onActivityIdle(tokA);
+            Handler.drainReady();
+
+            SdActivityHost.requestStart(intentFor("TranslucentLogin"));
+            Handler.advanceBy(30);
+            IBinder tokT = tokens().get(1);
+            ActivityThread.finishDrawWindow(tokT);
+            SdActivityHost.onActivityIdle(tokT);
+            Handler.drainReady();
+
+            SdActivityHost.requestStart(intentFor("OpaqueOauth"));
+            Handler.advanceBy(30);
+            IBinder tokO = tokens().get(2);
+            ActivityThread.finishDrawWindow(tokO);
+            SdActivityHost.onActivityIdle(tokO);
+            Handler.drainReady();
+            require(ActivityThread.records.get(tokA).state == android.app.servertransaction.ActivityLifecycleItem.ON_STOP,
+                    "ActivityA must be stopped under OpaqueOauth");
+
+            ActivityThread.events.clear();
+            SdActivityHost.requestFinish(tokO, Activity.RESULT_CANCELED, null);
+            Handler.drainReady();
+            require(ActivityThread.events.contains("restart-visible:ActivityA"),
+                    "Revealing TranslucentLogin must restart stopped ActivityA underneath");
+            require(ActivityThread.events.indexOf("restart-visible:ActivityA")
+                    < ActivityThread.events.indexOf("resume:TranslucentLogin"),
+                    "ActivityA must restart before TranslucentLogin resumes");
+            require(ActivityThread.records.get(tokA).state == android.app.servertransaction.ActivityLifecycleItem.ON_START,
+                    "ActivityA must restart to ON_START (not ON_RESUME)");
+
+            // Backgrounding must stop both ActivityA and TranslucentLogin; foregrounding must restart ActivityA.
+            ActivityThread.events.clear();
+            SdActivityHost.hostVisibility(false);
+            require(ActivityThread.events.contains("stop:TranslucentLogin")
+                    && ActivityThread.events.contains("stop:ActivityA"),
+                    "hostVisibility(false) must stop both translucent top and underlying base Activity");
+            ActivityThread.events.clear();
+            SdActivityHost.hostVisibility(true);
+            require(ActivityThread.events.contains("restart-visible:ActivityA")
+                    && ActivityThread.events.contains("resume:TranslucentLogin"),
+                    "hostVisibility(true) must restart stopped ActivityA under translucent top");
+            System.out.println("ACTIVITY_TRANSITION=PASS|case=" + scenario);
+            return;
+        }
+
+        if ("rapid-launch-pauses-superseded".equals(scenario)) {
+            ActivityThread.deferTransactions = true;
+            SdActivityHost.requestStart(intentFor("ActivityA"));
+            Handler.drainReady();
+            require(ActivityThread.deferredTransactions.size() == 1 && ActivityThread.records.isEmpty(),
+                    "ActivityA ClientTransaction must be deferred before ActivityB launches");
+            ActivityThread.deferTransactions = false;
+            SdActivityHost.requestStart(intentFor("ActivityB"));
+            Handler.advanceBy(30);
+            IBinder tokB = tokens().get(0);
+            require("fixture.ActivityB".equals(ActivityThread.records.get(tokB).info.name),
+                    "ActivityB must launch first while ActivityA transaction is deferred");
+            ActivityThread.finishDrawWindow(tokB);
+            SdActivityHost.onActivityIdle(tokB);
+            Handler.drainReady();
+
+            // Now execute A's delayed launch transaction after B is already top and settled.
+            ArrayList<android.app.servertransaction.ClientTransaction> pending =
+                    new ArrayList<android.app.servertransaction.ClientTransaction>(ActivityThread.deferredTransactions);
+            ActivityThread.deferredTransactions.clear();
+            for (android.app.servertransaction.ClientTransaction tx : pending) {
+                ActivityThread.currentActivityThread().executeTransaction(tx);
+            }
+            Handler.advanceBy(30);
+            IBinder tokA = null;
+            for (IBinder t : ActivityThread.records.keySet()) {
+                if ("fixture.ActivityA".equals(ActivityThread.records.get(t).info.name)) tokA = t;
+            }
+            require(tokA != null, "Delayed ActivityA must have been created");
+            require(ActivityThread.records.get(tokA).state == android.app.servertransaction.ActivityLifecycleItem.ON_STOP,
+                    "Superseded ActivityA must be paused and stopped once top ActivityB is settled");
+            require(ActivityThread.records.get(tokB).state == android.app.servertransaction.ActivityLifecycleItem.ON_RESUME,
+                    "Top ActivityB must remain resumed");
+            System.out.println("ACTIVITY_TRANSITION=PASS|case=" + scenario);
+            return;
+        }
+
+        if ("cover-clients-include-base-under-translucent".equals(scenario)) {
+            ActivityThread.translucentClasses.add("fixture.TranslucentLogin");
+            SdActivityHost.requestStart(intentFor("ActivityA"));
+            Handler.advanceBy(30);
+            IBinder tokA = tokens().get(0);
+            ActivityThread.finishDrawWindow(tokA);
+            SdActivityHost.onActivityIdle(tokA);
+            Handler.drainReady();
+
+            SdActivityHost.requestStart(intentFor("ActivityB"));
+            Handler.advanceBy(30);
+            IBinder tokB = tokens().get(1);
+            ActivityThread.finishDrawWindow(tokB);
+            SdActivityHost.onActivityIdle(tokB);
+            Handler.drainReady();
+
+            SdActivityHost.requestStart(intentFor("TranslucentLogin"));
+            Handler.advanceBy(30);
+            IBinder tokT = tokens().get(2);
+            ActivityThread.finishDrawWindow(tokT);
+            SdActivityHost.onActivityIdle(tokT);
+            Handler.drainReady();
+
+            List<Object> clients = Arrays.asList(SdWindowSession.coverWindowClients());
+            require(clients.contains(ActivityThread.records.get(tokB).window),
+                    "Cover clients must include opaque ActivityB under translucent top");
+            require(clients.contains(ActivityThread.records.get(tokT).window),
+                    "Cover clients must include translucent top Activity");
+            require(!clients.contains(ActivityThread.records.get(tokA).window),
+                    "Cover clients must exclude occluded ActivityA");
+
+            // Reset drawn=false on visible windows (e.g. mid-transition relayout): fallback must still return them.
+            ActivityThread.relayoutWindow(tokB, View.GONE);
+            ActivityThread.relayoutWindow(tokB, View.VISIBLE);
+            ActivityThread.relayoutWindow(tokT, View.GONE);
+            ActivityThread.relayoutWindow(tokT, View.VISIBLE);
+            List<Object> fallbackClients = Arrays.asList(SdWindowSession.coverWindowClients());
+            require(fallbackClients.contains(ActivityThread.records.get(tokB).window)
+                    && fallbackClients.contains(ActivityThread.records.get(tokT).window),
+                    "Undrawn visible windows must still be returned by cover fallback pass");
+            System.out.println("ACTIVITY_TRANSITION=PASS|case=" + scenario);
+            return;
+        }
+
+        if ("visibility-true-skips-occluded-and-ime-skips-hidden".equals(scenario)) {
+            ActivityThread.translucentClasses.add("fixture.TranslucentLogin");
+            SdActivityHost.requestStart(intentFor("ActivityA"));
+            Handler.advanceBy(30);
+            IBinder tokA = tokens().get(0);
+            ActivityThread.finishDrawWindow(tokA);
+            SdActivityHost.onActivityIdle(tokA);
+            Handler.drainReady();
+
+            SdActivityHost.requestStart(intentFor("ActivityB"));
+            Handler.advanceBy(30);
+            IBinder tokB = tokens().get(1);
+            ActivityThread.finishDrawWindow(tokB);
+            SdActivityHost.onActivityIdle(tokB);
+            Handler.drainReady();
+
+            SdActivityHost.requestStart(intentFor("TranslucentLogin"));
+            Handler.advanceBy(30);
+            IBinder tokT = tokens().get(2);
+            ActivityThread.finishDrawWindow(tokT);
+            SdActivityHost.onActivityIdle(tokT);
+            Handler.drainReady();
+
+            ActivityThread.resizedEvents.clear();
+            SdWindowSession.imeHeight(600);
+            require(!ActivityThread.resizedEvents.contains("ActivityA"),
+                    "imeHeight must not resize hidden stopped ActivityA");
+            require(ActivityThread.resizedEvents.contains("ActivityB")
+                    && ActivityThread.resizedEvents.contains("TranslucentLogin"),
+                    "imeHeight must resize visible windows");
+
+            SdWindowSession.visibility(SdWindowSession.VISIBILITY_MINIMIZED);
+            ActivityThread.appVisibilityEvents.clear();
+            SdWindowSession.visibility(5);
+            require(!ActivityThread.appVisibilityEvents.contains("ActivityA:true"),
+                    "visibility(true) must skip occluded ActivityA: " + ActivityThread.appVisibilityEvents);
+            require(ActivityThread.appVisibilityEvents.contains("ActivityB:true")
+                    && ActivityThread.appVisibilityEvents.contains("TranslucentLogin:true"),
+                    "visibility(true) must notify unoccluded windows: " + ActivityThread.appVisibilityEvents);
+            System.out.println("ACTIVITY_TRANSITION=PASS|case=" + scenario);
+            return;
+        }
+
+        if ("retained-cover-fallback-and-secure-clear".equals(scenario)) {
+            SdActivityHost.requestStart(intentFor("ActivityA"));
+            Handler.advanceBy(30);
+            SdWindowHost.returnNullCover = true;
+            SdCoverSnapshot.lastSecure = false;
+            SdActivityHost.hostVisibility(false);
+            require(SdWindowHost.restoreRetainedCount == 1 && SdWindowHost.clearRetainedCount == 0,
+                    "Non-secure null cover must call restoreRetainedCover");
+
+            SdActivityHost.hostVisibility(true);
+            SdCoverSnapshot.lastSecure = true;
+            SdActivityHost.hostVisibility(false);
+            require(SdWindowHost.clearRetainedCount == 1 && SdWindowHost.restoreRetainedCount == 1,
+                    "FLAG_SECURE null cover must call clearRetainedCover without restoring prior cover");
+            System.out.println("ACTIVITY_TRANSITION=PASS|case=" + scenario);
+            return;
+        }
+
+        if ("status-bar-appearance-policy".equals(scenario)) {
+            ActivityThread.extraFlags.put("fixture.LightApp",
+                    android.view.WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);
+            ActivityThread.extraUiVis.put("fixture.LightApp", View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR);
+            SdActivityHost.requestStart(intentFor("LightApp"));
+            Handler.advanceBy(30);
+            IBinder tokLight = tokens().get(0);
+            require(SdWindowHost.sbVisible && SdWindowHost.sbHeight == 63 && SdWindowHost.sbLightIcons
+                    && SdWindowHost.sbBgColor == 0,
+                    "Light status bar with DRAWS_SYSTEM_BAR_BACKGROUNDS must be transparent with dark icons: vis="
+                            + SdWindowHost.sbVisible + " light=" + SdWindowHost.sbLightIcons + " bg=" + SdWindowHost.sbBgColor);
+
+            // Translucent non-dimmed shell over LightApp preserves dark icons.
+            ActivityThread.translucentClasses.add("fixture.ClearOverlay");
+            ActivityThread.extraFlags.put("fixture.ClearOverlay", 0);
+            SdActivityHost.requestStart(intentFor("ClearOverlay"));
+            Handler.advanceBy(30);
+            IBinder tokClear = tokens().get(1);
+            require(SdWindowHost.sbVisible && SdWindowHost.sbLightIcons,
+                    "Undimmed translucent overlay must preserve underlying dark status bar icons");
+
+            // Dimmed overlay flips dark icons to light icons for contrast.
+            ActivityThread.extraFlags.put("fixture.ClearOverlay",
+                    android.view.WindowManager.LayoutParams.FLAG_DIM_BEHIND);
+            ActivityThread.extraDim.put("fixture.ClearOverlay", 0.5f);
+            ActivityThread.relayoutWindow(tokClear, View.VISIBLE);
+            require(SdWindowHost.sbVisible && !SdWindowHost.sbLightIcons,
+                    "Dimmed overlay (dimAmount>=0.35) must switch status bar icons to light");
+
+            // Fullscreen flag hides status bar even on translucent top window.
+            ActivityThread.extraFlags.put("fixture.ClearOverlay",
+                    android.view.WindowManager.LayoutParams.FLAG_FULLSCREEN);
+            ActivityThread.relayoutWindow(tokClear, View.VISIBLE);
+            require(!SdWindowHost.sbVisible, "FLAG_FULLSCREEN must hide status bar");
+
+            // SYSTEM_UI_FLAG_FULLSCREEN hides status bar on base window too.
+            ActivityThread.extraFlags.put("fixture.ClearOverlay", 0);
+            ActivityThread.relayoutWindow(tokClear, View.GONE);
+            ActivityThread.extraUiVis.put("fixture.LightApp", View.SYSTEM_UI_FLAG_FULLSCREEN);
+            ActivityThread.relayoutWindow(tokLight, View.VISIBLE);
+            require(!SdWindowHost.sbVisible, "SYSTEM_UI_FLAG_FULLSCREEN must hide status bar");
+
+            // Legacy app without DRAWS_SYSTEM_BAR_BACKGROUNDS gets opaque black; translucent gets scrim.
+            ActivityThread.extraFlags.put("fixture.LightApp", 0);
+            ActivityThread.extraUiVis.put("fixture.LightApp", 0);
+            ActivityThread.relayoutWindow(tokLight, View.VISIBLE);
+            require(SdWindowHost.sbVisible && !SdWindowHost.sbLightIcons && SdWindowHost.sbBgColor == 0xFF000000,
+                    "Legacy window must receive opaque black status bar background");
+            ActivityThread.extraFlags.put("fixture.LightApp",
+                    android.view.WindowManager.LayoutParams.FLAG_TRANSLUCENT_STATUS);
+            ActivityThread.relayoutWindow(tokLight, View.VISIBLE);
+            require(SdWindowHost.sbVisible && !SdWindowHost.sbLightIcons && SdWindowHost.sbBgColor == 0x66000000,
+                    "FLAG_TRANSLUCENT_STATUS must receive translucent scrim");
+
+            // Combined DRAWS_SYSTEM_BAR_BACKGROUNDS | TRANSLUCENT_STATUS | LIGHT_STATUS_BAR keeps
+            // transparent overlay (DecorView draws its own color) without forcing light icons to white.
+            ActivityThread.extraFlags.put("fixture.LightApp",
+                    android.view.WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS
+                            | android.view.WindowManager.LayoutParams.FLAG_TRANSLUCENT_STATUS);
+            ActivityThread.extraUiVis.put("fixture.LightApp", View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR);
+            ActivityThread.relayoutWindow(tokLight, View.VISIBLE);
+            require(SdWindowHost.sbVisible && SdWindowHost.sbBgColor == 0 && SdWindowHost.sbLightIcons,
+                    "DRAWS_SYSTEM_BAR_BACKGROUNDS|TRANSLUCENT_STATUS|LIGHT_STATUS_BAR must preserve light bar flag");
+
+            // Opaque fullscreen light window with FLAG_DIM_BEHIND must NOT dim its own status bar icons.
+            ActivityThread.extraFlags.put("fixture.LightApp",
+                    android.view.WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS
+                            | android.view.WindowManager.LayoutParams.FLAG_DIM_BEHIND);
+            ActivityThread.extraDim.put("fixture.LightApp", 0.6f);
+            ActivityThread.relayoutWindow(tokLight, View.VISIBLE);
+            require(SdWindowHost.sbVisible && SdWindowHost.sbLightIcons,
+                    "Opaque fullscreen window must not dim its own status bar icons");
+            ActivityThread.extraDim.remove("fixture.LightApp");
+
+            // FLAG_FORCE_NOT_FULLSCREEN overrides FLAG_FULLSCREEN.
+            ActivityThread.extraFlags.put("fixture.LightApp",
+                    android.view.WindowManager.LayoutParams.FLAG_FULLSCREEN
+                            | android.view.WindowManager.LayoutParams.FLAG_FORCE_NOT_FULLSCREEN);
+            ActivityThread.relayoutWindow(tokLight, View.VISIBLE);
+            require(SdWindowHost.sbVisible, "FLAG_FORCE_NOT_FULLSCREEN must override FLAG_FULLSCREEN");
+
+            // Background and landscape hide status bar.
+            SdWindowSession.visibility(SdWindowSession.VISIBILITY_MINIMIZED);
+            require(!SdWindowHost.sbVisible, "Minimized host must hide status bar");
+            SdWindowSession.visibility(5);
+            require(SdWindowHost.sbVisible, "Foreground host must restore status bar");
+            SdDisplayShim.setRotation(android.view.Surface.ROTATION_90);
+            SdWindowSession.onDisplayRotationChanged();
+            require(!SdWindowHost.sbVisible, "Landscape rotation must hide status bar");
+            System.out.println("ACTIVITY_TRANSITION=PASS|case=" + scenario);
+            return;
+        }
+
+        if ("process-resumed-and-screen-state".equals(scenario)) {
+            SdActivityHost.requestStart(intentFor("MainUI"));
+            Handler.advanceBy(30);
+            IBinder tokMain = tokens().get(0);
+            SdActivityHost.onActivityIdle(tokMain);
+            Handler.advanceBy(30);
+            require(SdServices.lastResumed, "Launched foreground Activity must report resumed=true");
+
+            // Intra-app foreground transition must never dip lastResumed to false during previous.onPause().
+            SdServices.resumedTransitions.clear();
+            SdActivityHost.requestStart(intentFor("DetailUI"));
+            Handler.advanceBy(30);
+            require(SdServices.lastResumed, "Foreground Activity transition must keep resumed=true");
+            require(!SdServices.resumedTransitions.contains(Boolean.FALSE),
+                    "Intra-app foreground transition must not report resumed=false: " + SdServices.resumedTransitions);
+
+            // Background via Wayland visibility clears resumed=false and notifies siblings.
+            SdServices.visibilityNotifications.clear();
+            SdWindowSession.visibility(SdWindowSession.VISIBILITY_MINIMIZED);
+            Handler.advanceBy(30);
+            require(!SdServices.lastResumed, "Minimized host must report resumed=false");
+            require(SdServices.visibilityNotifications.contains(Boolean.FALSE),
+                    "Background transition must notify visibility=false");
+
+            // Resume via Wayland visibility restores resumed=true BEFORE handleResumeActivity runs.
+            ActivityThread.resumedAtLastResume = false;
+            SdServices.visibilityNotifications.clear();
+            SdWindowSession.visibility(5);
+            Handler.advanceBy(30);
+            require(SdServices.lastResumed, "Foreground resume must report resumed=true");
+            require(ActivityThread.resumedAtLastResume,
+                    "resumed=true must be published before handleResumeActivity (onStart/onResume)");
+            require(SdServices.visibilityNotifications.contains(Boolean.TRUE),
+                    "Foreground transition must notify visibility=true");
+
+            // Screen off + lock pauses/stops without capturing a Wayland cover.
+            int coversBefore = SdWindowHost.commitCoverCount;
+            SdWindowSession.hostScreenState(false, true);
+            Handler.advanceBy(30);
+            require(!SdServices.lastResumed, "Screen-off must report resumed=false");
+            require(SdWindowHost.commitCoverCount == coversBefore,
+                    "Screen-off must not trigger a Wayland cover snapshot");
+
+            // Screen on while still locked must remain paused/stopped.
+            SdWindowSession.hostScreenState(true, true);
+            Handler.advanceBy(30);
+            require(!SdServices.lastResumed, "Screen-on while locked must stay resumed=false");
+
+            // Unlock resumes Activity and restores resumed=true before handleResumeActivity.
+            ActivityThread.resumedAtLastResume = false;
+            SdWindowSession.hostScreenState(true, false);
+            Handler.advanceBy(30);
+            require(SdServices.lastResumed && ActivityThread.resumedAtLastResume,
+                    "Unlock must resume Activity with resumed=true before handleResumeActivity");
+            System.out.println("ACTIVITY_TRANSITION=PASS|case=" + scenario);
+            return;
+        }
+
         throw new IllegalArgumentException("Unknown scenario: " + scenario);
     }
 }
@@ -1314,6 +2308,7 @@ class ActivityTransitionOrderTest(unittest.TestCase):
         cls.framework = find_framework_jar()
         assert cls.framework is not None
         files = [
+            str(REPO / 'scripts/device/SdTaskPolicy.java'),
             str(REPO / 'scripts/device/SdActivityHost.java'),
             str(REPO / 'scripts/device/SdWindowSession.java'),
         ]
@@ -1345,6 +2340,19 @@ class ActivityTransitionOrderTest(unittest.TestCase):
             'draw-timeout-fallback',
             'draw-timeout-preserves-only-drawn-finishing',
             'host-background-immediate-flush',
+            'task-policy-matrix',
+            'embedded-hidden-by-local',
+            'remote-launch-watchdog-and-actual-embedded',
+            'embedded-unmap-after-remote-ready',
+            'draw-timeout-preserves-under-translucent',
+            'opaque-over-translucent-stops-base',
+            'translucent-restarts-stopped-base',
+            'rapid-launch-pauses-superseded',
+            'cover-clients-include-base-under-translucent',
+            'visibility-true-skips-occluded-and-ime-skips-hidden',
+            'retained-cover-fallback-and-secure-clear',
+            'status-bar-appearance-policy',
+            'process-resumed-and-screen-state',
         ]
         for scenario in scenarios:
             with self.subTest(scenario=scenario):
@@ -1356,6 +2364,52 @@ class ActivityTransitionOrderTest(unittest.TestCase):
                 if result.returncode != 0:
                     self.fail(f'{scenario} failed (rc={result.returncode}):\nSTDOUT:\n{result.stdout}\nSTDERR:\n{result.stderr}')
                 self.assertIn('ACTIVITY_TRANSITION=PASS|case=' + scenario, result.stdout)
+
+    def test_proc_stat_progress_parser(self):
+        stubs = {
+            'SdApkPackage.java': 'public class SdApkPackage { public static final String NAME = "fixture"; }\n',
+            'SdKernelServices.java': 'import android.os.*; public class SdKernelServices { public static boolean enabled(){return false;} public static String processName(String a,String b){return a;} public static IServiceManager registry(){return null;} }\n',
+            'SdServiceEndpoint.java': 'public class SdServiceEndpoint { public static final String DESCRIPTOR="d"; public static final int START_ACTIVITY=8,FINISH_ACTIVITY=10,PING_MAIN=11,REAP_UNRESPONSIVE=12; }\n',
+            'SdProcessStartup.java': 'import android.os.IBinder; import java.util.concurrent.atomic.AtomicBoolean; public class SdProcessStartup { public static IBinder awaitEndpoint(String n,String m){return null;} public static IBinder awaitEndpoint(String n,String m,AtomicBoolean c){return null;} }\n',
+            'org/saildroid/host/HostApi.java': 'package org.saildroid.host; public class HostApi { public static void startActivityProcess(String a,String b,String c){} }\n',
+            'StatProbeRunner.java': r'''
+public class StatProbeRunner {
+    private static void req(boolean ok, String m) { if (!ok) throw new AssertionError(m); }
+    public static void main(String[] args) {
+        // fields after (comm): 0:state 1:ppid 2:pgrp 3:sess 4:tty 5:tpgid 6:flags 7:minflt 8:cminflt 9:majflt 10:cmajflt 11:utime 12:stime
+        String normal = "1234 (app:proc) R 1 1 1 0 -1 4194304 500 0 12 0 34 56 0 0 20 0";
+        req(SdRemoteActivities.parseProcStatProgress(normal) == 12L + 34L + 56L, "normal parse failed");
+        String tricky = "9999 (worker (1) a b) D 1 1 1 0 -1 0 0 0 7 0 0 3 0 0";
+        req(SdRemoteActivities.parseProcStatProgress(tricky) == 10L, "tricky comm parse failed");
+        req(SdRemoteActivities.parseProcStatProgress(null) == -1L, "null");
+        req(SdRemoteActivities.parseProcStatProgress("123 (no-close R 1 2 3") == -1L, "no rparen");
+        req(SdRemoteActivities.parseProcStatProgress("123 (short) R 1 2 3") == -1L, "too short");
+        req(SdRemoteActivities.parseProcStatProgress("123 (bad) R 1 2 3 0 0 0 0 0 x 0 1 2") == -1L, "nan");
+        req(SdRemoteActivities.parseProcStatProgress("123 (neg) R 1 2 3 0 0 0 0 0 -1 0 1 2") == -1L, "neg");
+        req(SdRemoteActivities.readProcessProgress(0) == -1L, "pid 0");
+        System.out.println("PROC_STAT_PROGRESS=PASS");
+    }
+}
+''',
+        }
+        with tempfile.TemporaryDirectory(prefix='saildroid-stat-probe-') as tmp:
+            td = Path(tmp)
+            files = [str(REPO / 'scripts/device/SdRemoteActivities.java')]
+            for rel, body in stubs.items():
+                fp = td / rel
+                fp.parent.mkdir(parents=True, exist_ok=True)
+                fp.write_text(body)
+                files.append(str(fp))
+            out = td / 'classes'
+            out.mkdir()
+            subprocess.run(
+                [JAVAC, '--release', '8', '-nowarn', '-cp', str(self.framework), '-d', str(out), *files],
+                check=True, timeout=45,
+            )
+            cp = os.pathsep.join([str(out), str(self.framework)])
+            res = subprocess.run([JAVA, '-cp', cp, 'StatProbeRunner'], capture_output=True, text=True, timeout=10)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn('PROC_STAT_PROGRESS=PASS', res.stdout)
 
 
 if __name__ == '__main__':

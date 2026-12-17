@@ -5,7 +5,15 @@ import java.lang.reflect.*;
 import java.util.*;
 /** Playback operations and explicitly authorized camera, microphone and storage. */
 public final class SdCameraAppOps implements InvocationHandler {
+    private static volatile SdAppPermissions cachedPerms;
     private final Binder binder=new Binder();private final Set<IBinder> watchers=new HashSet<IBinder>();private final IAppOpsService service;
+    private static SdAppPermissions permissions()throws Exception{
+        SdAppPermissions p=cachedPerms;
+        if(p!=null)return p;
+        p=new SdAppPermissions(SdApkPackage.APK,SdApkPackage.NAME);
+        cachedPerms=p;
+        return p;
+    }
     private SdCameraAppOps(){service=(IAppOpsService)Proxy.newProxyInstance(IAppOpsService.class.getClassLoader(),new Class<?>[]{IAppOpsService.class},this);binder.attachInterface(service,"com.android.internal.app.IAppOpsService");}
     public static void install(){SdServiceManagerStub.put("appops",new SdCameraAppOps().binder);}
     private boolean owner(Object uid,Object pkg){return ((Integer)uid)==android.os.Process.myUid()&&SdApkPackage.NAME.equals(pkg);}
@@ -14,7 +22,7 @@ public final class SdCameraAppOps implements InvocationHandler {
         if(operation==AppOpsManager.OP_PLAY_AUDIO)return AppOpsManager.MODE_ALLOWED;
         if(operation!=AppOpsManager.OP_CAMERA&&operation!=AppOpsManager.OP_RECORD_AUDIO&&operation!=AppOpsManager.OP_READ_EXTERNAL_STORAGE&&operation!=AppOpsManager.OP_WRITE_EXTERNAL_STORAGE)return AppOpsManager.MODE_IGNORED;
         String permission=AppOpsManager.opToPermission(operation);
-        return permission!=null&&new SdAppPermissions(SdApkPackage.APK,SdApkPackage.NAME).holds(permission)?AppOpsManager.MODE_ALLOWED:AppOpsManager.MODE_IGNORED;
+        return permission!=null&&permissions().holds(permission)?AppOpsManager.MODE_ALLOWED:AppOpsManager.MODE_IGNORED;
     }
     @Override public Object invoke(Object proxy,Method method,Object[] args)throws Throwable{
         String name=method.getName();if(name.equals("asBinder"))return binder;if(name.equals("toString"))return "SailDroid process-local playback operations";if(name.equals("hashCode"))return System.identityHashCode(proxy);if(name.equals("equals"))return proxy==args[0];

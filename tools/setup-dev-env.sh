@@ -40,6 +40,7 @@ APT_PACKAGES=(
   libdbus-1-dev
   libgstreamer1.0-dev
   libgstreamer-plugins-base1.0-dev
+  libssl-dev
   qtbase5-dev
   qtbase5-dev-tools
   qtdeclarative5-dev

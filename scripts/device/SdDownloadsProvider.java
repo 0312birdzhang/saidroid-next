@@ -45,13 +45,13 @@ public final class SdDownloadsProvider extends ContentProvider {
             projection.put(DownloadManager.COLUMN_TOTAL_SIZE_BYTES,"total_bytes AS total_size");
             projection.put(DownloadManager.COLUMN_LAST_MODIFIED_TIMESTAMP,"lastmod AS last_modified_timestamp");
             projection.put(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR,"current_bytes AS bytes_so_far");
-            projection.put(DownloadManager.COLUMN_LOCAL_URI,"NULL AS local_uri");
+            projection.put(DownloadManager.COLUMN_LOCAL_URI,"CASE WHEN _data IS NOT NULL THEN 'file://' || _data ELSE NULL END AS local_uri");
             projection.put(DownloadManager.COLUMN_REASON,"0 AS reason");
             // API 28 DownloadManager supplies these exact, fixed SQL aliases.
             // Accept only the known projection entries; arbitrary expressions
             // remain rejected by SQLiteQueryBuilder's strict projection map.
             for(String expression:new ArrayList<String>(projection.values()))projection.put(expression,expression);
-            projection.put("'placeholder' AS local_uri","NULL AS local_uri");
+            projection.put("'placeholder' AS local_uri","CASE WHEN _data IS NOT NULL THEN 'file://' || _data ELSE NULL END AS local_uri");
             projection.put("'placeholder' AS reason","0 AS reason");
             return true;
         }catch(IOException failure){throw new IllegalStateException("Private downloads storage unavailable",failure);}
@@ -64,28 +64,85 @@ public final class SdDownloadsProvider extends ContentProvider {
     private Long item(Uri uri){authority(uri);return uri.getPathSegments().size()==2?ContentUris.parseId(uri):null;}
     private String where(Uri uri,String selection){Long id=item(uri);return id==null?selection:"_id="+id+(selection==null?"":" AND ("+selection+")");}
     private static String text(ContentValues values,String name){String value=values.getAsString(name);if(value!=null&&value.length()>8192)throw new IllegalArgumentException("Download field exceeds limit: "+name);return value;}
+    private File resolveAllowedExternalTarget(int destination,String hint,Uri source)throws IOException{
+        File appRoot=new File(SdApkPackage.DATA).getCanonicalFile();
+        String extEnv=System.getenv("EXTERNAL_STORAGE");
+        String homeEnv=System.getenv("HOME");
+        ArrayList<File> sharedRoots=new ArrayList<File>();
+        if(extEnv!=null&&!extEnv.isEmpty()){File f=new File(extEnv);if(f.isDirectory())sharedRoots.add(f.getCanonicalFile());}
+        if(homeEnv!=null&&!homeEnv.isEmpty()){
+            for(String sub:new String[]{"Downloads","Documents","Pictures","Videos","Music"}){
+                File f=new File(homeEnv,sub);if(f.isDirectory())sharedRoots.add(f.getCanonicalFile());
+            }
+        }
+        File target;
+        if(destination==Downloads.Impl.DESTINATION_FILE_URI){
+            if(hint==null||!hint.startsWith("file://"))throw new SecurityException("Destination requires file:// URI");
+            String rawPath=Uri.parse(hint).getPath();
+            if(rawPath==null||rawPath.isEmpty())throw new SecurityException("Invalid destination path");
+            target=new File(rawPath);
+        }else{
+            File baseDir=!sharedRoots.isEmpty()?sharedRoots.get(0):directory;
+            if(homeEnv!=null&&new File(homeEnv,"Downloads").isDirectory())baseDir=new File(homeEnv,"Downloads").getCanonicalFile();
+            String leaf=source.getLastPathSegment();
+            if(leaf==null||leaf.isEmpty()||leaf.contains("/")||leaf.contains(".."))leaf="download-"+System.currentTimeMillis();
+            target=new File(baseDir,leaf);
+        }
+        File parent=target.getParentFile();
+        if(parent==null)throw new SecurityException("Invalid destination parent");
+        if(!parent.exists())parent.mkdirs();
+        File canonParent=parent.getCanonicalFile();
+        String leaf=target.getName();
+        if(leaf.isEmpty()||leaf.equals(".")||leaf.equals("..")||leaf.indexOf('/')>=0)throw new SecurityException("Invalid destination filename");
+        File resolved=new File(canonParent,leaf);
+        if(java.nio.file.Files.isSymbolicLink(resolved.toPath()))throw new SecurityException("Destination cannot be a symlink");
+        boolean inApp=canonParent.equals(appRoot)||canonParent.getPath().startsWith(appRoot.getPath()+File.separator);
+        boolean inShared=false;
+        for(File root:sharedRoots){
+            if(canonParent.equals(root)||canonParent.getPath().startsWith(root.getPath()+File.separator)){inShared=true;break;}
+        }
+        if(!inApp&&!inShared)throw new SecurityException("Download destination outside allowed directories");
+        if(inShared&&!inApp){
+            getContext().enforceCallingOrSelfPermission("android.permission.WRITE_EXTERNAL_STORAGE","External download requires WRITE_EXTERNAL_STORAGE");
+        }
+        return resolved;
+    }
     @Override public synchronized Uri insert(Uri uri,ContentValues values){
         if(item(uri)!=null)throw new IllegalArgumentException("Insert requires a downloads collection");
         if(!getContext().getPackageName().equals(values.getAsString(Downloads.Impl.COLUMN_NOTIFICATION_PACKAGE)))throw new SecurityException("Download owner package differs");
         getContext().enforceCallingOrSelfPermission("android.permission.INTERNET","Download requires INTERNET");
         Integer destination=values.getAsInteger(Downloads.Impl.COLUMN_DESTINATION);
-        if(destination==null||destination!=Downloads.Impl.DESTINATION_CACHE_PARTITION_PURGEABLE)throw new UnsupportedOperationException("Only private default cache downloads are supported");
+        int dest=destination==null?Downloads.Impl.DESTINATION_CACHE_PARTITION_PURGEABLE:destination.intValue();
+        if(dest!=Downloads.Impl.DESTINATION_CACHE_PARTITION_PURGEABLE
+                &&dest!=Downloads.Impl.DESTINATION_FILE_URI
+                &&dest!=Downloads.Impl.DESTINATION_EXTERNAL){
+            throw new UnsupportedOperationException("Unsupported download destination: "+dest);
+        }
         Uri source=Uri.parse(text(values,Downloads.Impl.COLUMN_URI));
         if(!(source.getScheme().equals("http")||source.getScheme().equals("https"))||source.getHost()==null||source.getUserInfo()!=null)throw new IllegalArgumentException("Download requires an HTTP(S) URL without embedded credentials");
-        if(Boolean.FALSE.equals(values.getAsBoolean(Downloads.Impl.COLUMN_ALLOW_METERED))||values.getAsInteger(Downloads.Impl.COLUMN_FLAGS)!=null&&values.getAsInteger(Downloads.Impl.COLUMN_FLAGS)!=0)throw new UnsupportedOperationException("Requested download scheduling constraints are unavailable");
-        Integer networks=values.getAsInteger(Downloads.Impl.COLUMN_ALLOWED_NETWORK_TYPES);
-        if(networks!=null&&networks!=-1||Boolean.FALSE.equals(values.getAsBoolean(Downloads.Impl.COLUMN_ALLOW_ROAMING)))throw new UnsupportedOperationException("Requested download network restrictions are unavailable");
+        String hint=text(values,Downloads.Impl.COLUMN_FILE_NAME_HINT);
+        File customTarget=null;
+        boolean notifyMedia=false;
+        if(dest==Downloads.Impl.DESTINATION_FILE_URI||dest==Downloads.Impl.DESTINATION_EXTERNAL){
+            try{
+                customTarget=resolveAllowedExternalTarget(dest,hint,source);
+                notifyMedia=!customTarget.getPath().startsWith(new File(SdApkPackage.DATA).getCanonicalPath()+File.separator);
+            }catch(IOException failure){
+                throw new SecurityException("Cannot resolve download destination",failure);
+            }
+        }
         Map<String,String> headers=new TreeMap<String,String>(String.CASE_INSENSITIVE_ORDER);
         for(String key:values.keySet())if(key.startsWith(Downloads.Impl.RequestHeaders.INSERT_KEY_PREFIX)){
             String line=text(values,key);int colon=line==null?-1:line.indexOf(':');
             if(colon<=0||line.indexOf('\r')>=0||line.indexOf('\n')>=0)throw new IllegalArgumentException("Invalid download request header");
             headers.put(line.substring(0,colon).trim(),line.substring(colon+1).trim());
         }
-        ContentValues row=new ContentValues();row.put("uri",source.toString());row.put("destination",destination);row.put("status",Downloads.Impl.STATUS_PENDING);row.put("lastmod",System.currentTimeMillis());
+        ContentValues row=new ContentValues();row.put("uri",source.toString());row.put("destination",dest);row.put("status",Downloads.Impl.STATUS_PENDING);row.put("lastmod",System.currentTimeMillis());
+        if(hint!=null)row.put("hint",hint);
         for(String key:new String[]{"title","description","mimetype"})if(values.containsKey(key))row.put(key,text(values,key));
-        long id=database.insertOrThrow(TABLE,null,row);Job job=new Job(id,source,headers);jobs.put(id,job);
+        long id=database.insertOrThrow(TABLE,null,row);Job job=new Job(id,source,headers,customTarget,notifyMedia);jobs.put(id,job);
         try{job.future=workers.submit(job);}catch(RejectedExecutionException full){jobs.remove(id);database.delete(TABLE,"_id=?",new String[]{Long.toString(id)});throw new IllegalStateException("Download queue is full",full);}
-        System.err.println("SDDOWNLOAD=queued|id="+id+"|owner="+SdApkPackage.NAME+"|storage=private-cache");
+        System.err.println("SDDOWNLOAD=queued|id="+id+"|owner="+SdApkPackage.NAME+"|storage="+(customTarget==null?"private-cache":"file-uri"));
         return ContentUris.withAppendedId(Downloads.Impl.CONTENT_URI,id);
     }
     @Override public synchronized Cursor query(Uri uri,String[] columns,String selection,String[] args,String order){
@@ -108,19 +165,24 @@ public final class SdDownloadsProvider extends ContentProvider {
     }
     @Override public synchronized ParcelFileDescriptor openFile(Uri uri,String mode)throws FileNotFoundException{
         Long id=item(uri);if(id==null||!"r".equals(mode))throw new FileNotFoundException("Only completed download reads are supported");
-        try(Cursor row=database.query(TABLE,new String[]{"status"},"_id=?",new String[]{id.toString()},null,null,null)){
+        String dataPath=null;
+        try(Cursor row=database.query(TABLE,new String[]{"status","_data"},"_id=?",new String[]{id.toString()},null,null,null)){
             if(!row.moveToFirst()||row.getInt(0)!=Downloads.Impl.STATUS_SUCCESS)throw new FileNotFoundException("Download is not complete");
+            dataPath=row.getString(1);
         }
-        return ParcelFileDescriptor.open(privateFile(id,false),ParcelFileDescriptor.MODE_READ_ONLY);
+        File target=(dataPath!=null&&!dataPath.isEmpty())?new File(dataPath):privateFile(id,false);
+        return ParcelFileDescriptor.open(target,ParcelFileDescriptor.MODE_READ_ONLY);
     }
     private final class Job implements Runnable {
-        final long id;final Uri source;final Map<String,String> headers;volatile boolean cancelled;volatile HttpURLConnection connection;Future<?> future;
-        Job(long id,Uri source,Map<String,String> headers){this.id=id;this.source=source;this.headers=headers;}
+        final long id;final Uri source;final Map<String,String> headers;final File customTarget;final boolean notifyMedia;volatile boolean cancelled;volatile HttpURLConnection connection;Future<?> future;
+        Job(long id,Uri source,Map<String,String> headers,File customTarget,boolean notifyMedia){this.id=id;this.source=source;this.headers=headers;this.customTarget=customTarget;this.notifyMedia=notifyMedia;}
         void cancel(){cancelled=true;HttpURLConnection current=connection;if(current!=null)current.disconnect();if(future!=null)future.cancel(true);}
         private void active()throws InterruptedIOException{if(cancelled||Thread.currentThread().isInterrupted())throw new InterruptedIOException("Download cancelled");}
         private void change(ContentValues values){synchronized(SdDownloadsProvider.this){if(jobs.get(id)==this&&!cancelled){values.put("lastmod",System.currentTimeMillis());database.update(TABLE,values,"_id=?",new String[]{Long.toString(id)});}}}
         @Override public void run(){
-            File temporary=privateFile(id,true),completed=privateFile(id,false);long bytes=0,total=-1;int status=Downloads.Impl.STATUS_HTTP_DATA_ERROR;String error=null;
+            File completed=customTarget!=null?customTarget:privateFile(id,false);
+            File temporary=customTarget!=null?new File(customTarget.getParentFile(),".sd-dl-"+id+".partial"):privateFile(id,true);
+            long bytes=0,total=-1,lastReportBytes=0,lastReportMs=0;int status=Downloads.Impl.STATUS_HTTP_DATA_ERROR;String error=null;
             try {
                 ContentValues running=new ContentValues();running.put("status",Downloads.Impl.STATUS_RUNNING);change(running);
                 URL url=new URL(source.toString());
@@ -142,11 +204,24 @@ public final class SdDownloadsProvider extends ContentProvider {
                     ContentValues metadata=new ContentValues();metadata.put("total_bytes",total);metadata.put("mimetype",connection.getContentType());change(metadata);
                     try(InputStream input=connection.getInputStream();FileOutputStream output=new FileOutputStream(temporary)){
                         byte[] buffer=new byte[32768];int count;
-                        while((count=input.read(buffer))!=-1){active();bytes+=count;if(bytes>MAX_BYTES)throw new IOException("Download exceeds private storage limit");output.write(buffer,0,count);}
+                        while((count=input.read(buffer))!=-1){
+                            active();bytes+=count;if(bytes>MAX_BYTES)throw new IOException("Download exceeds private storage limit");
+                            output.write(buffer,0,count);
+                            long nowMs=System.currentTimeMillis();
+                            if(bytes-lastReportBytes>=262144||nowMs-lastReportMs>=500){
+                                lastReportBytes=bytes;lastReportMs=nowMs;
+                                ContentValues prog=new ContentValues();prog.put("current_bytes",bytes);change(prog);
+                            }
+                        }
                         output.getFD().sync();
                     }
                     active();if(total>=0&&total!=bytes)throw new EOFException("Download length differs from Content-Length");
-                    synchronized(SdDownloadsProvider.this){active();if(jobs.get(id)!=this)throw new InterruptedIOException("Download no longer exists");if(completed.exists()||!temporary.renameTo(completed))throw new IOException("Cannot publish completed download");}
+                    synchronized(SdDownloadsProvider.this){
+                        active();if(jobs.get(id)!=this)throw new InterruptedIOException("Download no longer exists");
+                        if(completed.exists()&&customTarget!=null)completed.delete();
+                        if(completed.exists()||!temporary.renameTo(completed))throw new IOException("Cannot publish completed download");
+                    }
+                    if(notifyMedia){try{org.saildroid.host.HostApi.notifyMediaFile(completed.getAbsolutePath());}catch(Throwable ignored){}}
                     status=Downloads.Impl.STATUS_SUCCESS;break;
                 }
             }catch(Exception failure){error=failure.getClass().getSimpleName();if(status==Downloads.Impl.STATUS_SUCCESS)status=Downloads.Impl.STATUS_HTTP_DATA_ERROR;}

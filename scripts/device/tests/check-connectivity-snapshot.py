@@ -99,7 +99,25 @@ public class ConnectivitySnapshotProbe {
             require(Network.fromNetworkHandle(l.network.getNetworkHandle()).equals(l.network), "Network handle failed for " + l.id);
         }
 
-        System.out.println("CONNECTIVITY_SNAPSHOT=PASS|rawip_530_519=true|oper_unknown_up=true|default_route_filter=true|netid_range=true");
+        // 3. Same-interface Wi-Fi switch (e.g. while frozen) with identical IP/gateway must rotate netId
+        //    when ConnMan's opaque serviceId changes, and preserve netId when serviceId stays unchanged.
+        String wifiBasePrefix = "{"
+            + "\"schema\":1,\"complete\":true,\"netns\":\"net:[4026531992]\","
+            + "\"links\":[{\"index\":3,\"name\":\"wlan0\",\"flags\":69699,\"operstate\":6,\"carrier\":1,\"mtu\":1500,\"type\":1,\"tunnel\":false,\"wireless\":true,\"physical\":true}],"
+            + "\"addresses\":[{\"index\":3,\"flags\":0,\"address\":\"192.168.1.20\",\"prefix\":24}],"
+            + "\"routes\":[{\"family\":2,\"table\":254,\"type\":1,\"oif\":3,\"prefix\":0,\"destination\":\"\",\"gateway\":\"192.168.1.1\",\"metric\":50,\"multipath\":false,\"sourcePrefix\":0,\"tos\":0}],"
+            + "\"rules\":[{\"family\":2,\"table\":255,\"priority\":0,\"action\":1,\"selectors\":false},{\"family\":2,\"table\":254,\"priority\":32766,\"action\":1,\"selectors\":false}],"
+            + "\"services\":{\"status\":\"read\",\"values\":[{\"serviceId\":\"";
+        String wifiBaseSuffix = "\",\"type\":\"wifi\",\"state\":\"online\",\"interface\":\"wlan0\",\"meteredKnown\":true,\"metered\":false,\"strength\":80,\"nameservers\":[\"192.168.1.1\"],\"domains\":[]}]},"
+            + "\"resolver\":{\"status\":\"configured\"}}";
+        SdConnectivitySnapshot wifiA1 = SdConnectivitySnapshot.parse(wifiBasePrefix + "aaaa111122223333" + wifiBaseSuffix, ids);
+        SdConnectivitySnapshot wifiA2 = SdConnectivitySnapshot.parse(wifiBasePrefix + "aaaa111122223333" + wifiBaseSuffix, ids);
+        SdConnectivitySnapshot wifiB = SdConnectivitySnapshot.parse(wifiBasePrefix + "bbbb444455556666" + wifiBaseSuffix, ids);
+        require(wifiA1.activeLink() != null && wifiA2.activeLink() != null && wifiB.activeLink() != null, "Wi-Fi snapshots missing active link");
+        require(wifiA1.activeLink().id == wifiA2.activeLink().id, "Same Wi-Fi serviceId must preserve netId");
+        require(wifiA1.activeLink().id != wifiB.activeLink().id, "Distinct Wi-Fi serviceId on same interface/IP must rotate netId");
+
+        System.out.println("CONNECTIVITY_SNAPSHOT=PASS|rawip_530_519=true|oper_unknown_up=true|default_route_filter=true|netid_range=true|service_id_rotation=true");
     }
 }
 '''

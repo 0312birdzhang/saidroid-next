@@ -292,10 +292,43 @@ void bionic_AMediaCodec_releaseName(void *c, char *name) {
     MDK_VOID("sd_AMediaCodec_releaseName", void(*)(void *, char *), c, name);
 }
 int32_t bionic_AMediaCodec_setParameters(void *c, const void *params) {
-    (void)c; (void)params;
-    return 0;
+    MDK_CALL(int32_t, 0, "sd_AMediaCodec_setParameters", int32_t(*)(void *, const void *), c, params);
 }
 int32_t bionic_AMediaCodec_signalEndOfInputStream(void *c) {
+    MDK_CALL(int32_t, 0, "sd_AMediaCodec_signalEndOfInputStream", int32_t(*)(void *), c);
+}
+typedef struct {
+    void *onAsyncInputAvailable;
+    void *onAsyncOutputAvailable;
+    void *onAsyncFormatChanged;
+    void *onAsyncError;
+} sd_amediacodec_async_cb_t;
+int32_t bionic_AMediaCodec_setAsyncNotifyCallback(void *c, sd_amediacodec_async_cb_t cb, void *userdata) {
+    MDK_CALL(int32_t, -10004, "sd_AMediaCodec_setAsyncNotifyCallback",
+             int32_t(*)(void *, sd_amediacodec_async_cb_t, void *), c, cb, userdata);
+}
+void *bionic_AMediaCodec_getBufferFormat(void *c, size_t idx) {
+    (void)idx;
+    MDK_CALL(void *, NULL, "sd_AMediaCodec_getOutputFormat", void *(*)(void *), c);
+}
+int32_t bionic_AMediaCodec_queueSecureInputBuffer(void *c, size_t idx, off_t off, void *crypto,
+                                                   uint64_t pts, uint32_t flags) {
+    (void)c; (void)idx; (void)off; (void)crypto; (void)pts; (void)flags;
+    return -10004;
+}
+int32_t bionic_AMediaCodec_releaseCrypto(void *c) {
     (void)c;
     return 0;
+}
+int32_t bionic_AMediaCodec_createInputSurface(void *c, void **surface) {
+    if (surface) *surface = NULL;
+    MDK_CALL(int32_t, -10004, "sd_AMediaCodec_createInputSurface", int32_t(*)(void *, void **), c, surface);
+}
+int32_t bionic_AMediaCodec_createPersistentInputSurface(void **surface) {
+    if (surface) *surface = NULL;
+    return -10004;
+}
+int32_t bionic_AMediaCodec_setInputSurface(void *c, void *surface) {
+    (void)c; (void)surface;
+    return -10004;
 }

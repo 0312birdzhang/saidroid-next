@@ -1,5 +1,6 @@
 #include "host-common.hpp"
 #include "kernel-caps.hpp"
+#include <atomic>
 #include <dlfcn.h>
 #include <jni.h>
 #include <mutex>
@@ -14,12 +15,58 @@ static std::string text(JNIEnv *e, jstring v) {
   return r;
 }
 static GDBusConnection *session() {
+  static std::mutex mu;
+  static GDBusConnection *cached = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(mu);
+    if (cached && !g_dbus_connection_is_closed(cached))
+      return static_cast<GDBusConnection *>(g_object_ref(cached));
+    if (cached) {
+      g_object_unref(cached);
+      cached = nullptr;
+    }
+  }
   GError *e = nullptr;
   auto c = g_bus_get_sync(G_BUS_TYPE_SESSION, nullptr, &e);
   if (!c) {
     std::string msg = e ? e->message : "Session bus unavailable";
     g_clear_error(&e);
     throw std::runtime_error(msg);
+  }
+  {
+    std::lock_guard<std::mutex> lock(mu);
+    if (!cached || g_dbus_connection_is_closed(cached)) {
+      if (cached) g_object_unref(cached);
+      cached = static_cast<GDBusConnection *>(g_object_ref(c));
+    }
+  }
+  return c;
+}
+static GDBusConnection *system_bus() {
+  static std::mutex mu;
+  static GDBusConnection *cached = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(mu);
+    if (cached && !g_dbus_connection_is_closed(cached))
+      return static_cast<GDBusConnection *>(g_object_ref(cached));
+    if (cached) {
+      g_object_unref(cached);
+      cached = nullptr;
+    }
+  }
+  GError *e = nullptr;
+  auto c = g_bus_get_sync(G_BUS_TYPE_SYSTEM, nullptr, &e);
+  if (!c) {
+    std::string msg = e ? e->message : "System bus unavailable";
+    g_clear_error(&e);
+    throw std::runtime_error(msg);
+  }
+  {
+    std::lock_guard<std::mutex> lock(mu);
+    if (!cached || g_dbus_connection_is_closed(cached)) {
+      if (cached) g_object_unref(cached);
+      cached = static_cast<GDBusConnection *>(g_object_ref(c));
+    }
   }
   return c;
 }
@@ -246,12 +293,22 @@ static GVariant *mce(const std::string &method) {
   if (method != "get_display_status" && method != "get_tklock_mode" &&
       method != "get_psm_state")
     throw std::runtime_error("MCE method is not read-only");
-  GError *e = nullptr;
-  auto c = g_bus_get_sync(G_BUS_TYPE_SYSTEM, nullptr, &e);
-  if (!c) {
-    g_clear_error(&e);
-    throw std::runtime_error("System bus unavailable");
+  static std::mutex cache_mu;
+  struct CachedMce {
+    GVariant *value = nullptr;
+    gint64 at_us = 0;
+  };
+  static std::unordered_map<std::string, CachedMce> cache;
+  const gint64 now_us = g_get_monotonic_time();
+  {
+    std::lock_guard<std::mutex> lock(cache_mu);
+    auto it = cache.find(method);
+    if (it != cache.end() && it->second.value && (now_us - it->second.at_us) < 250000) {
+      return g_variant_ref(it->second.value);
+    }
   }
+  auto c = system_bus();
+  GError *e = nullptr;
   auto r = g_dbus_connection_call_sync(
       c, "com.nokia.mce", "/com/nokia/mce/request", "com.nokia.mce.request",
       method.c_str(), nullptr, nullptr, G_DBUS_CALL_FLAGS_NONE, 1000, nullptr,
@@ -261,6 +318,13 @@ static GVariant *mce(const std::string &method) {
     std::string s = e ? e->message : "MCE request failed";
     g_clear_error(&e);
     throw std::runtime_error(s);
+  }
+  {
+    std::lock_guard<std::mutex> lock(cache_mu);
+    auto &slot = cache[method];
+    if (slot.value) g_variant_unref(slot.value);
+    slot.value = g_variant_ref(r);
+    slot.at_us = g_get_monotonic_time();
   }
   return r;
 }
@@ -310,11 +374,15 @@ Java_org_saildroid_host_HostApi_acquireWakeLock(JNIEnv *env, jclass,
   bool started = false;
   try {
     session = text(env, value);
-    auto *reply = wake_lock_request("req_cpu_keepalive_period", g_variant_new("(s)", session.c_str()), G_VARIANT_TYPE("(i)"));
-    gint32 period = 0;
-    g_variant_get(reply, "(i)", &period);
-    g_variant_unref(reply);
-    if (period <= 0) throw std::runtime_error("MCE wake lock period unavailable");
+    static std::atomic<gint32> cached_keepalive_period{0};
+    gint32 period = cached_keepalive_period.load(std::memory_order_acquire);
+    if (period <= 0) {
+      auto *reply = wake_lock_request("req_cpu_keepalive_period", g_variant_new("(s)", session.c_str()), G_VARIANT_TYPE("(i)"));
+      g_variant_get(reply, "(i)", &period);
+      g_variant_unref(reply);
+      if (period <= 0) throw std::runtime_error("MCE wake lock period unavailable");
+      cached_keepalive_period.store(period, std::memory_order_release);
+    }
     wake_lock_session("req_cpu_keepalive_start", session);
     started = true;
     if (screen) wake_lock_screen("req_display_blanking_pause");
@@ -428,12 +496,7 @@ extern "C" JNIEXPORT jstring JNICALL
 Java_org_saildroid_host_HostApi_thermalState(JNIEnv *e, jclass) {
   try {
     GError *failure = nullptr;
-    auto c = g_bus_get_sync(G_BUS_TYPE_SYSTEM, nullptr, &failure);
-    if (!c) {
-      std::string message = failure ? failure->message : "System bus unavailable";
-      g_clear_error(&failure);
-      throw std::runtime_error(message);
-    }
+    auto c = system_bus();
     auto v = g_dbus_connection_call_sync(
         c, "com.nokia.thermalmanager", "/com/nokia/thermalmanager",
         "com.nokia.thermalmanager", "get_thermal_state", nullptr,

@@ -28,6 +28,7 @@ struct sd_gpu_gen {
     uint64_t gen;
     void *surface;        /* struct wl_surface * */
     void *subsurface;     /* struct wl_subsurface * */
+    void *viewport;       /* struct wp_viewport * */
     void *egl_window;     /* struct wl_egl_window * */
     void *egl_display;    /* EGLDisplay */
     void *egl_surface;    /* EGLSurface */
@@ -37,7 +38,7 @@ struct sd_gpu_gen {
     int is_parent;
     unsigned stack_order;
     int z;
-    int x, y, width, height, visible, pending;
+    int x, y, width, height, vp_w, vp_h, visible, pending;
     /* Graveyard state machine fields */
     enum sd_gpu_gen_state state;
     int fence_frames;

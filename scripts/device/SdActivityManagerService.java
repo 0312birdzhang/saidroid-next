@@ -90,6 +90,9 @@ public final class SdActivityManagerService implements InvocationHandler {
     private final IdentityHashMap<IBinder, ReceiverRecord> receivers =
             new IdentityHashMap<IBinder, ReceiverRecord>();
     private final java.util.LinkedHashMap<String,int[]> broadcastCounts=new java.util.LinkedHashMap<String,int[]>();
+    private boolean watchingConnectivityBroadcast;
+    private static volatile Method cachedConnBroadcastMethod;
+    private static volatile boolean connBroadcastResolved;
     public synchronized void dumpBroadcasts(){
         for(ReceiverRecord record:receivers.values())for(ReceiverFilter entry:record.filters)for(int i=0;i<entry.filter.countActions();i++)System.err.println("SDDIAGNOSTICS=receiver|action="+entry.filter.getAction(i));
         for(java.util.Map.Entry<String,int[]> entry:broadcastCounts.entrySet())System.err.println("SDDIAGNOSTICS=broadcast|action="+entry.getKey()+"|sent="+entry.getValue()[0]+"|local_targets="+entry.getValue()[1]+"|remote_deliveries="+entry.getValue()[2]);
@@ -140,36 +143,79 @@ public final class SdActivityManagerService implements InvocationHandler {
         }
     }
 
-    private synchronized Intent registerReceiver(Object[] args) {
-        requireLocalUser((Integer) args[5]);
-        if (!packageName.equals(args[1])) throw new SecurityException("Receiver package mismatch");
-        IntentFilter filter = (IntentFilter) args[3];
-        if (filter == null) throw new IllegalArgumentException("IntentFilter is required");
-        IIntentReceiver receiver = (IIntentReceiver) args[2];
-        if (receiver != null) {
-            IBinder token = receiver.asBinder();
-            if (token == null) throw new IllegalArgumentException("Receiver Binder is required");
-            ReceiverRecord record = receivers.get(token);
-            if (record == null) {
-                record = new ReceiverRecord(receiver);
-                receivers.put(token, record);
-            }
-            record.filters.add(new ReceiverFilter(filter, (String) args[4]));
-        }
-        if (filter.hasAction(Intent.ACTION_BATTERY_CHANGED)) {
-            Intent sticky = SdBattery.stickyIntent();
-            if (sticky != null && filter.match(sticky.getAction(), null, sticky.getScheme(),
-                    sticky.getData(), sticky.getCategories(), "SailDroidStickyBattery") >= 0) {
-                return sticky;
+    private boolean hasConnectivityReceiverLocked() {
+        for (ReceiverRecord record : receivers.values()) {
+            for (ReceiverFilter entry : record.filters) {
+                if (entry.filter.hasAction(android.net.ConnectivityManager.CONNECTIVITY_ACTION)) {
+                    return true;
+                }
             }
         }
-        return null;
+        return false;
     }
 
-    private synchronized void unregisterReceiver(IIntentReceiver receiver) {
-        if (receiver == null || receivers.remove(receiver.asBinder()) == null) {
-            throw new IllegalArgumentException("Receiver was not registered");
+    private static void notifyConnectivityWatcher(boolean active) {
+        try {
+            Method m = cachedConnBroadcastMethod;
+            if (!connBroadcastResolved) {
+                connBroadcastResolved = true;
+                m = Class.forName("SdConnectivity").getMethod("setBroadcastListening", boolean.class);
+                cachedConnBroadcastMethod = m;
+            }
+            if (m != null) m.invoke(null, Boolean.valueOf(active));
+        } catch (Throwable ignored) {
         }
+    }
+
+    private Intent registerReceiver(Object[] args) {
+        Boolean notifyConn = null;
+        Intent stickyResult = null;
+        synchronized (this) {
+            requireLocalUser((Integer) args[5]);
+            if (!packageName.equals(args[1])) throw new SecurityException("Receiver package mismatch");
+            IntentFilter filter = (IntentFilter) args[3];
+            if (filter == null) throw new IllegalArgumentException("IntentFilter is required");
+            IIntentReceiver receiver = (IIntentReceiver) args[2];
+            if (receiver != null) {
+                IBinder token = receiver.asBinder();
+                if (token == null) throw new IllegalArgumentException("Receiver Binder is required");
+                ReceiverRecord record = receivers.get(token);
+                if (record == null) {
+                    record = new ReceiverRecord(receiver);
+                    receivers.put(token, record);
+                }
+                record.filters.add(new ReceiverFilter(filter, (String) args[4]));
+                boolean nowWatching = hasConnectivityReceiverLocked();
+                if (nowWatching != watchingConnectivityBroadcast) {
+                    watchingConnectivityBroadcast = nowWatching;
+                    notifyConn = Boolean.valueOf(nowWatching);
+                }
+            }
+            if (filter.hasAction(Intent.ACTION_BATTERY_CHANGED)) {
+                Intent sticky = SdBattery.stickyIntent();
+                if (sticky != null && filter.match(sticky.getAction(), null, sticky.getScheme(),
+                        sticky.getData(), sticky.getCategories(), "SailDroidStickyBattery") >= 0) {
+                    stickyResult = sticky;
+                }
+            }
+        }
+        if (notifyConn != null) notifyConnectivityWatcher(notifyConn.booleanValue());
+        return stickyResult;
+    }
+
+    private void unregisterReceiver(IIntentReceiver receiver) {
+        Boolean notifyConn = null;
+        synchronized (this) {
+            if (receiver == null || receivers.remove(receiver.asBinder()) == null) {
+                throw new IllegalArgumentException("Receiver was not registered");
+            }
+            boolean nowWatching = hasConnectivityReceiverLocked();
+            if (nowWatching != watchingConnectivityBroadcast) {
+                watchingConnectivityBroadcast = nowWatching;
+                notifyConn = Boolean.valueOf(nowWatching);
+            }
+        }
+        if (notifyConn != null) notifyConnectivityWatcher(notifyConn.booleanValue());
     }
 
     private int manifestReceiversPending;
@@ -341,6 +387,18 @@ public final class SdActivityManagerService implements InvocationHandler {
         resumed = value;
     }
 
+    /** Keeps per-Activity lifecycleResumed in sync when the host drives ActivityThread directly. */
+    public synchronized void reportActivityResumed(IBinder token, boolean value) {
+        HostedActivity current = token == null ? null : activities.get(token);
+        if (current == null || packageName == null) return;
+        current.lifecycleResumed = value;
+        boolean any = value;
+        if (!any) {
+            for (HostedActivity item : activities.values()) any |= item.lifecycleResumed;
+        }
+        resumed = any;
+    }
+
     /** Repair an earlier cached null without replacing another service owner. */
     public void installFrameworkCache() throws Exception {
         Field field = Class.forName("android.app.ActivityManager")
@@ -371,6 +429,11 @@ public final class SdActivityManagerService implements InvocationHandler {
         info.processState = resumed ? ActivityManager.PROCESS_STATE_TOP
                 : services?ActivityManager.PROCESS_STATE_SERVICE:activities.isEmpty()?ActivityManager.PROCESS_STATE_CACHED_EMPTY:ActivityManager.PROCESS_STATE_CACHED_ACTIVITY;
         return info;
+    }
+
+    static ActivityManager.RunningAppProcessInfo currentSnapshot() {
+        SdActivityManagerService current = activeInstance;
+        return current == null ? null : current.snapshot();
     }
 
     private static long parseLeadingLong(String line, int start) {
@@ -586,32 +649,78 @@ public final class SdActivityManagerService implements InvocationHandler {
         }
         if ("activityRelaunched".equals(name)) {
             IBinder token = (IBinder) args[0];
-            activity(token).idle = false;
+            synchronized (this) {
+                HostedActivity current = token == null ? null : activities.get(token);
+                if (current == null) return null;
+                current.idle = false;
+            }
             SdActivityHost.activityRelaunched(token);
             return null;
         }
-        if ("activityResumed".equals(name)) { activity((IBinder)args[0]).lifecycleResumed=true;setActivityResumed(true);return null; }
-        if ("activityPaused".equals(name)||"activityStopped".equals(name)) {
-            activity((IBinder)args[0]).lifecycleResumed=false;
-            boolean any=false;for(HostedActivity item:activities.values())any|=item.lifecycleResumed;setActivityResumed(any);return null;
+        if ("activityResumed".equals(name)) {
+            IBinder token = (IBinder) args[0];
+            synchronized (this) {
+                HostedActivity current = token == null ? null : activities.get(token);
+                if (current == null) return null;
+                current.lifecycleResumed = true;
+                setActivityResumed(true);
+            }
+            return null;
+        }
+        if ("activityPaused".equals(name) || "activityStopped".equals(name)) {
+            IBinder token = (IBinder) args[0];
+            synchronized (this) {
+                // PendingTransactionActions$StopInfo and pause reports run asynchronously
+                // and can arrive after an Activity has already been destroyed; AOSP ignores them.
+                HostedActivity current = token == null ? null : activities.get(token);
+                if (current == null) return null;
+                current.lifecycleResumed = false;
+                boolean any = false;
+                for (HostedActivity item : activities.values()) any |= item.lifecycleResumed;
+                setActivityResumed(any);
+            }
+            return null;
         }
         if ("activityIdle".equals(name)) {
-            IBinder token=(IBinder)args[0];
-            HostedActivity current=activity(token);current.idle=true;
-            if(args[1]!=null)current.configuration=new android.content.res.Configuration((android.content.res.Configuration)args[1]);
+            IBinder token = (IBinder) args[0];
+            synchronized (this) {
+                HostedActivity current = token == null ? null : activities.get(token);
+                if (current == null) return null;
+                current.idle = true;
+                if (args[1] != null) current.configuration = new android.content.res.Configuration((android.content.res.Configuration) args[1]);
+            }
             SdActivityHost.onActivityIdle(token);
             return null;
         }
-        if ("activityDestroyed".equals(name)) {activity((IBinder)args[0]);activities.remove((IBinder)args[0]);return null;}
+        if ("activityDestroyed".equals(name)) {
+            IBinder token = (IBinder) args[0];
+            synchronized (this) {
+                if (token == null || activities.remove(token) == null) return null;
+                boolean any = false;
+                for (HostedActivity item : activities.values()) any |= item.lifecycleResumed;
+                setActivityResumed(any);
+            }
+            return null;
+        }
         if ("reportActivityFullyDrawn".equals(name)) {
-            IBinder token=(IBinder)args[0];
-            activity(token);
-            System.err.println("SDACTIVITY=fully_drawn|token="+token);
+            IBinder token = (IBinder) args[0];
+            synchronized (this) {
+                if (token == null || !activities.containsKey(token)) return null;
+            }
+            System.err.println("SDACTIVITY=fully_drawn|token=" + token);
             return null;
         }
         if ("getActivityDisplayId".equals(name)) return activity((IBinder) args[0]).displayId;
         if ("reportSizeConfigurations".equals(name)) {
-            HostedActivity current=activity((IBinder)args[0]);current.horizontalConfigurations=args[1]==null?null:((int[])args[1]).clone();current.verticalConfigurations=args[2]==null?null:((int[])args[2]).clone();current.smallestConfigurations=args[3]==null?null:((int[])args[3]).clone();return null;
+            IBinder token = (IBinder) args[0];
+            synchronized (this) {
+                HostedActivity current = token == null ? null : activities.get(token);
+                if (current == null) return null;
+                current.horizontalConfigurations = args[1] == null ? null : ((int[]) args[1]).clone();
+                current.verticalConfigurations = args[2] == null ? null : ((int[]) args[2]).clone();
+                current.smallestConfigurations = args[3] == null ? null : ((int[]) args[3]).clone();
+            }
+            return null;
         }
         if ("getTaskForActivity".equals(name)) {
             IBinder token = (IBinder) args[0];
@@ -654,7 +763,16 @@ public final class SdActivityManagerService implements InvocationHandler {
             List<ActivityManager.RunningAppProcessInfo> result =
                     new ArrayList<ActivityManager.RunningAppProcessInfo>();
             ActivityManager.RunningAppProcessInfo current = snapshot();
-            if (current != null) result.add(current);
+            if (current != null) {
+                result.add(current);
+                if (SdKernelServices.enabled() && current.pkgList != null && current.pkgList.length > 0) {
+                    try {
+                        SdRemoteServices.appendRunningProcesses(
+                                current.pkgList[0], current.processName, current.pid, result);
+                    } catch (android.os.RemoteException ignored) {
+                    }
+                }
+            }
             return result;
         }
         if ("getMyMemoryState".equals(name)) {

@@ -74,6 +74,15 @@ public class ConnectivityCallbacksProbe {
         if (service.getActiveNetwork().netId != 100
                 || !Network.fromNetworkHandle(service.getActiveNetwork().getNetworkHandle()).equals(service.getActiveNetwork()))
             throw new AssertionError("Active network handle/netId parity failed");
+        NetworkInfo wifiInfo = service.getNetworkInfo(ConnectivityManager.TYPE_WIFI);
+        NetworkInfo mobileInfo = service.getNetworkInfo(ConnectivityManager.TYPE_MOBILE);
+        NetworkInfo wimaxInfo = service.getNetworkInfo(ConnectivityManager.TYPE_WIMAX);
+        if (wifiInfo == null || !wifiInfo.isConnected())
+            throw new AssertionError("Expected connected WIFI NetworkInfo");
+        if (mobileInfo == null || mobileInfo.isConnected() || mobileInfo.getState() != NetworkInfo.State.DISCONNECTED)
+            throw new AssertionError("Expected non-null DISCONNECTED MOBILE NetworkInfo when only Wi-Fi is active");
+        if (wimaxInfo != null)
+            throw new AssertionError("Expected null NetworkInfo for unsupported TYPE_WIMAX");
         Messenger requestEvents = new Messenger(), listenEvents = new Messenger(), defaultEvents = new Messenger();
         Token requestToken = new Token(), listenToken = new Token(), defaultToken = new Token();
         NetworkRequest request = service.requestNetwork(caps, requestEvents, 5000, requestToken, ConnectivityManager.TYPE_NONE);
@@ -109,7 +118,42 @@ public class ConnectivityCallbacksProbe {
         synchronized (state.get(backend)) {
             if (!((Map<?, ?>) registrations.get(backend)).isEmpty() || worker.get(backend) != null) throw new AssertionError("Subscription/worker leaked");
         }
-        System.out.println("CONNECTIVITY_CALLBACKS=PASS|request_listen_default=true|dedup=true|changes=true|loss_recovery=true|timeout=true|death_release=true|worker_cleanup=true");
+        // Verify broadcast-only listener (no NetworkCallbacks): captures baseline silently, emits
+        // CONNECTIVITY_ACTION on drop/rotation via immediate triggerRefresh(), and cleans up worker.
+        final java.util.concurrent.BlockingQueue<android.content.Intent> broadcasts = new java.util.concurrent.LinkedBlockingQueue<android.content.Intent>();
+        backend.broadcastDispatcher = new SdConnectivity.BroadcastDispatcher() {
+            public void send(android.content.Intent intent) { broadcasts.add(intent); }
+        };
+        source.value = Arrays.asList(link(iface, 120, true, false, 24));
+        backend.updateBroadcastListening(true);
+        Thread.sleep(150);
+        if (!broadcasts.isEmpty()) throw new AssertionError("Initial baseline must not emit spurious CONNECTIVITY_ACTION");
+        source.value = Collections.emptyList();
+        backend.triggerRefresh();
+        android.content.Intent drop = broadcasts.poll(600, java.util.concurrent.TimeUnit.MILLISECONDS);
+        if (drop == null || !ConnectivityManager.CONNECTIVITY_ACTION.equals(drop.getAction())
+                || !drop.getBooleanExtra(ConnectivityManager.EXTRA_NO_CONNECTIVITY, false)) {
+            throw new AssertionError("Expected CONNECTIVITY_ACTION on drop, got " + drop);
+        }
+        source.value = Arrays.asList(link(iface, 121, true, false, 24));
+        backend.triggerRefresh();
+        android.content.Intent up = broadcasts.poll(600, java.util.concurrent.TimeUnit.MILLISECONDS);
+        if (up == null || !ConnectivityManager.CONNECTIVITY_ACTION.equals(up.getAction())
+                || up.getBooleanExtra(ConnectivityManager.EXTRA_NO_CONNECTIVITY, true)) {
+            throw new AssertionError("Expected CONNECTIVITY_ACTION on recovery, got " + up);
+        }
+        source.value = Arrays.asList(link(iface, 122, true, false, 24));
+        backend.triggerRefresh();
+        android.content.Intent rotated = broadcasts.poll(600, java.util.concurrent.TimeUnit.MILLISECONDS);
+        if (rotated == null || !ConnectivityManager.CONNECTIVITY_ACTION.equals(rotated.getAction())
+                || rotated.getBooleanExtra(ConnectivityManager.EXTRA_NO_CONNECTIVITY, true)) {
+            throw new AssertionError("Expected CONNECTIVITY_ACTION on netId rotation, got " + rotated);
+        }
+        backend.updateBroadcastListening(false);
+        synchronized (state.get(backend)) {
+            if (!((Map<?, ?>) registrations.get(backend)).isEmpty() || worker.get(backend) != null) throw new AssertionError("Subscription/worker leaked after broadcast stop");
+        }
+        System.out.println("CONNECTIVITY_CALLBACKS=PASS|request_listen_default=true|dedup=true|changes=true|loss_recovery=true|timeout=true|death_release=true|worker_cleanup=true|broadcast=true");
     }
 }
 '''
@@ -129,11 +173,12 @@ def main():
             # Expose the private link representation only to this isolated fixture.
             ('SdConnectivity.java', Path(__file__).parents[1].joinpath('SdConnectivity.java').read_text().replace('private static final class Link', 'static final class Link')),
             ('android/system/OsConstants.java', 'package android.system; public class OsConstants { public static final int RT_SCOPE_HOST=254, RT_SCOPE_LINK=253, RT_SCOPE_SITE=200, RT_SCOPE_UNIVERSE=0, IFA_F_DADFAILED=8, IFA_F_DEPRECATED=32, IFA_F_TENTATIVE=64, IFA_F_OPTIMISTIC=4; }'),
+            ('dalvik/system/VMRuntime.java', 'package dalvik.system; public class VMRuntime { private static final VMRuntime INSTANCE = new VMRuntime(); public static VMRuntime getRuntime() { return INSTANCE; } public Object newUnpaddedArray(Class<?> c, int len) { return java.lang.reflect.Array.newInstance(c, len); } }'),
             ('android/os/Binder.java', fixture.BINDER.replace('public void linkToDeath(DeathRecipient recipient, int flags)', 'public void linkToDeath(DeathRecipient recipient, int flags) throws RemoteException')),
             ('android/os/Process.java', 'package android.os; public class Process { public static int myUid() { return 100000; } }'),
             ('android/os/SystemClock.java', 'package android.os; public class SystemClock { public static long elapsedRealtime() { return System.nanoTime()/1000000; } }'),
             ('android/os/SystemProperties.java', 'package android.os; public class SystemProperties { public static boolean getBoolean(String k, boolean v) { return v; } }'),
-            ('android/os/Bundle.java', 'package android.os; import java.util.*; public class Bundle { private final Map<String,Parcelable> values = new HashMap<String,Parcelable>(); public void putParcelable(String k, Parcelable v) { values.put(k,v); } public Parcelable getParcelable(String k) { return values.get(k); } }'),
+            ('android/os/Bundle.java', 'package android.os; import java.util.*; public class Bundle { private final Map<String,Object> values = new HashMap<String,Object>(); public void putParcelable(String k, Parcelable v) { values.put(k,v); } public Parcelable getParcelable(String k) { return (Parcelable) values.get(k); } public void putInt(String k, int v) { values.put(k, Integer.valueOf(v)); } public int getInt(String k, int d) { Object v = values.get(k); return v instanceof Integer ? ((Integer) v).intValue() : d; } public void putBoolean(String k, boolean v) { values.put(k, Boolean.valueOf(v)); } public boolean getBoolean(String k, boolean d) { Object v = values.get(k); return v instanceof Boolean ? ((Boolean) v).booleanValue() : d; } }'),
             ('android/os/Message.java', 'package android.os; public class Message { public int what; private Bundle data; public static Message obtain() { return new Message(); } public void setData(Bundle v) { data=v; } public Bundle getData() { return data; } }'),
             ('android/os/Messenger.java', 'package android.os; import java.util.concurrent.*; public class Messenger { public final BlockingQueue<Message> messages = new LinkedBlockingQueue<Message>(); public boolean fail; public void send(Message m) throws RemoteException { if(fail) throw new RemoteException("fixture transport dead"); messages.add(m); } }'),
             ('SdRuntimeDiagnostics.java', 'public class SdRuntimeDiagnostics { public static UnsupportedOperationException unsupported(String o, java.lang.reflect.Method m) { return new UnsupportedOperationException(o+" "+m); } }'),
