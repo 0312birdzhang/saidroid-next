@@ -59,6 +59,7 @@ public final class SdInstrumentation {
         // dangerous/signature permission is inferred or automatically granted.
         if((SdApkPackage.applicationInfo().flags&android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE)==0&&!android.content.pm.Signature.areExactMatch(runnerPackage.mSigningDetails.signatures,SdApkPackage.parsed().mSigningDetails.signatures))throw new SecurityException("Instrumentation signer differs from non-debuggable target");
         runnerApplication=new android.content.pm.ApplicationInfo(runnerPackage.applicationInfo);
+        runnerApplication.primaryCpuAbi=SdApkPackage.INSTALLED_ABI;
         runnerApplication.uid=android.os.Process.myUid();runnerApplication.sourceDir=runnerApplication.publicSourceDir=apk.getCanonicalPath();runnerApplication.nativeLibraryDir=new File(record.getString("native")).getCanonicalPath();runnerApplication.dataDir=new File(record.getString("data")).getCanonicalPath();runnerApplication.credentialProtectedDataDir=runnerApplication.dataDir;runnerApplication.deviceProtectedDataDir=runnerApplication.dataDir+"/device-protected";runnerApplication.metaData=runnerPackage.mAppMetaData;runnerApplication.flags|=android.content.pm.ApplicationInfo.FLAG_INSTALLED;
         SdSharedLibraries.apply(runnerApplication,runnerPackage);
     }

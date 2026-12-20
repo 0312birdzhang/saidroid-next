@@ -245,6 +245,7 @@ public final class SdPackageManagerService implements InvocationHandler {
         }
         if (entry.nativePath != null && !entry.nativePath.isEmpty()) {
             ai.nativeLibraryDir = entry.nativePath;
+            ai.primaryCpuAbi = SdApkPackage.INSTALLED_ABI;
         }
         if (entry.dataPath != null && !entry.dataPath.isEmpty()) {
             ai.dataDir = entry.dataPath;

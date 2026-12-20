@@ -25,6 +25,7 @@ public final class InstrumentationMetadata260Contract {
         check("com.android.cts.runner.CtsTestRunListener".equals(yes.metaData.getString("listener")), "exact APK-declared listener");
         check(yes.name.equals(no.name) && yes.packageName.equals(no.packageName), "component identity preserved");
         check(yes.sourceDir.equals(apk) && yes.dataDir.equals(data) && yes.nativeLibraryDir.equals(nativeDir), "installation paths preserved");
+        check("arm64-v8a".equals(yes.primaryCpuAbi), "installed runtime ABI preserved");
         yes.metaData.putString("listener", "independent-contract-mutation");
         yes.metaData.putString("contract-added", "private");
         InstrumentationInfo again = pm.getInstrumentationInfo(name, PackageManager.GET_META_DATA);

@@ -22,6 +22,7 @@ public final class SdApkPackage {
     public static final String NAME=System.getProperty("saidroid.package","");
     public static final String APK=System.getProperty("saidroid.apk","");
     public static final String NATIVE=System.getProperty("saidroid.native","");
+    static final String INSTALLED_ABI="arm64-v8a";
     public static final String DATA=System.getProperty("saidroid.data","");
     public static final String[] SPLIT_APKS=parseColonList(System.getProperty("saidroid.split.apks",""));
     public static final String[] SPLIT_NAMES=parseColonList(System.getProperty("saidroid.split.names",""));
@@ -95,6 +96,7 @@ public final class SdApkPackage {
                 }
             }
             proto.nativeLibraryDir=NATIVE;
+            proto.primaryCpuAbi=INSTALLED_ABI;
             proto.dataDir=DATA;
             if(proto.className==null)proto.className="android.app.Application";
             if(proto.processName==null)proto.processName=NAME;
