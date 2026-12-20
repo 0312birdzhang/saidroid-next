@@ -397,6 +397,9 @@ public final class SdWebViewProvider {
                             try{command(new JSONObject().put("op","js_interface_reply").put("id",id).put("confirmed",true).put("text",response.toString()));}catch(Exception ignored){}
                         }});return;
                     }
+                    if(kind.equals("resource_intercept")){
+                        handleDynamicResourceIntercept(event);return;
+                    }
                     if(kind.equals("js_dialog")){scriptDialog(event);return;}
                     if(kind.equals("download")){handleDownloadEvent(event);return;}
                     if(kind.equals("file_chooser")){handleNativeFileChooser(event);return;}
@@ -631,6 +634,69 @@ public final class SdWebViewProvider {
                 }
             }
             return bytes.toByteArray();
+        }
+
+        private static String inferInterceptedMime(String url, String rawMime) {
+            if (rawMime != null && rawMime.matches("[A-Za-z0-9.+_-]+/[A-Za-z0-9.+_-]+")) return rawMime;
+            String path = url == null ? "" : url.toLowerCase();
+            int q = path.indexOf('?');
+            if (q >= 0) path = path.substring(0, q);
+            if (path.endsWith(".js") || path.endsWith(".mjs")) return "application/javascript";
+            if (path.endsWith(".css")) return "text/css";
+            if (path.endsWith(".json")) return "application/json";
+            if (path.endsWith(".html") || path.endsWith(".htm")) return "text/html";
+            if (path.endsWith(".svg")) return "image/svg+xml";
+            if (path.endsWith(".png")) return "image/png";
+            if (path.endsWith(".jpg") || path.endsWith(".jpeg")) return "image/jpeg";
+            if (path.endsWith(".webp")) return "image/webp";
+            if (path.endsWith(".gif")) return "image/gif";
+            if (path.endsWith(".woff2")) return "font/woff2";
+            if (path.endsWith(".woff")) return "font/woff";
+            return "application/octet-stream";
+        }
+
+        private static final java.util.concurrent.ExecutorService subresourcePool =
+            java.util.concurrent.Executors.newFixedThreadPool(4);
+        private static final android.os.Handler mainHandler =
+            new android.os.Handler(android.os.Looper.getMainLooper());
+
+        private void handleDynamicResourceIntercept(final JSONObject event) {
+            final int id = event.optInt("id");
+            final JSONObject req = event.optJSONObject("request");
+            final String targetUrl = req != null ? req.optString("url", "") : "";
+            final WebViewClient current = client;
+            if (current == null || targetUrl.isEmpty()) {
+                try { command(new JSONObject().put("op", "js_interface_reply").put("id", id).put("confirmed", true).put("text", "{\"ok\":false}")); } catch (Exception ignored) {}
+                return;
+            }
+            subresourcePool.execute(() -> {
+                JSONObject reply = new JSONObject();
+                try {
+                    WebResourceResponse response = current.shouldInterceptRequest(view, new SdWebResourceRequest(targetUrl, false));
+                    if (response != null) {
+                        byte[] data = readInterceptedBody(response, 6 * 1024 * 1024);
+                        String mime = inferInterceptedMime(targetUrl, response.getMimeType());
+                        int status = response.getStatusCode();
+                        reply.put("ok", true)
+                            .put("mime", mime)
+                            .put("status", status > 0 ? status : 200)
+                            .put("body", android.util.Base64.encodeToString(data, android.util.Base64.NO_WRAP));
+                    } else {
+                        reply.put("ok", false);
+                    }
+                } catch (Exception failure) {
+                    try { reply.put("ok", false); } catch (Exception ignored) {}
+                    log("resource_intercept_failed|dynamic=true|type=" + failure.getClass().getSimpleName());
+                }
+                final String payload = reply.toString();
+                mainHandler.post(() -> {
+                    if (!destroyed) {
+                        try {
+                            command(new JSONObject().put("op", "js_interface_reply").put("id", id).put("confirmed", true).put("text", payload));
+                        } catch (Exception ignored) {}
+                    }
+                });
+            });
         }
 
         /** Resolve static HTML script and stylesheet requests through the app client.

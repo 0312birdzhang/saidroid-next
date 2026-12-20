@@ -6,6 +6,7 @@
 #include <QJsonArray>
 #include <QLibrary>
 #include <QPointer>
+#include <QUrl>
 #include <dlfcn.h>
 #include <functional>
 
@@ -33,7 +34,7 @@ using Async=void(*)(void*,void*,void*);
 class WebBoundary : public QObject {
     using Emit=std::function<void(QJsonObject)>;
     using Load=std::function<void(QJsonObject)>;
-    void *view=nullptr,*content=nullptr,*cookieManager=nullptr,*script=nullptr;
+    void *view=nullptr,*content=nullptr,*cookieManager=nullptr,*script=nullptr,*interceptScript=nullptr;
     Emit send;Load load;
     quint64 sequence=0;long long cookieVersion=0;int cookieWrites=0;
     QHash<quint64,void*> policies,dialogs,fileChoosers;
@@ -189,6 +190,10 @@ class WebBoundary : public QObject {
             const auto doc=QJsonDocument::fromJson(initial.toUtf8());
             if(initial.size()>1024*1024||!doc.isObject()){releaseDialog(id,QJsonObject());return true;}
             send(QJsonObject{{"event","js_interface"},{"id",double(id)},{"request",doc.object()}});
+        }else if(kind==2&&text=="__SAILDROID_RESOURCE_INTERCEPT_V1__"){
+            const auto doc=QJsonDocument::fromJson(initial.toUtf8());
+            if(initial.size()>65536||!doc.isObject()){releaseDialog(id,QJsonObject());return true;}
+            send(QJsonObject{{"event","resource_intercept"},{"id",double(id)},{"request",doc.object()}});
         }else send(QJsonObject{{"event","js_dialog"},{"id",double(id)},{"kind",kind},{"message",text},{"default",initial},{"url",uri?QString::fromUtf8(uri(view)):QString()}});
         QTimer::singleShot(8000,this,[this,id]{if(dialogs.contains(id)){releaseDialog(id,QJsonObject());send(QJsonObject{{"event","script_callback_timeout"}});}});
         return true;
@@ -204,6 +209,32 @@ class WebBoundary : public QObject {
         source+=QJsonDocument(interfaces).toJson(QJsonDocument::Compact);
         source+=";Object.keys(interfaces).forEach(function(name){const object={};interfaces[name].forEach(function(method){object[method]=function(){const raw=nativePrompt('__SAILDROID_NATIVE_BRIDGE_V1__',JSON.stringify({name:name,method:method,args:Array.prototype.slice.call(arguments)}));if(raw===null)throw new Error('Native bridge cancelled');const result=JSON.parse(raw);if(!result.ok)throw new Error(result.error||'Native bridge failed');return result.undefined?undefined:result.value;};});Object.defineProperty(window,name,{value:object,writable:true,configurable:true});});})();";
         script=create(source.constData(),0,0,nullptr,nullptr);if(script)add(content,script);
+    }
+    void installResourceInterceptor(const QString &host){
+        auto create=SdWebApi::web<void*(*)(const char*,int,int,const char*const*,const char*const*)>("webkit_user_script_new");
+        auto add=SdWebApi::web<void(*)(void*,void*)>("webkit_user_content_manager_add_script");
+        auto remove=SdWebApi::web<void(*)(void*,void*)>("webkit_user_content_manager_remove_script");
+        auto unref=SdWebApi::web<void(*)(void*)>("webkit_user_script_unref");
+        if(!content||!create||!add||!remove||!unref)return;
+        if(interceptScript){remove(content,interceptScript);unref(interceptScript);interceptScript=nullptr;}
+        if(host.isEmpty())return;
+        QByteArray hostJson=QJsonDocument(QJsonArray{host}).toJson(QJsonDocument::Compact);
+        QByteArray source="(function(){'use strict';const targetHost=(";
+        source+=hostJson;
+        source+=")[0];const nativePrompt=window.prompt.bind(window);const blobCache=Object.create(null);const rawCache=Object.create(null);";
+        source+="function resolveTarget(u){if(!u||typeof u!=='string')return null;if(u.indexOf('data:')===0||u.indexOf('blob:')===0||u.indexOf('javascript:')===0)return null;try{const p=new URL(u,document.baseURI||window.location.href);if(p.hostname===targetHost)return p.href;}catch(e){}return null;}";
+        source+="function fetchRaw(abs){if(abs in rawCache)return rawCache[abs];try{const raw=nativePrompt('__SAILDROID_RESOURCE_INTERCEPT_V1__',JSON.stringify({url:abs}));if(!raw){rawCache[abs]=null;return null;}const res=JSON.parse(raw);if(!res||!res.ok||typeof res.body!=='string'){rawCache[abs]=null;return null;}const bin=atob(res.body);const u8=new Uint8Array(bin.length);for(let i=0;i<bin.length;i++)u8[i]=bin.charCodeAt(i);const out={bytes:u8,mime:res.mime||'application/octet-stream',status:res.status||200};rawCache[abs]=out;return out;}catch(e){return null;}}";
+        source+="function toBlobUrl(abs){if(abs in blobCache)return blobCache[abs];const r=fetchRaw(abs);if(!r){blobCache[abs]=null;return null;}const b=URL.createObjectURL(new Blob([r.bytes],{type:r.mime}));blobCache[abs]=b;return b;}";
+        source+="function rewrite(u){const abs=resolveTarget(u);if(!abs)return u;const b=toBlobUrl(abs);return b||u;}";
+        source+="function hookProp(proto,prop){const d=Object.getOwnPropertyDescriptor(proto,prop);if(!d||!d.set)return;Object.defineProperty(proto,prop,{configurable:true,enumerable:d.enumerable,get:d.get,set:function(v){return d.set.call(this,rewrite(v));}});}";
+        source+="hookProp(HTMLScriptElement.prototype,'src');hookProp(HTMLLinkElement.prototype,'href');hookProp(HTMLImageElement.prototype,'src');";
+        source+="const origSetAttr=Element.prototype.setAttribute;Element.prototype.setAttribute=function(name,val){const n=String(name).toLowerCase();if((n==='src'&&(this.tagName==='SCRIPT'||this.tagName==='IMG'))||(n==='href'&&this.tagName==='LINK')){val=rewrite(val);}return origSetAttr.call(this,name,val);};";
+        source+="const origFetch=window.fetch;if(origFetch){window.fetch=function(input,init){const u=typeof input==='string'?input:(input&&input.url?input.url:'');const abs=resolveTarget(u);if(abs){const r=fetchRaw(abs);if(r)return Promise.resolve(new Response(r.bytes,{status:r.status,headers:{'Content-Type':r.mime}}));}return origFetch.apply(this,arguments);};}";
+        source+="const origOpen=XMLHttpRequest.prototype.open,origSend=XMLHttpRequest.prototype.send;";
+        source+="XMLHttpRequest.prototype.open=function(m,u){this.__sdUrl=resolveTarget(u);return origOpen.apply(this,arguments);};";
+        source+="XMLHttpRequest.prototype.send=function(){if(this.__sdUrl){const r=fetchRaw(this.__sdUrl);if(r){const self=this;setTimeout(function(){const text=new TextDecoder('utf-8').decode(r.bytes);Object.defineProperty(self,'readyState',{value:4,configurable:true});Object.defineProperty(self,'status',{value:r.status,configurable:true});Object.defineProperty(self,'responseText',{value:text,configurable:true});Object.defineProperty(self,'response',{value:self.responseType==='arraybuffer'?r.bytes.buffer:text,configurable:true});if(typeof self.onreadystatechange==='function')self.onreadystatechange();if(typeof self.onload==='function')self.onload();self.dispatchEvent(new Event('load'));},0);return;}}return origSend.apply(this,arguments);};";
+        source+="})();";
+        interceptScript=create(source.constData(),0,0,nullptr,nullptr);if(interceptScript)add(content,interceptScript);
     }
     void drainCookies(){
         if(cookieWrites)return;
@@ -307,6 +338,25 @@ public:
         })&&ok;
         ok=connectSignal(cookieManager,"changed",+[](void*,void *data){auto *self=static_cast<WebBoundary*>(data);QTimer::singleShot(0,self,[self]{self->snapshot();});})&&ok;
         (void)connectSignal(view,"run-file-chooser",+[](void*,void *req,void *data)->int{return static_cast<WebBoundary*>(data)->fileChooser(req);});
+        (void)connectSignal(view,"resource-load-started",+[](void*,void *resource,void *request,void *data){
+            auto *self=static_cast<WebBoundary*>(data);
+            static const bool traceResources = (::getenv("SAILDROID_WEBVIEW_CONSOLE") && std::strcmp(::getenv("SAILDROID_WEBVIEW_CONSOLE"), "1") == 0);
+            auto getUri=SdWebApi::web<const char*(*)(void*)>("webkit_uri_request_get_uri");
+            const char *u=getUri&&request?getUri(request):nullptr;
+            if(u&&strncmp(u,"data:",5)!=0&&strncmp(u,"blob:",5)!=0){
+                if(traceResources){fprintf(stderr,"SDWEBHOST=resource_start|uri=%s\n",u);fflush(stderr);}
+                if(resource){
+                    self->connectSignal(resource,"failed",+[](void *res,void *error,void*){
+                        auto resUri=SdWebApi::web<const char*(*)(void*)>("webkit_web_resource_get_uri");
+                        const char *ru=resUri&&res?resUri(res):nullptr;
+                        struct GErr{unsigned domain;int code;char *message;};
+                        const char *msg=error&&static_cast<GErr*>(error)->message?static_cast<GErr*>(error)->message:"unknown";
+                        fprintf(stderr,"SDWEBHOST=resource_failed|uri=%s|err=%s\n",ru?ru:"",msg);
+                        fflush(stderr);
+                    });
+                }
+            }
+        });
         return ok;
     }
     void history(){
@@ -374,6 +424,7 @@ public:
                 const QByteArray mime = object.value("mime").toString("text/html").toUtf8();
                 const QByteArray encoding = object.value("encoding").toString("UTF-8").toUtf8();
                 const QByteArray base = programmatic.toUtf8();
+                installResourceInterceptor(QUrl(programmatic).host());
                 void *bytes = createBytes(data.constData(), size_t(data.size()));
                 loadBytes(view, bytes, mime.constData(), encoding.constData(), base.constData());
                 freeBytes(bytes);
@@ -401,6 +452,6 @@ public:
         for(auto id:policies.keys())releasePolicy(id,true);
         for(auto id:dialogs.keys())releaseDialog(id,QJsonObject());
         for(auto id:fileChoosers.keys())releaseFileChooser(id,QJsonArray());
-        auto remove=SdWebApi::web<void(*)(void*,void*)>("webkit_user_content_manager_remove_script");auto unref=SdWebApi::web<void(*)(void*)>("webkit_user_script_unref");if(script&&remove&&unref){remove(content,script);unref(script);}
+        auto remove=SdWebApi::web<void(*)(void*,void*)>("webkit_user_content_manager_remove_script");auto unref=SdWebApi::web<void(*)(void*)>("webkit_user_script_unref");if(script&&remove&&unref){remove(content,script);unref(script);}if(interceptScript&&remove&&unref){remove(content,interceptScript);unref(interceptScript);}
     }
 };

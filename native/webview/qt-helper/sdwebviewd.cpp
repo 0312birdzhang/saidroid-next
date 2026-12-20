@@ -414,6 +414,7 @@ class WebHost : public QObject {
                 "auto-load-images",int(object.value("images").toBool(true)),
                 "enable-html5-local-storage",int(object.value("storage").toBool()),
                 "javascript-can-open-windows-automatically",int(object.value("javascriptWindows").toBool()),
+                "enable-write-console-messages-to-stdout",int(::getenv("SAILDROID_WEBVIEW_CONSOLE") && std::strcmp(::getenv("SAILDROID_WEBVIEW_CONSOLE"), "1") == 0),
                 "user-agent",ua.isEmpty() ? nullptr : ua.constData(),nullptr);
             configured = true;
             packet(QJsonObject{{"event","settings"},{"javascript",object.value("javascript").toBool()}}); return;
