@@ -6,7 +6,7 @@
       "url": "https://gitlab.com/android_translation_layer/art_standalone.git",
       "revision": "a1edfc40e8cea3644d80e4e776d3fa7fc397a1c2",
       "patch": "patches/third-party/art-standalone.patch",
-      "patch_sha256": "520a17565a6be596086a33f0ba266d1826bd2b99a95191ba404c51b8bd27ce8d",
+      "patch_sha256": "5a585c3e4d4a2fd2d930d7c3294dbda4b8125337a85d624163d132ffa4dd29a1",
       "development_revision": "b88caba775b448ab4682c92374accda9868559ef",
       "patch_includes_local_commits_and_worktree": true
     },
