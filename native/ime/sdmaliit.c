@@ -6,6 +6,7 @@
 #include <string.h>
 #include <stdio.h>
 #include "maliit-client-xml.h"
+#include "maliit-endpoint.h"
 static JavaVM *vm;
 static jclass client_class;
 static jmethodID event_method;
@@ -76,10 +77,31 @@ static gboolean queue_job(struct job *job){
     g_main_context_invoke_full(target,G_PRIORITY_DEFAULT,send_job,job,free_job);g_main_context_unref(target);return TRUE;
 }
 static void peer_closed(GDBusConnection *c,gboolean vanished,GError *error,gpointer data){(void)c;(void)vanished;(void)error;(void)data;if(loop)g_main_loop_quit(loop);}
+static gchar *maliit_address(void) {
+    const char *runtime = g_getenv("XDG_RUNTIME_DIR");
+    if (!runtime || runtime[0] != '/') return NULL;
+    gboolean projected = sd_maliit_projected();
+    const char *suffix = projected ? SD_MALIIT_CAR_DIR "/socket"
+                                   : SD_MALIIT_PHONE_DIR "/dbus-socket";
+    gchar *path = g_strconcat(runtime, suffix, NULL);
+    gchar *escaped = g_dbus_address_escape_value(path);
+    gchar *address = g_strconcat("unix:path=", escaped, NULL);
+    g_free(escaped);
+    g_free(path);
+
+    // GDBus tries every address in a semicolon-separated list. Pin the
+    // projection peer even when the launcher inherited a phone address.
+    if (projected) {
+        const char *provided = g_getenv("MALIIT_SERVER_ADDRESS");
+        if (provided && *provided && strcmp(provided, address) != 0)
+            fprintf(stderr, "SDIME=ignoring_non_sailplay_address\n");
+    }
+    return address;
+}
 static void *run_peer(void *unused){
     (void)unused;if((*vm)->AttachCurrentThreadAsDaemon(vm,(void**)&worker_env,NULL)!=JNI_OK)return NULL;
     GError *error=NULL;GMainContext *owned=g_main_context_new();g_main_context_push_thread_default(owned);
-    const char *runtime=g_getenv("XDG_RUNTIME_DIR");gchar *address=runtime?g_strdup_printf("unix:path=%s/maliit-server/dbus-socket",runtime):NULL;
+    gchar *address=maliit_address();
     if(address)connection=g_dbus_connection_new_for_address_sync(address,G_DBUS_CONNECTION_FLAGS_AUTHENTICATION_CLIENT,NULL,NULL,&error);
     g_free(address);
     GDBusNodeInfo *node=NULL;guint object=0;

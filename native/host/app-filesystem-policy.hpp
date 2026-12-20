@@ -16,6 +16,7 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 #include <vector>
+#include "../ime/maliit-endpoint.h"
 
 // Android app domains cannot create hard links, including between their own
 // files (b/19953790). SailDroid does not own the phone's SELinux policy, so
@@ -266,7 +267,7 @@ sd_install_adaptive_filesystem_sandbox(const SdSandboxPolicyConfig &cfg) {
         "/saildroid/share-staging",
         "/saildroid/intents",
         "/pulse",
-        "/maliit-server",
+        sd_maliit_projected() ? SD_MALIIT_CAR_DIR : SD_MALIIT_PHONE_DIR,
         "/bus",
         "/dbus-session",
         "/wayland-0",
