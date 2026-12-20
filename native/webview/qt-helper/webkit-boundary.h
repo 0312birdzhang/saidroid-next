@@ -362,6 +362,23 @@ public:
             programmatic = object.contains("html")
                 ? object.value("base").toString("about:blank")
                 : object.value("url").toString();
+            if (op == "load" && object.value("intercepted").toBool()) {
+                auto createBytes = SdWebApi::glib<void*(*)(const void*,size_t)>("g_bytes_new");
+                auto freeBytes = SdWebApi::glib<void(*)(void*)>("g_bytes_unref");
+                auto loadBytes = SdWebApi::web<void(*)(void*,void*,const char*,const char*,const char*)>("webkit_web_view_load_bytes");
+                if (!createBytes || !freeBytes || !loadBytes) {
+                    send(QJsonObject{{"event","error"},{"message","WebKit intercepted document API unavailable"}});
+                    return true;
+                }
+                const QByteArray data = QByteArray::fromBase64(object.value("body").toString().toLatin1());
+                const QByteArray mime = object.value("mime").toString("text/html").toUtf8();
+                const QByteArray encoding = object.value("encoding").toString("UTF-8").toUtf8();
+                const QByteArray base = programmatic.toUtf8();
+                void *bytes = createBytes(data.constData(), size_t(data.size()));
+                loadBytes(view, bytes, mime.constData(), encoding.constData(), base.constData());
+                freeBytes(bytes);
+                return true;
+            }
             if(op=="load"&&!object.value("headers").toObject().isEmpty()){
                 auto requestNew=SdWebApi::web<void*(*)(const char*)>("webkit_uri_request_new");
                 auto headers=SdWebApi::web<void*(*)(void*)>("webkit_uri_request_get_http_headers");

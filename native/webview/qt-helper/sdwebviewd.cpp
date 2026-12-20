@@ -327,7 +327,7 @@ class WebHost : public QObject {
     void flush() {
         while (!outgoing.isEmpty()) {
             struct iovec buffer = { const_cast<char *>(outgoing.constData()), size_t(outgoing.size()) };
-            ssize_t size = ::writev(STDOUT_FILENO, &buffer, 1);
+            ssize_t size = ::writev(output.socket(), &buffer, 1);
             if (size > 0) outgoing.remove(0, int(size));
             else if (size < 0 && errno == EINTR) continue;
             else if (size < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
@@ -571,8 +571,8 @@ class WebHost : public QObject {
         }
     }
 public:
-    WebHost(int w, int h) : window(&control), input(STDIN_FILENO,QSocketNotifier::Read),
-        output(STDOUT_FILENO,QSocketNotifier::Write), width(w), height(h) {
+    WebHost(int w, int h, int protocolFd) : window(&control), input(STDIN_FILENO,QSocketNotifier::Read),
+        output(protocolFd,QSocketNotifier::Write), width(w), height(h) {
         lifetime.start();
         if (const char *shmPath = ::getenv("SAILDROID_WEBVIEW_SHM_PATH")) {
             const int fd = ::open(shmPath, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
@@ -590,7 +590,7 @@ public:
         }
         output.setEnabled(false);
         fcntl(STDIN_FILENO,F_SETFL,fcntl(STDIN_FILENO,F_GETFL)|O_NONBLOCK);
-        fcntl(STDOUT_FILENO,F_SETFL,fcntl(STDOUT_FILENO,F_GETFL)|O_NONBLOCK);
+        fcntl(protocolFd,F_SETFL,fcntl(protocolFd,F_GETFL)|O_NONBLOCK);
 #if QT_VERSION >= QT_VERSION_CHECK(5, 15, 0)
         connect(&input,&QSocketNotifier::activated,this,[this](QSocketDescriptor, QSocketNotifier::Type){readCommands();});
         connect(&output,&QSocketNotifier::activated,this,[this](QSocketDescriptor, QSocketNotifier::Type){flush();});
@@ -659,12 +659,15 @@ public slots:
 int main(int argc,char **argv) {
     signal(SIGPIPE,SIG_IGN);
     prctl(PR_SET_PDEATHSIG,SIGTERM);
+    // Reserve the binary IPC pipe before EGL, Qt or WebKit can print diagnostics.
+    const int protocolFd = fcntl(STDOUT_FILENO, F_DUPFD_CLOEXEC, 3);
+    if (protocolFd < 0 || dup2(STDERR_FILENO, STDOUT_FILENO) < 0) return 2;
     qInstallMessageHandler(logMessage);
     QGuiApplication app(argc,argv);
     if (argc != 4) return 2;
     bool okW=false,okH=false;int w=QString::fromLocal8Bit(argv[2]).toInt(&okW),h=QString::fromLocal8Bit(argv[3]).toInt(&okH);
     if (!okW||!okH||w<1||h<1||w>2160||h>4096||qint64(w)*h*4>maxFrameBytes) return 2;
-    WebHost host(w,h);
+    WebHost host(w,h,protocolFd);
     if (!host.start(QString::fromLocal8Bit(argv[1]))) return 3;
     return app.exec();
 }

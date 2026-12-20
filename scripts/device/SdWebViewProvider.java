@@ -113,18 +113,24 @@ public final class SdWebViewProvider {
     static final class SdWebResourceRequest implements WebResourceRequest {
         private final Uri uri;
         private boolean mainFrame=true,redirect,gesture;private String method="GET";
+        private Map<String,String> headers=Collections.emptyMap();
         SdWebResourceRequest(JSONObject request){this(request.optString("url"));mainFrame=request.optBoolean("mainFrame",true);redirect=request.optBoolean("redirect");gesture=request.optBoolean("gesture");method=request.optString("method","GET");}
         SdWebResourceRequest(String url) {
             Uri parsed;
             try { parsed = Uri.parse(url); } catch (Throwable t) { parsed = Uri.EMPTY; }
             this.uri = parsed;
         }
+        SdWebResourceRequest(String url, Map<String,String> headers) {
+            this(url);
+            if (headers != null) this.headers = Collections.unmodifiableMap(new HashMap<>(headers));
+        }
+        SdWebResourceRequest(String url, boolean mainFrame) { this(url); this.mainFrame = mainFrame; }
         @Override public Uri getUrl() { return uri; }
         @Override public boolean isForMainFrame() { return mainFrame; }
         @Override public boolean isRedirect() { return redirect; }
         @Override public boolean hasGesture() { return gesture; }
         @Override public String getMethod() { return method; }
-        @Override public Map<String, String> getRequestHeaders() { return Collections.emptyMap(); }
+        @Override public Map<String, String> getRequestHeaders() { return headers; }
     }
 
     // ---------------------------------------------------------------- cookies
@@ -451,12 +457,14 @@ public final class SdWebViewProvider {
                                 }
                             }
                             phase=PHASE_READY;progress=100;pageStartedDispatched=false;injectPageCompatShim();
+                            finishResourceDocument();
                             if (client != null) client.onPageFinished(view,url);
                             if (System.getenv("SAILDROID_WEBVIEW_DIAGNOSTICS")!=null) {
                                 view.postDelayed(new Runnable(){public void run(){try{command(new JSONObject().put("op","stats"));}catch(Exception ignored){}}},3000);
                                 view.postDelayed(new Runnable(){public void run(){try{command(new JSONObject().put("op","stats"));}catch(Exception ignored){}}},6000);
                             }
                         } else if (status == 3) {
+                            discardDeferredResourceScripts();
                             String failedUrl = event.optString("url", url);
                             if (failedUrl != null && (failedUrl.startsWith("http://") || failedUrl.startsWith("https://")
                                     || failedUrl.startsWith("file://") || failedUrl.startsWith("data:") || failedUrl.startsWith("about:"))) {
@@ -608,6 +616,151 @@ public final class SdWebViewProvider {
             command(new JSONObject().put("op","interfaces").put("interfaces",interfaces.description()));
             command(cookies().snapshot());
         }
+        private static byte[] readInterceptedBody(WebResourceResponse response, int limit)
+                throws java.io.IOException {
+            java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
+            try (java.io.InputStream input = response.getData()) {
+                if (input != null) {
+                    byte[] buffer = new byte[16384];
+                    int count;
+                    while ((count = input.read(buffer)) != -1) {
+                        if (bytes.size() + count > limit)
+                            throw new java.io.IOException("intercepted resource exceeds limit");
+                        bytes.write(buffer, 0, count);
+                    }
+                }
+            }
+            return bytes.toByteArray();
+        }
+
+        /** Resolve static HTML script and stylesheet requests through the app client.
+         * WebKit's load-bytes API cannot apply Android's callbacks to its subresources.
+         * Inlined data URLs cover the initial document assets without issuing DNS
+         * requests for application-local hosts. Dynamic fetches need an engine hook.
+         */
+        private byte[] interceptDocumentAssets(WebViewClient current, String target,
+                                               byte[] body, String encoding)
+                throws Exception {
+            String html = new String(body, encoding);
+            java.util.regex.Pattern tags = java.util.regex.Pattern.compile(
+                "(?is)<(?:script|link)\\b[^>]*>");
+            java.util.regex.Pattern attrs = java.util.regex.Pattern.compile(
+                "(?is)\\b(?:src|href)\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)'|([^\\s>]+))");
+            java.util.regex.Matcher matcher = tags.matcher(html);
+            StringBuffer output = new StringBuffer();
+            Map<String,String> cache = new HashMap<>();
+            int total = body.length;
+            while (matcher.find()) {
+                String tag = matcher.group();
+                java.util.regex.Matcher attr = attrs.matcher(tag);
+                if (!attr.find()) continue;
+                String relative = attr.group(1) != null ? attr.group(1)
+                        : attr.group(2) != null ? attr.group(2) : attr.group(3);
+                String address;
+                try { address = new java.net.URI(target).resolve(relative).toString(); }
+                catch (Exception invalid) { continue; }
+                if (!address.startsWith("https://") && !address.startsWith("http://")) continue;
+                String replacement = cache.get(address);
+                if (replacement == null && !cache.containsKey(address)) {
+                    WebResourceResponse response =
+                            current.shouldInterceptRequest(view, new SdWebResourceRequest(address, false));
+                    if (response != null) {
+                        String type = response.getMimeType();
+                        if (type == null || !type.matches("[A-Za-z0-9.+_-]+/[A-Za-z0-9.+_-]+"))
+                            type = relative.endsWith(".css") ? "text/css" : "application/javascript";
+                        byte[] data = readInterceptedBody(response, 3 * 1024 * 1024);
+                        replacement = "data:" + type + ";base64,"
+                            + android.util.Base64.encodeToString(data, android.util.Base64.NO_WRAP);
+                        total += replacement.length();
+                        if (total > 9 * 1024 * 1024)
+                            throw new java.io.IOException("intercepted document assets exceed limit");
+                        log("resource_intercepted|main_frame=false|bytes=" + data.length);
+                    }
+                    cache.put(address, replacement);
+                }
+                if (replacement != null) {
+                    int equals = tag.indexOf('=', attr.start());
+                    tag = tag.substring(0, equals + 1) + "\"" + replacement + "\"" + tag.substring(attr.end());
+                    matcher.appendReplacement(output, java.util.regex.Matcher.quoteReplacement(tag));
+                }
+            }
+            matcher.appendTail(output);
+            byte[] result = output.toString().getBytes(encoding);
+            if (result.length > 10 * 1024 * 1024)
+                throw new java.io.IOException("intercepted document exceeds transport limit");
+            return result;
+        }
+
+        private long resourceLoadGeneration;
+        private boolean resourceDocumentPending;
+        private final List<JSONObject> deferredResourceScripts = new ArrayList<>();
+
+        private void discardDeferredResourceScripts() {
+            for (JSONObject script : deferredResourceScripts) {
+                ValueCallback<String> callback = scripts.remove(script.optInt("id"));
+                if (callback != null) callback.onReceiveValue(null);
+            }
+            deferredResourceScripts.clear();
+            resourceDocumentPending = false;
+        }
+
+        private void evaluateResourceScript(JSONObject script) {
+            if (resourceDocumentPending && deferredResourceScripts.size() < 128)
+                deferredResourceScripts.add(script);
+            else command(script);
+        }
+
+        private void finishResourceDocument() {
+            resourceDocumentPending = false;
+            for (JSONObject script : deferredResourceScripts) command(script);
+            deferredResourceScripts.clear();
+        }
+
+        private void dispatchMainResource(final String target, final Map<String,String> headers,
+                                          final JSONObject fallback) {
+            discardDeferredResourceScripts();
+            final long generation = ++resourceLoadGeneration;
+            final WebViewClient current = client;
+            if (current == null || (!overrides(current, "shouldInterceptRequest", WebView.class, WebResourceRequest.class)
+                    && !overrides(current, "shouldInterceptRequest", WebView.class, String.class))) {
+                command(fallback);
+                return;
+            }
+            resourceDocumentPending = true;
+            final SdWebResourceRequest request = new SdWebResourceRequest(target, headers);
+            Thread worker = new Thread(() -> {
+                JSONObject result = fallback;
+                try {
+                    WebResourceResponse response = current.shouldInterceptRequest(view, request);
+                    if (response != null) {
+                        byte[] bytes = readInterceptedBody(response, 6 * 1024 * 1024);
+                        String mime = response.getMimeType();
+                        if (mime != null && mime.equalsIgnoreCase("text/html")) {
+                            String encoding = response.getEncoding();
+                            if (encoding == null) encoding = "UTF-8";
+                            bytes = interceptDocumentAssets(current, target, bytes, encoding);
+                        }
+                        result = new JSONObject().put("op", "load")
+                            .put("url", target).put("intercepted", true)
+                            .put("body", android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP))
+                            .put("mime", response.getMimeType() == null ? "text/html" : response.getMimeType())
+                            .put("encoding", response.getEncoding() == null ? "UTF-8" : response.getEncoding())
+                            .put("status", response.getStatusCode());
+                        log("resource_intercepted|main_frame=true|bytes=" + bytes.length + "|status=" + response.getStatusCode());
+                    }
+                } catch (Exception failure) {
+                    log("resource_intercept_failed|type=" + failure.getClass().getSimpleName());
+                }
+                final JSONObject load = result;
+                view.post(() -> {
+                    if (!destroyed && generation == resourceLoadGeneration && !command(load))
+                        engineFailed("intercepted resource dispatch failed");
+                });
+            }, "sd-webview-resource");
+            worker.setDaemon(true);
+            worker.start();
+        }
+
         boolean engineLoad(String target,String html,String base){return engineLoad(target,html,base,null);}
         boolean engineLoad(String target, String html, String base,Map<String,String> headers) {
             if (!startEngine()) return false;
@@ -617,7 +770,9 @@ public final class SdWebViewProvider {
                 if(html != null)load.put("html",html).put("base",base == null ? "about:blank" : base);
                 else {load.put("url",target);if(headers!=null)load.put("headers",new JSONObject(headers));}
                 phase=PHASE_LOADING;progress=0;url=target;committedUrl="";commitPending=false;pageStartedDispatched=false;pendingReload=false;loadStartedAt=System.currentTimeMillis();
-                command(load);updateVisibility();log("load|renderer=qt-wpe|via="+(html==null?"url":"html"));return true;
+                if (html == null) dispatchMainResource(target, headers, load);
+                else { ++resourceLoadGeneration; discardDeferredResourceScripts(); command(load); }
+                updateVisibility();log("load|renderer=qt-wpe|via="+(html==null?"url":"html"));return true;
             }catch(Exception failure){engineFailed(failure.getClass().getSimpleName());return true;}
         }
         void updateVisibility() {
@@ -1289,7 +1444,7 @@ public final class SdWebViewProvider {
                         try {
                             String rawScript = target.substring(11);
                             String decoded = Uri.decode(rawScript);
-                            command(new JSONObject().put("op","eval").put("id",0).put("script",decoded != null ? decoded : rawScript));
+                            evaluateResourceScript(new JSONObject().put("op","eval").put("id",0).put("script",decoded != null ? decoded : rawScript));
                         } catch (Exception failure) { engineFailed("javascript command"); }
                     }
                     return null;
@@ -1302,7 +1457,7 @@ public final class SdWebViewProvider {
                 return null;
             }
             if (name.equals("postUrl")) {
-                if(startEngine())try{configureEngine();url=String.valueOf(args[0]);committedUrl="";commitPending=false;phase=PHASE_LOADING;pageStartedDispatched=false;pendingReload=false;command(new JSONObject().put("op","post").put("url",url).put("body",android.util.Base64.encodeToString((byte[])args[1],android.util.Base64.NO_WRAP)));return null;}catch(Exception failure){engineFailed("POST request failed");}
+                if(startEngine())try{++resourceLoadGeneration;discardDeferredResourceScripts();configureEngine();url=String.valueOf(args[0]);committedUrl="";commitPending=false;phase=PHASE_LOADING;pageStartedDispatched=false;pendingReload=false;command(new JSONObject().put("op","post").put("url",url).put("body",android.util.Base64.encodeToString((byte[])args[1],android.util.Base64.NO_WRAP)));return null;}catch(Exception failure){engineFailed("POST request failed");}
                 else startLoad(String.valueOf(args[0]),"postUrl");return null;
             }
             if (name.equals("loadData") || name.equals("loadDataWithBaseURL")) {
@@ -1318,6 +1473,7 @@ public final class SdWebViewProvider {
             }
             if (name.equals("reload") || name.equals("goBack") || name.equals("goForward")
                     || name.equals("goBackOrForward") || name.equals("stopLoading")) {
+                ++resourceLoadGeneration;discardDeferredResourceScripts();
                 if(engine!=null)try {
                     String op=name.equals("reload")?"reload":name.equals("goBack")?"back":name.equals("goForward")?"forward":name.equals("stopLoading")?"stop":"unsupported";
                     if(name.equals("reload"))pendingReload=true;
@@ -1373,7 +1529,7 @@ public final class SdWebViewProvider {
                 if(engine!=null)try {
                     int id=++scriptSequence;
                     if(args.length>1 && args[1] instanceof ValueCallback)scripts.put(id,(ValueCallback<String>)args[1]);
-                    command(new JSONObject().put("op","eval").put("id",id).put("script",String.valueOf(args[0])));return null;
+                    evaluateResourceScript(new JSONObject().put("op","eval").put("id",id).put("script",String.valueOf(args[0])));return null;
                 }catch(Exception failure){engineFailed("eval:"+failure.getClass().getSimpleName());}
                 unsupported("evaluateJavaScript|len=" + (args != null && args.length > 0 && args[0] != null ? String.valueOf(args[0]).length() : 0));
                 if (args != null && args.length > 1 && args[1] instanceof ValueCallback) {
