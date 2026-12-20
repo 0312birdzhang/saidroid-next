@@ -338,6 +338,92 @@ int pthread_getattr_np(pthread_t thread, pthread_attr_t *attr) {
         return atomic_load_explicit(&var_name, memory_order_acquire); \
     }
 
+/* Android LP64 pthread_attr_t is a 56-byte value. The translation library
+ * stores a pool pointer in its first word. Some callers copy a default attr
+ * into a worker and destroy the temporary before creating the thread. Never
+ * use that copy's pool slot: it may already belong to another thread.
+ * Keep provenance in Android's reserved tail, using memcpy for packed attrs.
+ * Configured attrs and foreign buffers stay on the existing translation path. */
+#if defined(__aarch64__)
+struct sd_default_attr {
+    uintptr_t owner;
+    uint64_t tag;
+};
+#define SD_DEFAULT_ATTR_TAG UINT64_C(0x5344415454523031)
+static void sd_attr_mark(void *attr, uintptr_t owner) {
+    struct sd_default_attr mark = {owner, owner ? SD_DEFAULT_ATTR_TAG : 0};
+    memcpy((char *)attr + 40, &mark, sizeof(mark));
+}
+
+static int sd_default_copy(const void *attr) {
+    if (!attr) return 0;
+    struct sd_default_attr mark;
+    memcpy(&mark, (const char *)attr + 40, sizeof(mark));
+    return mark.tag == SD_DEFAULT_ATTR_TAG && mark.owner && mark.owner != (uintptr_t)attr;
+}
+
+typedef int (*sd_attr_op)(void *);
+int bionic_pthread_attr_init(void *);
+int bionic_pthread_attr_destroy(void *);
+SD_DEFINE_NEXT_PROBE(sd_attr_op, g_attr_init, "bionic_pthread_attr_init", bionic_pthread_attr_init)
+SD_DEFINE_NEXT_PROBE(sd_attr_op, g_attr_destroy, "bionic_pthread_attr_destroy", bionic_pthread_attr_destroy)
+
+int bionic_pthread_attr_init(void *attr) {
+    sd_attr_op init = probe_g_attr_init();
+    if (!init) return ENOSYS;
+    int rc = init(attr);
+    if (!rc) sd_attr_mark(attr, (uintptr_t)attr);
+    return rc;
+}
+
+int bionic_pthread_attr_destroy(void *attr) {
+    if (sd_default_copy(attr)) {
+        memset(attr, 0, 56);
+        return 0;
+    }
+    sd_attr_op destroy = probe_g_attr_destroy();
+    if (!destroy) return ENOSYS;
+    int rc = destroy(attr);
+    if (!rc) sd_attr_mark(attr, 0);
+    return rc;
+}
+
+/* A setter on a copy needs its own slot before making any change. */
+static int sd_attr_prepare(void *attr) {
+    return sd_default_copy(attr) ? bionic_pthread_attr_init(attr) : 0;
+}
+
+#define SD_ATTR_SET(name, args, call) \
+    typedef int (*sd_set_##name##_fn) args; \
+    int bionic_pthread_attr_set##name args; \
+    SD_DEFINE_NEXT_PROBE(sd_set_##name##_fn, g_set_##name, \
+        "bionic_pthread_attr_set" #name, bionic_pthread_attr_set##name) \
+    int bionic_pthread_attr_set##name args { \
+        sd_set_##name##_fn fn = probe_g_set_##name(); \
+        if (!fn) return ENOSYS; \
+        int rc = sd_attr_prepare(attr); \
+        if (!rc) rc = fn call; \
+        if (!rc) sd_attr_mark(attr, 0); \
+        return rc; \
+    }
+SD_ATTR_SET(stack, (void *attr, void *base, size_t size), (attr, base, size))
+SD_ATTR_SET(stacksize, (void *attr, size_t size), (attr, size))
+SD_ATTR_SET(detachstate, (void *attr, int state), (attr, state))
+SD_ATTR_SET(inheritsched, (void *attr, int mode), (attr, mode))
+SD_ATTR_SET(schedpolicy, (void *attr, int policy), (attr, policy))
+SD_ATTR_SET(schedparam, (void *attr, const struct sched_param *param), (attr, param))
+#undef SD_ATTR_SET
+
+typedef int (*sd_create_fn)(uintptr_t *, const void *, void *(*)(void *), void *);
+int bionic_pthread_create(uintptr_t *, const void *, void *(*)(void *), void *);
+SD_DEFINE_NEXT_PROBE(sd_create_fn, g_next_create, "bionic_pthread_create", bionic_pthread_create)
+int bionic_pthread_create(uintptr_t *thread, const void *attr, void *(*start)(void *), void *arg) {
+    sd_create_fn create = probe_g_next_create();
+    if (!create) return ENOSYS;
+    return create(thread, sd_default_copy(attr) ? NULL : attr, start, arg);
+}
+#endif
+
 typedef int (*sd_bionic_gettid_fn)(uintptr_t);
 int bionic_pthread_gettid_np(uintptr_t thread);
 SD_DEFINE_NEXT_PROBE(sd_bionic_gettid_fn, g_next_gettid_np, "bionic_pthread_gettid_np", bionic_pthread_gettid_np)
@@ -427,6 +513,79 @@ SD_DEFINE_NEXT_PROBE(sd_attr_getpshared_fn, g_next_mtx_getpshared, "bionic_pthre
 SD_DEFINE_NEXT_PROBE(sd_attr_setguard_fn, g_next_attr_setguard, "bionic_pthread_attr_setguardsize", bionic_pthread_attr_setguardsize)
 SD_DEFINE_NEXT_PROBE(sd_attr_getguard_fn, g_next_attr_getguard, "bionic_pthread_attr_getguardsize", bionic_pthread_attr_getguardsize)
 
+#if defined(__aarch64__)
+/* Bionic mutex attributes are values. In particular, temporary recursive
+ * attrs must not pin one translation pool entry for every C++ mutex. Keep
+ * the glibc flags word inline. AArch64 glibc pads the object to 8 bytes. */
+_Static_assert(sizeof(pthread_mutexattr_t) == 8, "unexpected mutexattr ABI");
+
+int bionic_pthread_mutexattr_init(void *attr) {
+    if (!attr) return EINVAL;
+    pthread_mutexattr_t value = {0};
+    int rc = pthread_mutexattr_init(&value);
+    if (!rc) memcpy(attr, &value, sizeof(uint32_t));
+    return rc;
+}
+
+int bionic_pthread_mutexattr_destroy(void *attr) {
+    if (!attr) return EINVAL;
+    pthread_mutexattr_t value = {0};
+    memcpy(&value, attr, sizeof(uint32_t));
+    return pthread_mutexattr_destroy(&value);
+}
+
+#define SD_MUTEX_PROPERTY(name, host) \
+    int bionic_pthread_mutexattr_set##name(void *attr, int v) { \
+        if (!attr) return EINVAL; \
+        pthread_mutexattr_t value = {0}; \
+        memcpy(&value, attr, sizeof(uint32_t)); \
+        int rc = pthread_mutexattr_set##host(&value, v); \
+        if (!rc) memcpy(attr, &value, sizeof(uint32_t)); \
+        return rc; \
+    } \
+    int bionic_pthread_mutexattr_get##name(const void *attr, int *v) { \
+        if (!attr || !v) return EINVAL; \
+        pthread_mutexattr_t value = {0}; \
+        memcpy(&value, attr, sizeof(uint32_t)); \
+        return pthread_mutexattr_get##host(&value, v); \
+    }
+SD_MUTEX_PROPERTY(type, type)
+SD_MUTEX_PROPERTY(pshared, pshared)
+SD_MUTEX_PROPERTY(protocol, protocol)
+SD_MUTEX_PROPERTY(prioceiling, prioceiling)
+SD_MUTEX_PROPERTY(robust, robust)
+SD_MUTEX_PROPERTY(robust_np, robust)
+#undef SD_MUTEX_PROPERTY
+
+typedef int (*sd_mutex_init_fn)(void *, const void *);
+int bionic_pthread_mutex_init(void *, const void *);
+SD_DEFINE_NEXT_PROBE(sd_mutex_init_fn, g_mutex_init, "bionic_pthread_mutex_init", bionic_pthread_mutex_init)
+SD_DEFINE_NEXT_PROBE(sd_attr_op, g_mattr_init, "bionic_pthread_mutexattr_init", bionic_pthread_mutexattr_init)
+SD_DEFINE_NEXT_PROBE(sd_attr_op, g_mattr_destroy, "bionic_pthread_mutexattr_destroy", bionic_pthread_mutexattr_destroy)
+
+int bionic_pthread_mutex_init(void *mutex, const void *attr) {
+    sd_mutex_init_fn init = probe_g_mutex_init();
+    if (!init) return ENOSYS;
+    if (!attr) return init(mutex, NULL);
+    /* The bridge accepts zero-extended normal/recursive/errorcheck values.
+     * Borrow a real slot only for richer glibc settings, e.g. process-shared. */
+    uint32_t bits;
+    memcpy(&bits, attr, sizeof(bits));
+    if (bits <= 2) {
+        uintptr_t raw = bits;
+        return init(mutex, &raw);
+    }
+    sd_attr_op alloc = probe_g_mattr_init(), release = probe_g_mattr_destroy();
+    if (!alloc || !release) return ENOSYS;
+    pthread_mutexattr_t *slot = NULL;
+    int rc = alloc(&slot);
+    if (rc) return rc;
+    memcpy(slot, attr, sizeof(bits));
+    rc = init(mutex, &slot);
+    release(&slot);
+    return rc;
+}
+#else
 int bionic_pthread_mutexattr_setpshared(void *attr, int pshared) {
     sd_attr_setpshared_fn next_fn = probe_g_next_mtx_setpshared();
     if (next_fn) return next_fn(attr, pshared);
@@ -443,7 +602,14 @@ int bionic_pthread_mutexattr_getpshared(const void *attr, int *pshared) {
     return pthread_mutexattr_getpshared((const pthread_mutexattr_t *)p, pshared);
 }
 
+#endif
+
 int bionic_pthread_attr_setguardsize(void *attr, size_t guardsize) {
+#if defined(__aarch64__)
+    int rc = sd_attr_prepare(attr);
+    if (rc) return rc;
+    if (attr) sd_attr_mark(attr, 0);
+#endif
     sd_attr_setguard_fn next_fn = probe_g_next_attr_setguard();
     if (next_fn) return next_fn(attr, guardsize);
     void *p = attr ? *(void **)attr : NULL;
